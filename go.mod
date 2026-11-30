@@ -4,9 +4,9 @@ go 1.26.0
 
 require (
 	github.com/gorilla/websocket v1.5.4-0.20250319132907-e064f32e3674
-	github.com/open-policy-agent/opa v1.22.4
+	github.com/open-policy-agent/opa v1.23.0
 	gopkg.in/yaml.v3 v3.0.1
-	modernc.org/sqlite v1.62.0 // pure Go SQLite — no CGO, cross-compiles to arm/arm64
+	modernc.org/sqlite v1.63.0 // pure Go SQLite — no CGO, cross-compiles to arm/arm64
 )
 
 require (
