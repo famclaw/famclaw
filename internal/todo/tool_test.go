@@ -54,7 +54,7 @@ func TestTool(t *testing.T) {
 				t.Errorf("Source = %q, want %q", tool.Source, tt.wantSource)
 			}
 			if len(tool.Roles) != len(tt.wantRoles) {
-				t.Errorf("Roles length = %d, want %d", len(tool.Roles), len(tt.wantRoles))
+				t.Fatalf("Roles length = %d, want %d", len(tool.Roles), len(tt.wantRoles))
 			}
 			for i, r := range tt.wantRoles {
 				if tool.Roles[i] != r {
