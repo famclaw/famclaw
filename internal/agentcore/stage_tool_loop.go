@@ -334,33 +334,34 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 						ToolName:    tc.Function.Name,
 						Args:        tc.Function.Arguments,
 						Error:       fmt.Errorf("tool %q not in turn allowlist", tc.Function.Name),
-					Disposition: DispositionDenied,
-					Duration:    time.Since(start),
-				})
+						Disposition: DispositionDenied,
+						Duration:    time.Since(start),
+					})
 					continue
 				}
 
 				// Cross-turn receipt: suppress a mutation that was already
 				// recorded in a prior turn for this (user, conversation, tool,
 				// args). Only applies to mutating tools (not ReadOnly).
-				if deps.ReceiptStore != nil && !turnReadOnly[tc.Function.Name] && turn.ConvID != "" {
-					if prior := receipt.HasReceipt(ctx, deps.ReceiptStore, turn.User.Name, turn.ConvID, tc.Function.Name, tc.Function.Arguments); prior != nil {
-						msg := crossTurnReceiptMessage(prior)
-						llmMsgs = append(llmMsgs, llm.Message{
-							Role:       "tool",
-							Content:    msg,
-							ToolCallID: tc.ID,
-						})
-						turn.ToolCalls = append(turn.ToolCalls, ToolResult{
-							ToolName:    tc.Function.Name,
-							Args:        tc.Function.Arguments,
-							Output:      msg,
-							Error:       ErrReceiptSuppressed,
-							Disposition: DispositionSkipped,
-							Duration:    time.Since(start),
-						})
-						continue
-					}
+				// receiptPrior mirrors recordMutationReceipt's preconditions
+				// (store, user, conversation, non-read-only), so the lookup
+				// can never dereference a nil turn.User.
+				if prior := receiptPrior(ctx, deps.ReceiptStore, turn, turnReadOnly, tc.Function.Name, tc.Function.Arguments); prior != nil {
+					msg := crossTurnReceiptMessage(prior)
+					llmMsgs = append(llmMsgs, llm.Message{
+						Role:       "tool",
+						Content:    msg,
+						ToolCallID: tc.ID,
+					})
+					turn.ToolCalls = append(turn.ToolCalls, ToolResult{
+						ToolName:    tc.Function.Name,
+						Args:        tc.Function.Arguments,
+						Output:      msg,
+						Error:       ErrReceiptSuppressed,
+						Disposition: DispositionSkipped,
+						Duration:    time.Since(start),
+					})
+					continue
 				}
 
 				// OPA tool_policy gate — replaces the older hardcoded keyword
@@ -517,16 +518,16 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 							Content:    display,
 							ToolCallID: tc.ID,
 						})
-					turn.ToolCalls = append(turn.ToolCalls, ToolResult{
-						ToolName:    tc.Function.Name,
-						Args:        invocationArgs,
-						Error:       err,
-						Output:      display,
-						Outcome:     OutcomeFailure,
-						Disposition: DispositionAttempted,
-						Duration:    duration,
-					})
-					recordMutationReceipt(ctx, deps.ReceiptStore, turn, turnReadOnly, &turn.ToolCalls[len(turn.ToolCalls)-1])
+						turn.ToolCalls = append(turn.ToolCalls, ToolResult{
+							ToolName:    tc.Function.Name,
+							Args:        invocationArgs,
+							Error:       err,
+							Output:      display,
+							Outcome:     OutcomeFailure,
+							Disposition: DispositionAttempted,
+							Duration:    duration,
+						})
+						recordMutationReceipt(ctx, deps.ReceiptStore, turn, turnReadOnly, &turn.ToolCalls[len(turn.ToolCalls)-1])
 					} else {
 						log.Printf("[agentcore][%s] tool_ok: %s bytes=%d (%s)", turn.User.Name, tc.Function.Name, len(result), duration)
 						llmMsgs = append(llmMsgs, llm.Message{
@@ -534,16 +535,16 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 							Content:    result,
 							ToolCallID: tc.ID,
 						})
-					turn.ToolCalls = append(turn.ToolCalls, ToolResult{
-						ToolName:    tc.Function.Name,
-						Args:        invocationArgs,
-						Output:      result,
-						Outcome:     OutcomeSuccess,
-						Disposition: DispositionAttempted,
-						Duration:    duration,
-					})
-					recordMutationReceipt(ctx, deps.ReceiptStore, turn, turnReadOnly, &turn.ToolCalls[len(turn.ToolCalls)-1])
-					if deps.AbortQueueOnPageChange && isMutatingBrowserAction(tc.Function.Name) {
+						turn.ToolCalls = append(turn.ToolCalls, ToolResult{
+							ToolName:    tc.Function.Name,
+							Args:        invocationArgs,
+							Output:      result,
+							Outcome:     OutcomeSuccess,
+							Disposition: DispositionAttempted,
+							Duration:    duration,
+						})
+						recordMutationReceipt(ctx, deps.ReceiptStore, turn, turnReadOnly, &turn.ToolCalls[len(turn.ToolCalls)-1])
+						if deps.AbortQueueOnPageChange && isMutatingBrowserAction(tc.Function.Name) {
 							if u := extractFirstURL(result); u != "" {
 								if prevURL != "" && u != prevURL {
 									pageChanged = true
@@ -978,6 +979,21 @@ var ErrUnknownTool = errors.New("unknown tool")
 // guard suppresses a mutation that was already recorded in a prior turn.
 // The tool is not re-executed.
 var ErrReceiptSuppressed = errors.New("mutation already recorded in a prior turn")
+
+// receiptPrior returns the cross-turn receipt that already records this
+// mutation for the current (user, conversation) scope, so the tool loop can
+// suppress the re-execution. It returns nil when no prior receipt exists or
+// when the lookup preconditions are not met.
+//
+// The preconditions mirror recordMutationReceipt exactly (non-nil store,
+// non-nil user, non-empty conversation, non-read-only tool) so the two
+// receipt paths stay consistent and neither can dereference a nil turn.User.
+func receiptPrior(ctx context.Context, store receipt.Store, turn *Turn, readOnly map[string]bool, toolName string, args map[string]any) *receipt.Receipt {
+	if store == nil || turn.User == nil || turn.ConvID == "" || readOnly[toolName] {
+		return nil
+	}
+	return receipt.HasReceipt(ctx, store, turn.User.Name, turn.ConvID, toolName, args)
+}
 
 // recordMutationReceipt persists a receipt for an attempted mutation tool
 // call. It is a no-op for non-attempted dispositions, read-only tools, or
