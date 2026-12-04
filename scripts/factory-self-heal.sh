@@ -33,7 +33,8 @@
 # Config (env):
 #   PAPERCLIP_API_URL      board base URL       (default http://127.0.0.1:18791)
 #   PAPERCLIP_API_KEY      operator token       (required for any board call)
-#   PAPERCLIP_CLI          board CLI path       (default: known build location)
+#   PAPERCLIP_CLI          board CLI command    (default: `paperclipai` on PATH;
+#                                              override to a full path if needed)
 #   SELF_HEAL_COMPANY_ID   company id           (required for `agent list`)
 #   SELF_HEAL_STATE_DIR    idempotency state dir (default /var/tmp/factory-self-heal)
 #   SELF_HEAL_LOG          log file            (default stderr path or state dir)
@@ -47,7 +48,9 @@ set -euo pipefail
 # Config
 # ---------------------------------------------------------------------------
 PAPERCLIP_API_URL="${PAPERCLIP_API_URL:-http://127.0.0.1:18791}"
-PAPERCLIP_CLI="${PAPERCLIP_CLI:-/home/dep/.local/share/paperclip-factory/build/pkgs/node_modules/.bin/paperclipai}"
+# Board CLI: assume `paperclipai` is on PATH; operators override PAPERCLIP_CLI
+# (e.g. via the systemd EnvironmentFile) when the binary lives elsewhere.
+PAPERCLIP_CLI="${PAPERCLIP_CLI:-paperclipai}"
 SELF_HEAL_COMPANY_ID="${SELF_HEAL_COMPANY_ID:-}"
 SELF_HEAL_STATE_DIR="${SELF_HEAL_STATE_DIR:-/var/tmp/factory-self-heal}"
 SELF_HEAL_MAX_ATTEMPTS="${SELF_HEAL_MAX_ATTEMPTS:-5}"
