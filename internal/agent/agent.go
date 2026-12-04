@@ -2417,6 +2417,21 @@ func (a *Agent) buildMessages(ctx context.Context, history []*store.Message, cur
 	// shared by both prompt paths. See buildPromptSnapshots for nil/error handling.
 	fsSnap, umSnap := a.buildPromptSnapshots(ctx)
 
+	// Collect the configured MCP tool names so the capabilities section can
+	// name them truthfully (DEP-37 P0: prevent the model from spawning a
+	// research subagent for a tool it already owns). The pool has no per-role
+	// restriction on MCP tools — each is offered to every role in the turn
+	// loop (see buildTools) — so the prompt advertises exactly the set the
+	// model can call, not a role-filtered subset.
+	var mcpNames []string
+	if a.pool != nil {
+		for _, info := range a.pool.ListToolInfos() {
+			if info.Name != "" {
+				mcpNames = append(mcpNames, info.Name)
+			}
+		}
+	}
+
 	var systemPrompt string
 	if a.cfg.LLM.SystemPrompt != "" {
 		// Operator override — start from the custom prompt, then always
@@ -2432,12 +2447,12 @@ func (a *Agent) buildMessages(ctx context.Context, history []*store.Message, cur
 				builtinNames = append(builtinNames, strings.TrimPrefix(t.Name, "builtin__"))
 			}
 		}
-		// When builtin tools are present, capabilitiesComponent bundles the
-		// behavioral guardrails (tool-call format + grounding); when there
+		// When builtin or MCP tools are present, capabilitiesComponent bundles
+		// the behavioral guardrails (tool-call format + grounding); when there
 		// are none, fall back to the standalone rules to preserve leak/
 		// hallucination protection.
-		if len(builtinNames) > 0 {
-			systemPrompt += "\n\n" + prompt.Capabilities(prompt.BuildContext{BuiltinTools: builtinNames})
+		if len(builtinNames) > 0 || len(mcpNames) > 0 {
+			systemPrompt += "\n\n" + prompt.Capabilities(prompt.BuildContext{BuiltinTools: builtinNames, MCPTools: mcpNames})
 		} else {
 			systemPrompt += "\n\n" + prompt.BehavioralRules()
 		}
@@ -2532,6 +2547,7 @@ func (a *Agent) buildMessages(ctx context.Context, history []*store.Message, cur
 			User:         a.user,
 			Skills:       skillNames,
 			BuiltinTools: builtinNames,
+			MCPTools:     mcpNames,
 			FamilyState:  fsSnap,
 			UserMemory:   umSnap,
 			// Gateway and HardBlocked left empty for now — wired by future PRs

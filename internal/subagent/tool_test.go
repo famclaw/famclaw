@@ -1,6 +1,9 @@
 package subagent
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestSpawnAgentTool_Schema(t *testing.T) {
 	tool := SpawnAgentTool()
@@ -46,5 +49,22 @@ func TestSpawnAgentTool_AllowedForRole(t *testing.T) {
 	}
 	if tool.AllowedForRole("") {
 		t.Error("empty role should NOT be allowed")
+	}
+}
+
+// TestSpawnAgentTool_DescriptionSteersDirectCall is the DEP-37 P0 guard: the
+// spawn_agent description must tell the model to use a tool it is already
+// offered directly instead of delegating that routine work to a subagent that
+// defaults to no tools.
+func TestSpawnAgentTool_DescriptionSteersDirectCall(t *testing.T) {
+	desc := SpawnAgentTool().Description
+	for _, want := range []string{
+		"tool you are already offered",
+		"call that tool directly",
+		"by default none",
+	} {
+		if !strings.Contains(desc, want) {
+			t.Errorf("spawn_agent description missing steering %q in:\n%s", want, desc)
+		}
 	}
 }

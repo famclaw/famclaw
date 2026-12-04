@@ -14,6 +14,7 @@ import (
 	"github.com/famclaw/famclaw/internal/llm"
 	"github.com/famclaw/famclaw/internal/mcp"
 	"github.com/famclaw/famclaw/internal/store"
+	"github.com/famclaw/famclaw/internal/subagent"
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
 	mcpserver "github.com/mark3labs/mcp-go/server"
 )
@@ -700,5 +701,135 @@ func TestAgentChatCompressionRenamedToolWithPolicies(t *testing.T) {
 		if !resultIDs[aid] {
 			t.Errorf("final request: orphaned call %q", aid)
 		}
+	}
+}
+
+// firstSystemPrompt returns the content of the first system-role message in a
+// recorded LLM input list, or "" when absent.
+func firstSystemPrompt(msgs []llm.Message) string {
+	for _, m := range msgs {
+		if m.Role == "system" {
+			return m.Content
+		}
+	}
+	return ""
+}
+
+// TestBuildMessagesAdvertisesConfiguredMCPTools is the DEP-37 P0 repro. The
+// 2026-12-04 incident: a configured google_calendar MCP tool existed, yet the
+// model spawned a research subagent and then claimed "no calendar tool". Root
+// cause: configured MCP tool names never reached the system-prompt
+// capabilities section, so the model had no truthful statement that it owned
+// the tool and no steering to call it directly. This test FAILS before the
+// fix (tool name + direct-call steering absent from the system prompt) and
+// PASSES after it. The tool name is opaque/provider-neutral — no calendar
+// domain logic.
+func TestBuildMessagesAdvertisesConfiguredMCPTools(t *testing.T) {
+	const toolName = "add_event"
+	model := &staleSearchChatter{script: []*llm.Message{{Role: "assistant", Content: "ok"}}}
+	db, err := store.Open(filepath.Join(t.TempDir(), "cap.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	a := buildStaleSearchAgent(t, db, staleSearchTestCfg(""), model, "cap-conv", true)
+	pool := mcp.NewPool("", false, false)
+	t.Cleanup(pool.StopAll)
+	a.pool = pool
+	server := mcpserver.NewMCPServer("ext", "1")
+	server.AddTool(mcpgo.NewTool(toolName, mcpgo.WithReadOnlyHintAnnotation(false)), func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+		return mcpgo.NewToolResultText(`{"status":"ok"}`), nil
+	})
+	if err := pool.RegisterInProcessServer("ext", server); err != nil {
+		t.Fatal(err)
+	}
+
+	msgs := a.buildMessages(context.Background(), nil, "add an event tomorrow 7pm")
+	sys := firstSystemPrompt(msgs)
+	if sys == "" {
+		t.Fatal("no system message in buildMessages output")
+	}
+	if !strings.Contains(sys, toolName) {
+		t.Errorf("configured MCP tool %q not named in the system prompt:\n%s", toolName, sys)
+	}
+	if !strings.Contains(sys, "call them directly") {
+		t.Errorf("system prompt lacks direct-call steering for configured MCP tools:\n%s", sys)
+	}
+	if !strings.Contains(sys, "do not delegate it to a subagent") {
+		t.Errorf("system prompt lacks no-delegate steering for configured MCP tools:\n%s", sys)
+	}
+}
+
+// TestMCPConfiguredToolDirectCallNoResearch is the end-to-end acceptance case:
+// a household request that a configured opaque MCP tool handles results in a
+// DIRECT tool call by the main agent — exactly one pool call, a clean receipt
+// — with no research subagent spawned even though spawn_agent is offered. The
+// model is scripted to take the direct path; the regression this pins is that
+// the system prompt advertises the configured tool (the steering that keeps a
+// real model off the research-subagent path) and that the direct call path
+// delivers one call + receipt without touching the subagent.
+func TestMCPConfiguredToolDirectCallNoResearch(t *testing.T) {
+	const toolName = "add_event"
+	const want = "Event added for tomorrow 7:00 PM."
+	model := &staleSearchChatter{script: []*llm.Message{
+		{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "cal1", Type: "function", Function: llm.ToolCallFunction{Name: toolName, Arguments: map[string]any{"desc": "ilya dj call"}}}}},
+		{Role: "assistant", Content: want},
+	}}
+	db, err := store.Open(filepath.Join(t.TempDir(), "direct.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	a := buildStaleSearchAgent(t, db, staleSearchTestCfg(""), model, "direct-conv", true)
+	// Offer spawn_agent too, so the model COULD delegate; the steered prompt
+	// keeps it on the direct path instead.
+	a.builtinTools = append(a.builtinTools, subagent.SpawnAgentTool())
+	pool := mcp.NewPool("", false, false)
+	t.Cleanup(pool.StopAll)
+	a.pool = pool
+	calls := 0
+	server := mcpserver.NewMCPServer("ext", "1")
+	server.AddTool(mcpgo.NewTool(toolName, mcpgo.WithReadOnlyHintAnnotation(false)), func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+		calls++
+		return mcpgo.NewToolResultText(`{"status":"added"}`), nil
+	})
+	if err := pool.RegisterInProcessServer("ext", server); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := a.Chat(context.Background(), "Add to my calendar tomorrow 7pm ilya dj call.", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Content != want {
+		t.Fatalf("receipt = %q, want %q", got.Content, want)
+	}
+	if calls != 1 {
+		t.Errorf("direct MCP create calls = %d, want 1 (exactly one)", calls)
+	}
+	// The direct path is two model calls (tool call + final receipt); a
+	// research subagent would have added spawn_agent traffic and a different
+	// call signature.
+	if model.calls != 2 {
+		t.Errorf("model calls = %d, want 2 (direct tool call + receipt; no subagent round-trip)", model.calls)
+	}
+	// None of the scripted responses invoked spawn_agent.
+	for i, m := range model.script {
+		for _, tc := range m.ToolCalls {
+			if strings.TrimPrefix(tc.Function.Name, "builtin__") == "spawn_agent" {
+				t.Errorf("scripted response %d spawned a research subagent instead of calling the configured tool directly", i)
+			}
+		}
+	}
+	// The first model input advertised the configured tool with steering.
+	if len(model.recorded) < 1 {
+		t.Fatal("no recorded LLM inputs")
+	}
+	sys := firstSystemPrompt(model.recorded[0])
+	if !strings.Contains(sys, toolName) {
+		t.Errorf("first model input did not name the configured MCP tool %q:\n%s", toolName, sys)
+	}
+	if !strings.Contains(sys, "do not delegate it to a subagent") {
+		t.Errorf("first model input lacked the no-delegate steering for the configured tool:\n%s", sys)
 	}
 }

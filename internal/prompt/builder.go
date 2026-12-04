@@ -22,6 +22,15 @@ type BuildContext struct {
 	Skills       []string              // skill names loaded for this user; can be empty
 	HardBlocked  []string              // hard-blocked policy categories for this user
 	BuiltinTools []string              // builtin tool bare names (e.g. "spawn_agent", "web_fetch")
+	// MCPTools are the bare names of the configured MCP tools the model can
+	// call directly this turn. The pool offers every configured MCP tool to
+	// all roles (no per-role restriction), so this is the same set the turn
+	// loop makes callable. Naming them in the capabilities section gives the
+	// model a truthful statement that it owns those tools (e.g. a configured
+	// calendar tool) so it calls them directly instead of spawning a research
+	// subagent to "find" them. Provider-neutral: no tool-name allowlists or
+	// domain routing live here.
+	MCPTools []string
 	FamilyState  *familystate.Snapshot // Phase 3.3 — may be nil (legacy callers) or UnavailableSnapshot
 	UserMemory   *usermemory.Snapshot  // Phase 4 — per-user memory; may be nil
 	Now          func() time.Time      // optional clock for the date component; nil falls back to time.Now()

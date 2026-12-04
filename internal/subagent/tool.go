@@ -17,7 +17,10 @@ func SpawnAgentTool() agentcore.Tool {
 			"calls to assemble (deep research), or tasks where you want a fresh " +
 			"context window. WHEN NOT TO USE: simple factual questions, math, " +
 			"things you can answer directly, or anything chat-flow (the subagent " +
-			"can't ask follow-up questions). Example call: " +
+			"can't ask follow-up questions). Also NOT for a task you can complete " +
+			"with a tool you are already offered this session — call that tool " +
+			"directly instead: a subagent only sees the tools you explicitly pass " +
+			"it, and by default none. Example call: " +
 			"spawn_agent({prompt: \"find three top-rated beaches near St " +
 			"Petersburg FL using current visitor reviews\", tools: [\"web_fetch\"]}). " +
 			"Leave tools empty to default to [web_fetch]. Subagents cannot spawn " +
