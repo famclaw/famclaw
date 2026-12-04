@@ -328,3 +328,119 @@ func TestExecute_BuiltinHandlerInvoked(t *testing.T) {
 		t.Errorf("final output %q missing expected summary text", out)
 	}
 }
+
+// TestExecute_TurnCapReturnsPartialResult verifies that when a subagent
+// exhausts its turn cap without producing a final answer, it returns a
+// non-empty truthful summary naming the tools it called, instead of "".
+func TestExecute_TurnCapReturnsPartialResult(t *testing.T) {
+	// Server always returns a tool call with empty content — the model
+	// never produces a final answer.
+	callCount := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		callCount++
+		resp := map[string]any{
+			"choices": []map[string]any{
+				{
+					"message": map[string]any{
+						"role":    "assistant",
+						"content": "",
+						"tool_calls": []map[string]any{
+							{
+								"id":   fmt.Sprintf("call_%d", callCount),
+								"type": "function",
+								"function": map[string]any{
+									"name":      "nonexistent_tool",
+									"arguments": map[string]any{"key": "val"},
+								},
+							},
+						},
+					},
+					"finish_reason": "tool_calls",
+				},
+			},
+			"usage": map[string]any{
+				"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15,
+			},
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(resp)
+	}))
+	defer server.Close()
+
+	cfg := Config{Prompt: "loop forever", LLMProfile: "test-local", MaxTurns: 3}
+	deps := ExecutorDeps{
+		Config:    testConfig(server.URL),
+		MaxTokens: 100,
+	}
+
+	out, err := Execute(context.Background(), cfg, deps)
+	if err == nil {
+		t.Fatal("expected error for exhausted turns, got nil")
+	}
+	if out == "" {
+		t.Errorf("expected non-empty partial result, got empty string")
+	}
+	if !strings.Contains(out, "nonexistent_tool") {
+		t.Errorf("partial result should name the tool called; got: %q", out)
+	}
+	if !strings.Contains(out, "exhausted") {
+		t.Errorf("partial result should mention turn exhaustion; got: %q", out)
+	}
+}
+
+// TestExecute_TurnCapNamesMultipleTools verifies that when the subagent
+// calls different tools across turns, the partial result names each one.
+func TestExecute_TurnCapNamesMultipleTools(t *testing.T) {
+	toolIdx := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		toolIdx++
+		toolName := "nonexistent_tool_a"
+		if toolIdx%2 == 0 {
+			toolName = "nonexistent_tool_b"
+		}
+		resp := map[string]any{
+			"choices": []map[string]any{
+				{
+					"message": map[string]any{
+						"role":    "assistant",
+						"content": "",
+						"tool_calls": []map[string]any{
+							{
+								"id":   fmt.Sprintf("call_%d", toolIdx),
+								"type": "function",
+								"function": map[string]any{
+									"name":      toolName,
+									"arguments": map[string]any{},
+								},
+							},
+						},
+					},
+					"finish_reason": "tool_calls",
+				},
+			},
+			"usage": map[string]any{
+				"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15,
+			},
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(resp)
+	}))
+	defer server.Close()
+
+	cfg := Config{Prompt: "loop", LLMProfile: "test-local", MaxTurns: 4}
+	deps := ExecutorDeps{
+		Config:    testConfig(server.URL),
+		MaxTokens: 100,
+	}
+
+	out, err := Execute(context.Background(), cfg, deps)
+	if err == nil {
+		t.Fatal("expected error for exhausted turns, got nil")
+	}
+	if out == "" {
+		t.Fatal("expected non-empty partial result, got empty string")
+	}
+	if !strings.Contains(out, "nonexistent_tool_a") || !strings.Contains(out, "nonexistent_tool_b") {
+		t.Errorf("partial result should name both tools; got: %q", out)
+	}
+}

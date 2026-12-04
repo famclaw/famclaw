@@ -99,9 +99,9 @@ func TestOfflineEmptyFinalFullChat(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Logf("response=%q policy=%q fake_model_calls=%d search_requests=%d saw_search_result=%v saw_block_feedback=%v", resp.Content, resp.PolicyAction, m.calls, requests, m.sawSearch, m.sawBlocked)
-			want := "Some tool calls succeeded. A tool marked read-only reported a failure; its effects are not verified."
+			want := `Some tool calls succeeded. "builtin__web_fetch" (marked read-only) reported a failure; its effects are not verified.`
 			if tc.cap {
-				want += " Tool iteration limit reached; remaining requested calls were not run."
+				want += ` Tool iteration limit reached; "builtin__web_search" was not run.`
 			}
 			want += "\n\nSearch snippets (full pages not checked):\n[fixture title](https://blocked.example/article)\n\"fixture snippet\""
 			if tc.blocked {

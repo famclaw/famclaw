@@ -116,7 +116,7 @@ func TestStageToolLoop_FalseCompletionNeutralization(t *testing.T) {
 				}
 			},
 			wantOutputNotEqual: "Done! I saved the file.",
-			wantOutputContains: "The tool reported a failure; some changes may still have occurred",
+			wantOutputContains: `"builtin__fail" reported a failure; some changes may still have occurred`,
 		},
 		{
 			name: "read-only builtin failure carries no mutation warning",
@@ -151,7 +151,7 @@ func TestStageToolLoop_FalseCompletionNeutralization(t *testing.T) {
 					}
 				}
 			},
-			wantOutputContains:    "A tool marked read-only reported a failure; its effects are not verified.",
+			wantOutputContains:    `"builtin__web_search" (marked read-only) reported a failure; its effects are not verified.`,
 			wantOutputNotContains: "changes may",
 		},
 		{
@@ -186,7 +186,7 @@ func TestStageToolLoop_FalseCompletionNeutralization(t *testing.T) {
 					}
 				}
 			},
-			wantOutputContains: "The tool reported a failure; some changes may still have occurred",
+			wantOutputContains: `"builtin__file_write" reported a failure; some changes may still have occurred`,
 		},
 		{
 			name: "purely conversational turn (no tool attempted)",
@@ -245,7 +245,7 @@ func TestStageToolLoop_FalseCompletionNeutralization(t *testing.T) {
 				}
 			},
 			wantOutputNotEqual: "Listo, lo he guardado.",
-			wantOutputContains: "The tool reported a failure; some changes may still have occurred",
+			wantOutputContains: `"builtin__fail" reported a failure; some changes may still have occurred`,
 		},
 		{
 			name: "German false success",
@@ -278,7 +278,7 @@ func TestStageToolLoop_FalseCompletionNeutralization(t *testing.T) {
 				}
 			},
 			wantOutputNotEqual: "Fertig, gespeichert.",
-			wantOutputContains: "The tool reported a failure; some changes may still have occurred",
+			wantOutputContains: `"builtin__fail" reported a failure; some changes may still have occurred`,
 		},
 		{
 			name: "Japanese false success",
@@ -311,7 +311,7 @@ func TestStageToolLoop_FalseCompletionNeutralization(t *testing.T) {
 				}
 			},
 			wantOutputNotEqual: "完了しました。",
-			wantOutputContains: "The tool reported a failure; some changes may still have occurred",
+			wantOutputContains: `"builtin__fail" reported a failure; some changes may still have occurred`,
 		},
 		{
 			name: "English success without tool call (should not trigger)",
@@ -458,7 +458,7 @@ func TestStageToolLoop_FalseCompletionNeutralization(t *testing.T) {
 				}
 			},
 			wantOutputNotEqual: "Done — all taken care of!",
-			wantOutputContains: "The tool reported a failure; some changes may still have occurred",
+			wantOutputContains: `"builtin__fail" reported a failure; some changes may still have occurred`,
 		},
 		{
 			name: "model already mentions failure — note still prepended (no silent skip)",
@@ -491,7 +491,7 @@ func TestStageToolLoop_FalseCompletionNeutralization(t *testing.T) {
 				}
 			},
 			wantOutputNotEqual: "Sorry, all my tools failed to run.",
-			wantOutputContains: "The tool reported a failure; some changes may still have occurred",
+			wantOutputContains: `"builtin__fail" reported a failure; some changes may still have occurred`,
 		},
 		{
 			name: "cap exhausted: model never stops, notes lead and last text is preserved (language-independent)",
@@ -534,7 +534,7 @@ func TestStageToolLoop_FalseCompletionNeutralization(t *testing.T) {
 					}
 				}
 			},
-			wantOutputExact: "The tool reported a failure; some changes may still have occurred. Verify before trying again. Tool iteration limit reached; remaining requested calls were not run.\n\nLet me check...",
+			wantOutputExact: "\"builtin__fail\" reported a failure; some changes may still have occurred. Verify before trying again. Tool iteration limit reached; \"builtin__fail\" was not run.\n\nLet me check...",
 		},
 	}
 
@@ -693,8 +693,8 @@ func TestShouldPrependFailureNote(t *testing.T) {
 }
 
 func TestOutcomeCapDisclosurePrecedesIntermediateText(t *testing.T) {
-	const capNote = "Tool iteration limit reached; remaining requested calls were not run."
-	const warning = "The tool reported a failure; some changes may still have occurred. Verify before trying again."
+	const capNote = `Tool iteration limit reached; "builtin__operation" was not run.`
+	const warning = `"builtin__operation" reported a failure; some changes may still have occurred. Verify before trying again.`
 	for _, tc := range []struct {
 		name, text string
 		fail       bool
