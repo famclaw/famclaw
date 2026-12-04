@@ -6,6 +6,7 @@ package web
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"embed"
 	"encoding/hex"
@@ -673,13 +674,22 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 
-			// If it was a policy block, we didn't stream — send full message now
+			// If it was a policy block, we didn't stream — send the assistant
+			// message now. For request_approval the parent notification runs in
+			// the background (below); its saved-vs-delivered-vs-failed outcome
+			// arrives later as a separate 'approval_delivery' event, so the
+			// child's chat loop is never blocked on the gateway.
+			approvalID := ""
+			if resp.PolicyAction == "request_approval" {
+				approvalID = newApprovalID()
+			}
 			if resp.PolicyAction != "allow" {
 				s.sendWS(client, "message", map[string]any{
 					"role":          "assistant",
 					"content":       resp.Content,
 					"policy_action": resp.PolicyAction,
 					"category":      resp.Category,
+					"approval_id":   approvalID,
 				})
 			} else {
 				// Signal end of stream
@@ -689,9 +699,20 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 				})
 			}
 
-			// Notify parent if approval needed
+			// Kick off the parent notification in the background so the chat
+			// loop is never blocked on the gateway. It runs on the server
+			// lifetime (not the request context) so the notification survives a
+			// child disconnect, and emits a follow-up 'approval_delivery' event
+			// with the true delivery outcome.
 			if resp.PolicyAction == "request_approval" {
-				s.enqueueApproval(userCfg, string(resp.Category), payload.Text)
+				s.runApprovalInBackground(userCfg, string(resp.Category), payload.Text,
+					func(status ApprovalDeliveryStatus, _ error) {
+						s.sendWS(client, "approval_delivery", map[string]any{
+							"delivery_status": status,
+							"category":        string(resp.Category),
+							"approval_id":     approvalID,
+						})
+					})
 			}
 
 			// Broadcast dashboard update
@@ -1176,9 +1197,28 @@ func (s *Server) decideURLs(a *store.Approval) (approve, deny string) {
 	return approve, deny
 }
 
-// enqueueApproval keeps the approval independent of the chat connection while
-// bounding the work by both the server lifetime and an operation deadline.
-func (s *Server) enqueueApproval(user *config.UserConfig, category, queryText string) {
+// newApprovalID returns a short identifier unique to a single in-flight
+// approval so the web client can match a request_approval message to its later
+// approval_delivery outcome. Category alone is not unique when two approvals of
+// the same category (e.g. two social-media requests) are in flight at once, so
+// the client keys its pending-bubble Map by this ID instead. It uses 8 random
+// bytes (64 bits of entropy) and falls back to a Unix-nanosecond stamp only if
+// crypto/rand is unavailable.
+func newApprovalID() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("ap-%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b[:])
+}
+
+// runApprovalInBackground persists and notifies an approval in a tracked
+// background goroutine so the child's chat loop is never blocked on the
+// gateway. The work is bounded by both the server lifetime (cancelled on
+// shutdown and observed by WaitForBackground) and an operation deadline. onDone
+// is invoked with the delivery outcome once requestApproval settles; it may be
+// nil for callers that only care about the tracked side effects.
+func (s *Server) runApprovalInBackground(user *config.UserConfig, category, queryText string, onDone func(ApprovalDeliveryStatus, error)) {
 	s.bgMu.Lock()
 	if s.lifetimeCtx == nil {
 		s.bgMu.Unlock()
@@ -1196,13 +1236,37 @@ func (s *Server) enqueueApproval(user *config.UserConfig, category, queryText st
 		defer s.bgWG.Done()
 		ctx, cancel := context.WithTimeout(s.lifetimeCtx, 30*time.Second)
 		defer cancel()
-		s.requestApproval(ctx, user, category, queryText)
+		status, err := s.requestApproval(ctx, user, category, queryText)
+		if err != nil {
+			log.Printf("[web] approval %s: delivery=%s err=%v", user.Name, status, err)
+		}
+		if onDone != nil {
+			onDone(status, err)
+		}
 	}()
 }
 
+// ApprovalDeliveryStatus reports the outcome of an approval save+notify
+// operation so the child's UI can distinguish saved vs delivered vs failed.
+type ApprovalDeliveryStatus string
+
+const (
+	// ApprovalDeliveryStoreError means the approval could not be persisted.
+	ApprovalDeliveryStoreError ApprovalDeliveryStatus = "store_error"
+	// ApprovalDeliveryFailed means the approval was persisted but the parent
+	// notification could not be delivered.
+	ApprovalDeliveryFailed ApprovalDeliveryStatus = "notification_failed"
+	// ApprovalDeliveryDelivered means the approval was persisted and the
+	// parent notification was sent successfully (or was already sent).
+	ApprovalDeliveryDelivered ApprovalDeliveryStatus = "delivered"
+)
+
 // requestApproval persists an approval and notifies the parent using the
-// bounded server-lifetime context supplied by the caller.
-func (s *Server) requestApproval(ctx context.Context, user *config.UserConfig, category, queryText string) {
+// bounded server-lifetime context supplied by the caller. It returns a
+// delivery status so the child's UI can distinguish saved vs delivered vs failed.
+// Uses NotifyApprovalOnce for idempotent delivery: a repeat request recovers a
+// missed notification without duplicating a delivered one.
+func (s *Server) requestApproval(ctx context.Context, user *config.UserConfig, category, queryText string) (ApprovalDeliveryStatus, error) {
 	import_approval_id := agent.ApprovalID(user.Name, category)
 	a := &store.Approval{
 		ID:          import_approval_id,
@@ -1212,17 +1276,22 @@ func (s *Server) requestApproval(ctx context.Context, user *config.UserConfig, c
 		Category:    category,
 		QueryText:   queryText,
 	}
-	isNew, err := s.db.UpsertApproval(ctx, a)
+	_, err := s.db.UpsertApproval(ctx, a)
 	if err != nil {
 		log.Printf("[web] approval upsert: %v", err)
-		return
+		return ApprovalDeliveryStoreError, err
 	}
-	if isNew && s.notifier != nil {
+	if s.notifier != nil {
 		approveURL, denyURL := s.decideURLs(a)
-		if err := s.notifier.Notify(ctx, a, approveURL, denyURL); err != nil {
+		err := s.db.NotifyApprovalOnce(ctx, s.lifetimeCtx, import_approval_id, func() error {
+			return s.notifier.Notify(ctx, a, approveURL, denyURL)
+		})
+		if err != nil {
 			log.Print("[web] approval notification failed; see notifier logs for details")
+			return ApprovalDeliveryFailed, err
 		}
 	}
+	return ApprovalDeliveryDelivered, nil
 }
 
 // spawnBackground runs fn in a fire-and-forget goroutine tracked on bgWG.

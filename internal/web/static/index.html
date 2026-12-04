@@ -698,6 +698,7 @@ const state = {
   guest: false,          // true when there is no session: grid is the public directory
   mode: 'chat',           // 'chat' | 'dashboard'
   streamingMsg: null,     // DOM element being streamed into
+  pendingApprovalBubbles: new Map(), // approval_id → assistant bubble awaiting its async delivery outcome
 };
 
 // ── Boot ──────────────────────────────────────────────────────────────────────
@@ -818,6 +819,17 @@ function connectWS(userName) {
   };
 }
 
+// Human-readable note appended to an approval message once the async parent
+// notification settles, distinguishing saved vs delivered vs failed.
+function approvalDeliveryNote(status) {
+  const notes = {
+    delivered: ' Your parent has been notified.',
+    notification_failed: ' Your request was saved, but your parent could not be notified yet. Ask again in a moment.',
+    store_error: ' Sorry, I could not save your request. Please try again.'
+  };
+  return notes[status] || '';
+}
+
 function handleWSMessage(msg) {
   switch (msg.type) {
     case 'typing':
@@ -831,7 +843,22 @@ function handleWSMessage(msg) {
       break;
     case 'message':
       hideTyping();
-      addMessage('assistant', msg.payload.content, msg.payload.policy_action);
+      // For request_approval the parent notification is in flight; its
+      // saved-vs-delivered-vs-failed outcome arrives later as
+      // 'approval_delivery' and is appended to this bubble.
+      const bubble = addMessage('assistant', msg.payload.content, msg.payload.policy_action);
+      if (msg.payload.policy_action === 'request_approval' && msg.payload.approval_id) {
+        state.pendingApprovalBubbles.set(msg.payload.approval_id, bubble);
+      }
+      break;
+    case 'approval_delivery':
+      if (msg.payload.approval_id && msg.payload.delivery_status) {
+        const pending = state.pendingApprovalBubbles.get(msg.payload.approval_id);
+        if (pending) {
+          pending.textContent += approvalDeliveryNote(msg.payload.delivery_status);
+        }
+      }
+      if (msg.payload.approval_id) state.pendingApprovalBubbles.delete(msg.payload.approval_id);
       break;
     case 'dashboard_update':
       if (state.mode === 'dashboard') loadDashboard();
