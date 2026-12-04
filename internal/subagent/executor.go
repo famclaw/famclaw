@@ -198,6 +198,7 @@ func Execute(ctx context.Context, cfg Config, deps ExecutorDeps) (string, error)
 		maxTokens = 2048
 	}
 
+	var calledToolNames []string
 	for i := 0; i < maxTurns; i++ {
 		var msg *llm.Message
 		var err error
@@ -214,6 +215,11 @@ func Execute(ctx context.Context, cfg Config, deps ExecutorDeps) (string, error)
 		// No tool calls — we're done
 		if len(msg.ToolCalls) == 0 {
 			return msg.Content, nil
+		}
+
+		// Track tool names for the partial-result summary at turn cap.
+		for _, tc := range msg.ToolCalls {
+			calledToolNames = append(calledToolNames, tc.Function.Name)
 		}
 
 		// Append assistant message with tool calls
@@ -241,7 +247,13 @@ func Execute(ctx context.Context, cfg Config, deps ExecutorDeps) (string, error)
 			return messages[i].Content, nil
 		}
 	}
-	return "", fmt.Errorf("subagent exhausted %d turns without producing output", maxTurns)
+	// No assistant text: build a truthful partial summary from tool calls.
+	unique := uniqueStrings(calledToolNames)
+	if len(unique) > 0 {
+		summary := fmt.Sprintf("Subagent exhausted %d turns. Tools called: %s. No final answer was produced; continue from this point.", maxTurns, strings.Join(unique, ", "))
+		return summary, fmt.Errorf("subagent exhausted %d turns without a final answer", maxTurns)
+	}
+	return fmt.Sprintf("Subagent exhausted %d turns without producing output or calling tools.", maxTurns), fmt.Errorf("subagent exhausted %d turns without producing output", maxTurns)
 }
 
 // dispatchSubagentTool routes one tool call to either the parent's builtin
@@ -301,9 +313,9 @@ func dispatchSubagentTool(
 				cause = agentcore.MCPUncertainCauseSuffix(err)
 			}
 			if mcpReadOnly[name] {
-				return agentcore.ToolOutcomeUncertainReadOnly + cause, true
+				return fmt.Sprintf("Tool %q outcome uncertain. It is marked read-only; its effects are not verified. Verify before trying again.%s", name, cause), true
 			}
-			return agentcore.ToolOutcomeUncertainChangesMayHaveOccurred + cause, true
+			return fmt.Sprintf("Tool %q outcome uncertain; some changes may have occurred. Verify before trying again.%s", name, cause), true
 		}
 		if result.IsError {
 			log.Printf("[subagent] tool reported an error (%s)", duration)
@@ -321,4 +333,18 @@ func dispatchSubagentTool(
 
 	log.Printf("[subagent] tool_unknown: %s", name)
 	return "", false
+}
+
+// uniqueStrings returns the input slice with duplicates removed, preserving
+// first-occurrence order.
+func uniqueStrings(in []string) []string {
+	seen := make(map[string]bool, len(in))
+	var out []string
+	for _, s := range in {
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
 }

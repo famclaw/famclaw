@@ -394,8 +394,8 @@ func TestOutcomeWarning_BothFailureCategories(t *testing.T) {
 	// re-worded for the success case, so check the success-qualified forms.
 	calls = append([]ToolResult{{ToolName: "builtin__web_fetch", Disposition: DispositionAttempted, Outcome: OutcomeSuccess}}, calls...)
 	s = strings.ToLower(outcomeWarning(calls, registry))
-	const mutNoteSuccess = "another reported a failure; some changes may have occurred"
-	const roNoteSuccess = "a tool marked read-only reported a failure"
+	const mutNoteSuccess = "reported a failure; some changes may have occurred"
+	const roNoteSuccess = "(marked read-only) reported a failure"
 	if iMut, iRO := strings.Index(s, mutNoteSuccess), strings.Index(s, roNoteSuccess); iMut < 0 || iRO < 0 {
 		t.Errorf("with a success present the warning must still contain both notes, got: %q", s)
 	}
@@ -543,6 +543,112 @@ func TestUnavailableToolRetryAndHistoryRemainSkipped(t *testing.T) {
 			}
 			if !strings.Contains(text.String(), "tool unavailable; not run") || strings.Contains(text.String(), "blocked by policy") || strings.Contains(text.String(), secret) {
 				t.Errorf("unavailable feedback missing or unsafe: %q", text.String())
+			}
+		})
+	}
+}
+
+// TestOutcomeWarningNamesSpecificTools verifies that the outcome warning
+// names the exact tool(s) that failed or produced an uncertain outcome,
+// instead of the generic "another reported a failure".
+func TestOutcomeWarningNamesSpecificTools(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		calls   []ToolResult
+		tools   []Tool
+		present []string
+		absent  []string
+	}{
+		{
+			name: "single mutation failure names the tool",
+			calls: []ToolResult{
+				{ToolName: "builtin__file_write", Disposition: DispositionAttempted, Outcome: OutcomeFailure},
+			},
+			tools:   []Tool{{Name: "builtin__file_write"}},
+			present: []string{`"builtin__file_write"`, "reported a failure", "some changes may still have occurred"},
+			absent:  []string{"another reported"},
+		},
+		{
+			name: "single read-only failure names the tool",
+			calls: []ToolResult{
+				{ToolName: "builtin__web_search", Disposition: DispositionAttempted, Outcome: OutcomeFailure},
+			},
+			tools:   []Tool{{Name: "builtin__web_search", ReadOnly: true}},
+			present: []string{`"builtin__web_search"`, "(marked read-only)", "its effects are not verified"},
+			absent:  []string{"changes may"},
+		},
+		{
+			name: "multiple mutation failures name all tools",
+			calls: []ToolResult{
+				{ToolName: "builtin__file_write", Disposition: DispositionAttempted, Outcome: OutcomeFailure},
+				{ToolName: "mcp__db_update", Disposition: DispositionAttempted, Outcome: OutcomeFailure},
+			},
+			tools:   []Tool{{Name: "builtin__file_write"}, {Name: "mcp__db_update"}},
+			present: []string{`"builtin__file_write"`, `"mcp__db_update"`, "and"},
+			absent:  []string{"another reported"},
+		},
+		{
+			name: "mutation uncertain names the tool",
+			calls: []ToolResult{
+				{ToolName: "mcp__db_write", Disposition: DispositionAttempted, Outcome: OutcomeUnknown},
+			},
+			tools:   []Tool{{Name: "mcp__db_write"}},
+			present: []string{`"mcp__db_write"`, "outcome is uncertain", "some changes may have occurred"},
+			absent:  []string{"another"},
+		},
+		{
+			name: "read-only uncertain names the tool",
+			calls: []ToolResult{
+				{ToolName: "builtin__web_fetch", Disposition: DispositionAttempted, Outcome: OutcomeUnknown},
+			},
+			tools:   []Tool{{Name: "builtin__web_fetch", ReadOnly: true}},
+			present: []string{`"builtin__web_fetch"`, "(marked read-only)", "outcome is uncertain"},
+			absent:  []string{"changes may have occurred"},
+		},
+		{
+			name: "success plus mutation failure names the failed tool",
+			calls: []ToolResult{
+				{ToolName: "builtin__web_search", Disposition: DispositionAttempted, Outcome: OutcomeSuccess},
+				{ToolName: "builtin__file_write", Disposition: DispositionAttempted, Outcome: OutcomeFailure},
+			},
+			tools:   []Tool{{Name: "builtin__web_search", ReadOnly: true}, {Name: "builtin__file_write"}},
+			present: []string{"succeeded", `"builtin__file_write"`, "some changes may have occurred"},
+			absent:  []string{"another reported"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := outcomeWarning(tc.calls, tc.tools)
+			for _, p := range tc.present {
+				if !strings.Contains(s, p) {
+					t.Errorf("warning missing %q: %q", p, s)
+				}
+			}
+			for _, a := range tc.absent {
+				if strings.Contains(s, a) {
+					t.Errorf("warning should not contain %q: %q", a, s)
+				}
+			}
+		})
+	}
+}
+
+// TestFormatToolNames verifies the formatToolNames helper.
+func TestFormatToolNames(t *testing.T) {
+	for _, tc := range []struct {
+		names []string
+		want  string
+	}{
+		{nil, "a tool"},
+		{[]string{}, "a tool"},
+		{[]string{""}, "a tool"},
+		{[]string{"foo"}, `"foo"`},
+		{[]string{"foo", "bar"}, `"foo" and "bar"`},
+		{[]string{"foo", "bar", "baz"}, `"foo", "bar", and "baz"`},
+		{[]string{"foo", "foo"}, `"foo"`},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			if got := formatToolNames(tc.names); got != tc.want {
+				t.Errorf("formatToolNames(%v) = %q, want %q", tc.names, got, tc.want)
 			}
 		})
 	}

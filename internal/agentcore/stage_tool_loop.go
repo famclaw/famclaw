@@ -742,7 +742,16 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 			// answer: it still requests calls the budget prevented us from
 			// executing. Lead with the disclosure notes and preserve the
 			// intermediate text rather than replacing it.
-			capNote := "Tool iteration limit reached; remaining requested calls were not run."
+			var capNames []string
+			for _, pc := range pendingCalls {
+				capNames = append(capNames, pc.Function.Name)
+			}
+			var capNote string
+			if len(capNames) == 1 {
+				capNote = fmt.Sprintf("Tool iteration limit reached; %s was not run.", formatToolNames(capNames))
+			} else {
+				capNote = fmt.Sprintf("Tool iteration limit reached; %d requested calls were not run: %s.", len(capNames), formatToolNames(capNames))
+			}
 			if warning != "" {
 				capNote = warning + " " + capNote
 			}
@@ -840,7 +849,8 @@ func outcomeWarningWithIndex(calls []ToolResult, readOnly map[string]bool) strin
 	}
 
 	var success bool
-	var mutationFailure, readOnlyFailure, mutationUnknown, readOnlyUnknown bool
+	var mutationFailures, readOnlyFailures []string
+	var mutationUnknowns, readOnlyUnknowns []string
 	var denied, pending, skipped bool
 	for _, call := range calls {
 		switch call.Disposition {
@@ -850,15 +860,15 @@ func outcomeWarningWithIndex(calls []ToolResult, readOnly map[string]bool) strin
 				success = true
 			case OutcomeFailure:
 				if isReadOnly(call.ToolName) {
-					readOnlyFailure = true
+					readOnlyFailures = append(readOnlyFailures, call.ToolName)
 				} else {
-					mutationFailure = true
+					mutationFailures = append(mutationFailures, call.ToolName)
 				}
 			default:
 				if isReadOnly(call.ToolName) {
-					readOnlyUnknown = true
+					readOnlyUnknowns = append(readOnlyUnknowns, call.ToolName)
 				} else {
-					mutationUnknown = true
+					mutationUnknowns = append(mutationUnknowns, call.ToolName)
 				}
 			}
 		case DispositionDenied:
@@ -875,24 +885,24 @@ func outcomeWarningWithIndex(calls []ToolResult, readOnly map[string]bool) strin
 	// read-only failure (likewise both uncertain outcomes), and silently
 	// dropping a category would hide it from the warning. Mutation notes
 	// come first — they are the more important ones.
-	if mutationFailure && success {
-		notes = append(notes, "Some tool calls succeeded, but another reported a failure; some changes may have occurred. Verify before trying again.")
-	} else if mutationFailure {
-		notes = append(notes, "The tool reported a failure; some changes may still have occurred. Verify before trying again.")
+	if len(mutationFailures) > 0 && success {
+		notes = append(notes, fmt.Sprintf("Some tool calls succeeded, but %s reported a failure; some changes may have occurred. Verify before trying again.", formatToolNames(mutationFailures)))
+	} else if len(mutationFailures) > 0 {
+		notes = append(notes, fmt.Sprintf("%s reported a failure; some changes may still have occurred. Verify before trying again.", formatToolNames(mutationFailures)))
 	}
-	if readOnlyFailure && success {
-		notes = append(notes, "Some tool calls succeeded. A tool marked read-only reported a failure; its effects are not verified.")
-	} else if readOnlyFailure {
-		notes = append(notes, "A tool marked read-only reported a failure; its effects are not verified.")
+	if len(readOnlyFailures) > 0 && success {
+		notes = append(notes, fmt.Sprintf("Some tool calls succeeded. %s (marked read-only) reported a failure; its effects are not verified.", formatToolNames(readOnlyFailures)))
+	} else if len(readOnlyFailures) > 0 {
+		notes = append(notes, fmt.Sprintf("%s (marked read-only) reported a failure; its effects are not verified.", formatToolNames(readOnlyFailures)))
 	}
-	if success && (mutationUnknown || readOnlyUnknown) && !mutationFailure && !readOnlyFailure {
+	if success && (len(mutationUnknowns) > 0 || len(readOnlyUnknowns) > 0) && len(mutationFailures) == 0 && len(readOnlyFailures) == 0 {
 		notes = append(notes, "Some tool calls succeeded.")
 	}
-	if mutationUnknown {
-		notes = append(notes, "A tool outcome is uncertain; some changes may have occurred. Verify before trying again.")
+	if len(mutationUnknowns) > 0 {
+		notes = append(notes, fmt.Sprintf("%s outcome is uncertain; some changes may have occurred. Verify before trying again.", formatToolNames(mutationUnknowns)))
 	}
-	if readOnlyUnknown {
-		notes = append(notes, "The outcome of a tool marked read-only is uncertain; its effects are not verified.")
+	if len(readOnlyUnknowns) > 0 {
+		notes = append(notes, fmt.Sprintf("%s (marked read-only) outcome is uncertain; its effects are not verified.", formatToolNames(readOnlyUnknowns)))
 	}
 	if denied {
 		notes = append(notes, "A tool call was denied and was not run.")
@@ -904,6 +914,37 @@ func outcomeWarningWithIndex(calls []ToolResult, readOnly map[string]bool) strin
 		notes = append(notes, "A tool call was skipped and was not run.")
 	}
 	return strings.Join(notes, " ")
+}
+
+// formatToolNames renders a list of tool names as a quoted, human-readable
+// phrase. Empty or duplicate names are filtered; when no names remain it
+// falls back to the generic "a tool" so existing callers without tool
+// names are unaffected.
+func formatToolNames(names []string) string {
+	seen := make(map[string]bool)
+	var unique []string
+	for _, n := range names {
+		if n == "" || seen[n] {
+			continue
+		}
+		seen[n] = true
+		unique = append(unique, n)
+	}
+	if len(unique) == 0 {
+		return "a tool"
+	}
+	quoted := make([]string, len(unique))
+	for i, n := range unique {
+		quoted[i] = fmt.Sprintf("%q", n)
+	}
+	switch len(quoted) {
+	case 1:
+		return quoted[0]
+	case 2:
+		return quoted[0] + " and " + quoted[1]
+	default:
+		return strings.Join(quoted[:len(quoted)-1], ", ") + ", and " + quoted[len(quoted)-1]
+	}
 }
 
 // injectToolError appends a tool-error message to llmMsgs and records a
