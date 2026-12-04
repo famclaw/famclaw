@@ -294,7 +294,7 @@ action_cap_runaway_requeue() {
     fi
   done < <(printf '%s' "$issues_json" | jq -r '
     (.issues // .)[]
-    | select(.attempts // .requeueCount // null != null)
+    | select((.attempts // .requeueCount) != null)
     | [(.identifier // .id),
        ((.attempts // .requeueCount // 0) | tostring),
        ((.hasDoneOrMergedPr // .prMerged // false) | tostring),

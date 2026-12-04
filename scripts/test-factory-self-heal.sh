@@ -98,14 +98,33 @@ if command -v jq >/dev/null 2>&1; then
  {"id":"agent-dead","status":"error","lastRunStatus":"timed_out","lastActivityAt":"$old_iso"},
  {"id":"agent-recent","status":"error","lastRunStatus":"timed_out","lastActivityAt":"$recent_iso"},
  {"id":"agent-idle","status":"idle","lastRunStatus":"timed_out","lastActivityAt":"$old_iso"}
+ ]}
+EOF
+  )"
+  # Issue fixture:
+  #   DEP-A self-block (needs_attention, 0 blockers, no terminal, assignee set)
+  #   DEP-B still has unresolved blockers (blocked)
+  #   DEP-C has a terminal blocker (needs_attention)
+  #   DEP-R runaway: 8 attempts, no done/merged PR
+  #   DEP-P 9 attempts but has a done/merged PR
+  #   DEP-A also carries attempts:2 so it stays under the cap in action 3.
+  FIXTURE_ISSUES="$(cat <<'EOF'
+{"issues":[
+ {"identifier":"DEP-A","status":"needs_attention","unresolvedBlockerCount":0,"terminalBlocker":null,"assigneeAgentId":"agent-x","attempts":2,"hasDoneOrMergedPr":false},
+ {"identifier":"DEP-B","status":"blocked","unresolvedBlockerCount":2,"terminalBlocker":null,"attempts":1,"hasDoneOrMergedPr":false},
+ {"identifier":"DEP-C","status":"needs_attention","unresolvedBlockerCount":0,"terminalBlocker":"auth-failed","attempts":1,"hasDoneOrMergedPr":false},
+ {"identifier":"DEP-R","status":"in_progress","attempts":8,"hasDoneOrMergedPr":false},
+ {"identifier":"DEP-P","status":"in_progress","attempts":9,"hasDoneOrMergedPr":true}
 ]}
 EOF
   )"
 
-  # Board client stub: serve the fixture for `agent list`, record every write.
+  # Board client stub: serve fixtures for list, record every write.
   pc() {
-    if [[ "$1" == "agent" && "$2" == "list" ]]; then
+    if [[ "${1:-}" == "agent" && "${2:-}" == "list" ]]; then
       printf '%s\n' "$FIXTURE_AGENTS"
+    elif [[ "${1:-}" == "issue" && "${2:-}" == "list" ]]; then
+      printf '%s\n' "$FIXTURE_ISSUES"
     else
       printf 'CALL\t%s\t%s\n' "${1:-}" "${2:-}" >> "$CALLS_FILE"
       return 0
@@ -149,6 +168,56 @@ EOF
   else
     ok "apply: skipped agents left untouched"
   fi
+
+  # --- action 2: clear-empty-blocked ----------------------------------------
+  DRY_RUN=1
+  : > "$CALLS_FILE"
+  out_file="$(mktemp)"
+  action_clear_empty_blocked > "$out_file"
+  assert_contains "dry-run: self-blocked issue is flagged release-and-retodo" \
+    "$out_file" 'id=DEP-A decision=release-and-retodo'
+  assert_contains "dry-run: issue with unresolved blockers is skipped" \
+    "$out_file" 'id=DEP-B decision=skip:has-unresolved-blockers'
+  assert_contains "dry-run: issue with a terminal blocker is skipped" \
+    "$out_file" 'id=DEP-C decision=skip:has-terminal-blocker'
+  if [[ -s "$CALLS_FILE" ]]; then
+    bad "dry-run(action2): unexpected writes -> $(cat "$CALLS_FILE")"
+  else
+    ok "dry-run(action2): no board writes issued"
+  fi
+  rm -f "$out_file"
+  DRY_RUN=0
+  : > "$CALLS_FILE"
+  action_clear_empty_blocked >/dev/null
+  release_count="$(grep -c $'\tissue\trelease' "$CALLS_FILE" 2>/dev/null || true)"
+  update_count="$(grep -c $'\tissue\tupdate' "$CALLS_FILE" 2>/dev/null || true)"
+  assert_eq "apply(action2): exactly one release" "${release_count:-0}" "1"
+  assert_eq "apply(action2): exactly one re-todo update" "${update_count:-0}" "1"
+
+  # --- action 3: cap-runaway-requeue ----------------------------------------
+  DRY_RUN=1
+  : > "$CALLS_FILE"
+  out_file="$(mktemp)"
+  action_cap_runaway_requeue > "$out_file"
+  assert_contains "dry-run(action3): runaway issue is escalated needs-human-notify" \
+    "$out_file" 'id=DEP-R decision=needs-human-notify'
+  assert_contains "dry-run(action3): issue with done/merged PR is skipped" \
+    "$out_file" 'id=DEP-P decision=skip:has-done-or-merged-pr'
+  assert_contains "dry-run(action3): under-cap issue is skipped" \
+    "$out_file" 'id=DEP-A decision=skip:under-cap'
+  if [[ -s "$CALLS_FILE" ]]; then
+    bad "dry-run(action3): unexpected writes -> $(cat "$CALLS_FILE")"
+  else
+    ok "dry-run(action3): no board writes issued"
+  fi
+  rm -f "$out_file"
+  DRY_RUN=0
+  : > "$CALLS_FILE"
+  action_cap_runaway_requeue >/dev/null
+  na_count="$(grep -c $'\tissue\tupdate' "$CALLS_FILE" 2>/dev/null || true)"
+  comment_count="$(grep -c $'\tissue\tcomment' "$CALLS_FILE" 2>/dev/null || true)"
+  assert_eq "apply(action3): exactly one needs_attention update" "${na_count:-0}" "1"
+  assert_eq "apply(action3): exactly one supervisor-notify comment" "${comment_count:-0}" "1"
 
   rm -rf "$SELF_HEAL_STATE_DIR" "$CALLS_FILE"
 else
