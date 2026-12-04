@@ -29,6 +29,9 @@ fail=0
 ok()  { printf '  \033[32m✓\033[0m %s\n' "$1"; pass=$((pass + 1)); }
 bad() { printf '  \033[31m✗\033[0m %s\n' "$1" >&2; fail=$((fail + 1)); }
 assert_eq() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (got '$2', want '$3')"; fi; }
+assert_contains() { # $1 desc, $2 file, $3 fixed pattern
+  if grep -qF -- "$3" "$2" 2>/dev/null; then ok "$1"; else bad "$1 (missing '$3' in $2)"; fi
+}
 
 # Fix the thresholds so expectations are explicit & independent of env.
 SELF_HEAL_SESSION_DEAD_MIN=15
@@ -75,8 +78,82 @@ assert_eq "skips at exactly the cap (must be strictly >)" \
   "$(decide_runaway 5 false 5)" "skip:under-cap"
 assert_eq "skips below the cap" \
   "$(decide_runaway 3 false 5)" "skip:under-cap"
-assert_eq "honors a custom cap" \
-  "$(decide_runaway 3 false 2)" "needs-human-notify"
+ assert_eq "honors a custom cap" \
+   "$(decide_runaway 3 false 2)" "needs-human-notify"
+
+# --- snapshot test: reader -> decider -> report pipeline (action 1) ---------
+# Stubs the board client (`pc`) with a fixture agent list so we can prove the
+# jq reader maps real-shape JSON onto the decision functions and the runner
+# reports the right actions in dry-run, and issues the exact board writes in
+# apply mode. No live board / creds required.
+if command -v jq >/dev/null 2>&1; then
+  SELF_HEAL_STATE_DIR="$(mktemp -d)"
+  SELF_HEAL_LOG=""
+  SELF_HEAL_COMPANY_ID="test-company"
+  CALLS_FILE="$(mktemp)"
+  recent_iso="$(date -u -d '-5 minutes' +%Y-%m-%dT%H:%M:%SZ)"
+  old_iso="2020-01-01T00:00:00Z"
+  FIXTURE_AGENTS="$(cat <<EOF
+{"agents":[
+ {"id":"agent-dead","status":"error","lastRunStatus":"timed_out","lastActivityAt":"$old_iso"},
+ {"id":"agent-recent","status":"error","lastRunStatus":"timed_out","lastActivityAt":"$recent_iso"},
+ {"id":"agent-idle","status":"idle","lastRunStatus":"timed_out","lastActivityAt":"$old_iso"}
+]}
+EOF
+  )"
+
+  # Board client stub: serve the fixture for `agent list`, record every write.
+  pc() {
+    if [[ "$1" == "agent" && "$2" == "list" ]]; then
+      printf '%s\n' "$FIXTURE_AGENTS"
+    else
+      printf 'CALL\t%s\t%s\n' "${1:-}" "${2:-}" >> "$CALLS_FILE"
+      return 0
+    fi
+  }
+
+  # dry-run: correct decisions, and NO board writes issued.
+  DRY_RUN=1
+  out_file="$(mktemp)"
+  action_recover_error_agents > "$out_file"
+  assert_contains "dry-run: dead timed-out agent is flagged reset-and-wake" \
+    "$out_file" 'id=agent-dead decision=reset-and-wake'
+  assert_contains "dry-run: recent-session agent is skipped" \
+    "$out_file" 'id=agent-recent decision=skip:session-recent'
+  assert_contains "dry-run: idle agent is skipped (not-error)" \
+    "$out_file" 'id=agent-idle decision=skip:not-error'
+  if [[ -s "$CALLS_FILE" ]]; then
+    bad "dry-run: unexpected board writes -> $(cat "$CALLS_FILE")"
+  else
+    ok "dry-run: no board writes issued"
+  fi
+  rm -f "$out_file"
+
+  # apply: only the eligible agent is reset + woken; cooldown file written.
+  DRY_RUN=0
+  : > "$CALLS_FILE"
+  action_recover_error_agents >/dev/null
+  reset_count="$(grep -c 'runtime-state:reset-session' "$CALLS_FILE" 2>/dev/null || true)"
+  wake_count="$(grep -c $'\tagent\twake' "$CALLS_FILE" 2>/dev/null || true)"
+  assert_eq "apply: exactly one reset-session write" "${reset_count:-0}" "1"
+  assert_eq "apply: exactly one wake write" "${wake_count:-0}" "1"
+  if [[ -f "$SELF_HEAL_STATE_DIR/agent-agent-dead.last-recovery" ]]; then
+    ok "apply: cooldown state recorded for the recovered agent"
+  else
+    bad "apply: no cooldown state recorded"
+  fi
+  # recent + idle agents must not have been touched
+  if [[ -f "$SELF_HEAL_STATE_DIR/agent-agent-recent.last-recovery" \
+     || -f "$SELF_HEAL_STATE_DIR/agent-agent-idle.last-recovery" ]]; then
+    bad "apply: a skipped agent was touched"
+  else
+    ok "apply: skipped agents left untouched"
+  fi
+
+  rm -rf "$SELF_HEAL_STATE_DIR" "$CALLS_FILE"
+else
+  echo "  (skipping snapshot test: jq not available)"
+fi
 
 echo
 if (( fail == 0 )); then
