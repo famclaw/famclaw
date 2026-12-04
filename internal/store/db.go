@@ -407,9 +407,25 @@ func (d *DB) migrate() error {
 			CREATE INDEX IF NOT EXISTS idx_shared_tasks_due_at ON shared_tasks(due_at);
 			CREATE INDEX IF NOT EXISTS idx_shared_tasks_updated_at ON shared_tasks(updated_at);
 
-			-- Shared task index for outstanding tasks (not completed, not declined, not handed back)
-			CREATE INDEX IF NOT EXISTS idx_shared_tasks_outstanding ON shared_tasks(owner, completed, declined, handed_back);
-			`)
+		-- Shared task index for outstanding tasks (not completed, not declined, not handed back)
+		CREATE INDEX IF NOT EXISTS idx_shared_tasks_outstanding ON shared_tasks(owner, completed, declined, handed_back);
+
+		-- Scoped mutation receipts: records the actual outcome of a mutation tool
+		-- call, keyed by a deterministic (user, conversation, tool, args) hash.
+		-- Cross-user isolation is enforced by the user_name column in all queries.
+		-- Replay prevention: the PK constraint rejects a second insert of the same
+		-- deterministic ID.
+		CREATE TABLE IF NOT EXISTS receipts (
+			id              TEXT PRIMARY KEY,
+			user_name       TEXT NOT NULL,
+			conversation_id TEXT NOT NULL,
+			tool_name       TEXT NOT NULL,
+			args_json       TEXT NOT NULL,
+			outcome         INTEGER NOT NULL,
+			created_at      TEXT NOT NULL
+		);
+		CREATE INDEX IF NOT EXISTS idx_receipts_user_conv ON receipts(user_name, conversation_id);
+		`)
 	if err != nil {
 		return err
 	}

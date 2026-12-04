@@ -14,6 +14,8 @@ CREATE INDEX idx_gateway_accounts_lookup ON gateway_accounts(gateway, external_i
 
 CREATE INDEX idx_messages_conv ON messages(conversation_id);
 
+CREATE INDEX idx_receipts_user_conv ON receipts(user_name, conversation_id);
+
 CREATE INDEX idx_reminders_due_at ON reminders(due_at);
 
 CREATE INDEX idx_reminders_user_dispatched ON reminders(user_name, dispatched);
@@ -178,6 +180,16 @@ CREATE TABLE quarantine (
 		key_finding  TEXT,
 		blocked_at   DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 	);
+
+CREATE TABLE receipts (
+			id              TEXT PRIMARY KEY,
+			user_name       TEXT NOT NULL,
+			conversation_id TEXT NOT NULL,
+			tool_name       TEXT NOT NULL,
+			args_json       TEXT NOT NULL,
+			outcome         INTEGER NOT NULL,
+			created_at      TEXT NOT NULL
+		);
 
 CREATE TABLE reminders (
 		id             INTEGER PRIMARY KEY AUTOINCREMENT,
