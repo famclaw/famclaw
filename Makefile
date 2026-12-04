@@ -29,8 +29,9 @@ test:
 
 ## test-scripts: Shellcheck and exercise install-rpi.sh atomic binary install
 test-scripts:
-	shellcheck -x scripts/install-rpi.sh scripts/test-install-rpi.sh
+	shellcheck -x scripts/install-rpi.sh scripts/test-install-rpi.sh scripts/factory-self-heal.sh scripts/test-factory-self-heal.sh
 	./scripts/test-install-rpi.sh
+	./scripts/test-factory-self-heal.sh
 
 ## opa-test: Run OPA policy unit tests
 opa-test:

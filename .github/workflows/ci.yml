@@ -71,12 +71,13 @@ jobs:
       - name: Vet
         run: go vet ./...
 
-      - name: Shell scripts (shellcheck + install-rpi.sh atomic install)
+      - name: Shell scripts (shellcheck + install-rpi.sh atomic install + factory self-heal decisions)
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends shellcheck
-          shellcheck -x scripts/install-rpi.sh scripts/test-install-rpi.sh scripts/install-macos-dev.sh .github/scripts/check-private-details.sh .github/scripts/test-check-private-details.sh
+          sudo apt-get install -y --no-install-recommends shellcheck jq
+          shellcheck -x scripts/install-rpi.sh scripts/test-install-rpi.sh scripts/install-macos-dev.sh scripts/factory-self-heal.sh scripts/test-factory-self-heal.sh .github/scripts/check-private-details.sh .github/scripts/test-check-private-details.sh
           ./scripts/test-install-rpi.sh
+          ./scripts/test-factory-self-heal.sh
           .github/scripts/test-check-private-details.sh
 
       - name: SD image builder regression tests

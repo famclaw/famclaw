@@ -1,0 +1,24 @@
+[Unit]
+Description=Factory self-heal — auto-recover error agents, clear self-blocked issues, cap runaway re-queue
+Documentation=https://github.com/famclaw/famclaw/tree/main/scripts
+# Runs the factory-layer self-heal routine. The operator token is provided via
+# an EnvironmentFile; nothing here writes to paperclipai/dist.
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# Adjust User/Group and the script path / env file to the factory host layout.
+User=famclaw
+Group=famclaw
+EnvironmentFile=-/etc/factory-self-heal.env
+ExecStart=/usr/local/lib/factory-self-heal/factory-self-heal.sh --apply
+# Log to the journal and to the script's own log file for post-hoc audit.
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=factory-self-heal
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

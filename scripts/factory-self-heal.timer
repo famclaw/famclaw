@@ -1,0 +1,16 @@
+[Unit]
+Description=Factory self-heal timer — periodic board recovery scan
+
+# Cadence: run no faster than a heartbeat. The per-agent 30-min cooldown inside
+# the script keeps auto-recovery bounded regardless of tick frequency.
+# To start dry-run observation first, enable the service's ExecStart with
+# --dry-run, confirm the reported actions, then flip to --apply.
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+Persistent=true
+Unit=factory-self-heal.service
+
+[Install]
+WantedBy=timers.target
