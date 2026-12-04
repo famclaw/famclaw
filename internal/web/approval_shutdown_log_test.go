@@ -15,7 +15,7 @@ func TestApprovalSkippedOnShutdownWarns(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		s := &Server{lifetimeCtx: ctx}
-		s.enqueueApproval(&config.UserConfig{Name: "fake-user"}, "fake-category", "fake-query")
+		s.runApprovalInBackground(&config.UserConfig{Name: "fake-user"}, "fake-category", "fake-query", nil)
 		if err := s.WaitForBackground(context.Background()); err != nil {
 			t.Fatal(err)
 		}

@@ -698,6 +698,7 @@ const state = {
   guest: false,          // true when there is no session: grid is the public directory
   mode: 'chat',           // 'chat' | 'dashboard'
   streamingMsg: null,     // DOM element being streamed into
+  pendingApprovalBubble: null, // assistant bubble awaiting its async delivery outcome
 };
 
 // ── Boot ──────────────────────────────────────────────────────────────────────
@@ -818,6 +819,17 @@ function connectWS(userName) {
   };
 }
 
+// Human-readable note appended to an approval message once the async parent
+// notification settles, distinguishing saved vs delivered vs failed.
+function approvalDeliveryNote(status) {
+  const notes = {
+    delivered: ' Your parent has been notified.',
+    notification_failed: ' Your request was saved, but your parent could not be notified yet. Ask again in a moment.',
+    store_error: ' Sorry, I could not save your request. Please try again.'
+  };
+  return notes[status] || '';
+}
+
 function handleWSMessage(msg) {
   switch (msg.type) {
     case 'typing':
@@ -831,16 +843,17 @@ function handleWSMessage(msg) {
       break;
     case 'message':
       hideTyping();
-      let content = msg.payload.content;
-      if (msg.payload.policy_action === 'request_approval' && msg.payload.delivery_status) {
-        const notes = {
-          delivered: ' Your parent has been notified.',
-          notification_failed: ' Your request was saved, but your parent could not be notified yet. Ask again in a moment.',
-          store_error: ' Sorry, I could not save your request. Please try again.'
-        };
-        content += notes[msg.payload.delivery_status] || '';
+      // For request_approval the parent notification is in flight; its
+      // saved-vs-delivered-vs-failed outcome arrives later as
+      // 'approval_delivery' and is appended to this bubble.
+      const bubble = addMessage('assistant', msg.payload.content, msg.payload.policy_action);
+      state.pendingApprovalBubble = msg.payload.policy_action === 'request_approval' ? bubble : null;
+      break;
+    case 'approval_delivery':
+      if (state.pendingApprovalBubble && msg.payload.delivery_status) {
+        state.pendingApprovalBubble.textContent += approvalDeliveryNote(msg.payload.delivery_status);
       }
-      addMessage('assistant', content, msg.payload.policy_action);
+      state.pendingApprovalBubble = null;
       break;
     case 'dashboard_update':
       if (state.mode === 'dashboard') loadDashboard();

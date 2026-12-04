@@ -21,9 +21,11 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-// The approval notification is delivered synchronously before the child's
-// "message" WS event is sent. The child receives the delivery status in the
-// message payload, and the notification includes the approval links.
+// The child's chat loop is never blocked on the parent notification: the
+// assistant "message" event is sent immediately (with no delivery outcome yet)
+// while the notification runs in the background, and it completes even after
+// the child disconnects mid-delivery. The delivery outcome arrives later as a
+// separate 'approval_delivery' event.
 func TestApprovalSurvivesChatDisconnect(t *testing.T) {
 	db, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
@@ -41,12 +43,18 @@ func TestApprovalSurvivesChatDisconnect(t *testing.T) {
 	if err := ids.LinkAccount("parent", "telegram", "parent-id"); err != nil {
 		t.Fatal(err)
 	}
-	messages := make(chan string, 1)
+	// The notifier holds open until the gate is released, guaranteeing the
+	// parent notification is still in flight when the child disconnects.
+	notifyEntered := make(chan struct{}, 1)
+	notifyGate := make(chan struct{})
 	var mu sync.Mutex
+	var sentText string
 	notifier := notify.NewMultiNotifier(cfg, ids, func(ctx context.Context, _, _, text string) error {
 		mu.Lock()
-		messages <- text
+		sentText = text
 		mu.Unlock()
+		notifyEntered <- struct{}{}
+		<-notifyGate
 		return nil
 	})
 	lifetime, cancel := context.WithCancel(context.Background())
@@ -65,12 +73,14 @@ func TestApprovalSurvivesChatDisconnect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = conn.Close() })
+	// No t.Cleanup(conn.Close): the child disconnects explicitly below, mid-
+	// delivery.
 	if err := conn.WriteJSON(WsMessage{Type: "chat", Payload: json.RawMessage(`{"text":"can I use instagram and tiktok"}`)}); err != nil {
 		t.Fatal(err)
 	}
-	// The "message" event is only sent after the notification completes
-	// (synchronous delivery). Read it with a generous timeout.
+	// The assistant "message" event arrives immediately, before the
+	// notification settles, and carries no delivery outcome yet — proof the
+	// chat loop did not block on the gateway.
 	msg := readWSMessage(t, conn, "message", 10*time.Second)
 	var payload struct {
 		DeliveryStatus string `json:"delivery_status"`
@@ -78,25 +88,50 @@ func TestApprovalSurvivesChatDisconnect(t *testing.T) {
 	if err := json.Unmarshal(msg.Payload, &payload); err != nil {
 		t.Fatalf("unmarshal message payload: %v", err)
 	}
-	if payload.DeliveryStatus != "delivered" {
-		t.Fatalf("delivery_status = %q, want %q", payload.DeliveryStatus, "delivered")
+	if payload.DeliveryStatus != "" {
+		t.Fatalf("message event carries delivery_status %q, want empty (delivery is async)", payload.DeliveryStatus)
 	}
-	// Verify the notification was sent with approval links.
+	// Wait until the notification has actually entered the gateway call.
 	select {
-	case text := <-messages:
-		if !strings.Contains(text, "action=approve") || !strings.Contains(text, "action=deny") {
-			t.Fatalf("missing approval links: %q", text)
-		}
-	default:
-		t.Fatal("notification message not received")
+	case <-notifyEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("notification did not start")
 	}
-	// Verify the approval row exists in the DB.
+	// Disconnect the child mid-delivery.
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Release the gateway; the notification must complete even though the
+	// child is gone (it runs on the server lifetime, not the request ctx).
+	close(notifyGate)
+	bgCtx, bgCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer bgCancel()
+	if err := s.WaitForBackground(bgCtx); err != nil {
+		t.Fatalf("WaitForBackground: %v", err)
+	}
+	// The notification was sent with the approval links.
+	mu.Lock()
+	text := sentText
+	mu.Unlock()
+	if !strings.Contains(text, "action=approve") || !strings.Contains(text, "action=deny") {
+		t.Fatalf("missing approval links: %q", text)
+	}
+	// The approval is durable and marked delivered despite the disconnect.
 	a, err := db.GetApproval(context.Background(), agent.ApprovalID("emma", "social_media"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if a == nil {
 		t.Fatal("approval row missing")
+	}
+	var sent int
+	if err := db.SQL().QueryRowContext(context.Background(),
+		`SELECT notification_sent FROM approvals WHERE id = ?`,
+		agent.ApprovalID("emma", "social_media")).Scan(&sent); err != nil {
+		t.Fatalf("query notification_sent: %v", err)
+	}
+	if sent != 1 {
+		t.Fatalf("notification_sent = %d, want 1 (delivered despite disconnect)", sent)
 	}
 }
 
@@ -118,7 +153,7 @@ func TestApprovalServerShutdown(t *testing.T) {
 		cfg := &config.Config{Users: []config.UserConfig{{Name: "emma", Role: "child"}}}
 		s := NewServer(lifetime, cfg, "", db, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 		t.Cleanup(func() { cancel(); _ = held.Close(); waitApprovalCleanup(t, s) })
-		s.enqueueApproval(&cfg.Users[0], "social_media", "question")
+		s.runApprovalInBackground(&cfg.Users[0], "social_media", "question", nil)
 		deadline := time.Now().Add(3 * time.Second)
 		for db.SQL().Stats().WaitCount == 0 {
 			if time.Now().After(deadline) {
@@ -173,7 +208,7 @@ func TestApprovalServerShutdown(t *testing.T) {
 		t.Cleanup(cancel)
 		s := NewServer(lifetime, cfg, "", db, nil, nil, ids, nil, nil, notifier, nil, nil, nil)
 		t.Cleanup(func() { cancel(); waitApprovalCleanup(t, s) })
-		s.enqueueApproval(&cfg.Users[1], "social_media", "question")
+		s.runApprovalInBackground(&cfg.Users[1], "social_media", "question", nil)
 		select {
 		case <-entered:
 		case <-time.After(3 * time.Second):

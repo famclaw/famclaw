@@ -673,30 +673,17 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 
-			// Process approval synchronously so the delivery status is
-			// available in the WS message. Uses the server lifetime context
-			// (not the request context) so the notification survives a child
-			// disconnect. A 5s deadline bounds the gateway call; local
-			// networks complete in <1s.
-			var deliveryStatus ApprovalDeliveryStatus
-			if resp.PolicyAction == "request_approval" {
-				baseCtx := s.lifetimeCtx
-				if baseCtx == nil {
-					baseCtx = context.Background()
-				}
-				approvalCtx, approvalCancel := context.WithTimeout(baseCtx, 5*time.Second)
-				deliveryStatus, _ = s.requestApproval(approvalCtx, userCfg, string(resp.Category), payload.Text)
-				approvalCancel()
-			}
-
-			// If it was a policy block, we didn't stream — send full message now
+			// If it was a policy block, we didn't stream — send the assistant
+			// message now. For request_approval the parent notification runs in
+			// the background (below); its saved-vs-delivered-vs-failed outcome
+			// arrives later as a separate 'approval_delivery' event, so the
+			// child's chat loop is never blocked on the gateway.
 			if resp.PolicyAction != "allow" {
 				s.sendWS(client, "message", map[string]any{
-					"role":             "assistant",
-					"content":          resp.Content,
-					"policy_action":    resp.PolicyAction,
-					"category":         resp.Category,
-					"delivery_status":  deliveryStatus,
+					"role":          "assistant",
+					"content":       resp.Content,
+					"policy_action": resp.PolicyAction,
+					"category":      resp.Category,
 				})
 			} else {
 				// Signal end of stream
@@ -704,6 +691,21 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 					"policy_action": resp.PolicyAction,
 					"category":      resp.Category,
 				})
+			}
+
+			// Kick off the parent notification in the background so the chat
+			// loop is never blocked on the gateway. It runs on the server
+			// lifetime (not the request context) so the notification survives a
+			// child disconnect, and emits a follow-up 'approval_delivery' event
+			// with the true delivery outcome.
+			if resp.PolicyAction == "request_approval" {
+				s.runApprovalInBackground(userCfg, string(resp.Category), payload.Text,
+					func(status ApprovalDeliveryStatus, _ error) {
+						s.sendWS(client, "approval_delivery", map[string]any{
+							"delivery_status": status,
+							"category":        string(resp.Category),
+						})
+					})
 			}
 
 			// Broadcast dashboard update
@@ -1188,9 +1190,13 @@ func (s *Server) decideURLs(a *store.Approval) (approve, deny string) {
 	return approve, deny
 }
 
-// enqueueApproval keeps the approval independent of the chat connection while
-// bounding the work by both the server lifetime and an operation deadline.
-func (s *Server) enqueueApproval(user *config.UserConfig, category, queryText string) {
+// runApprovalInBackground persists and notifies an approval in a tracked
+// background goroutine so the child's chat loop is never blocked on the
+// gateway. The work is bounded by both the server lifetime (cancelled on
+// shutdown and observed by WaitForBackground) and an operation deadline. onDone
+// is invoked with the delivery outcome once requestApproval settles; it may be
+// nil for callers that only care about the tracked side effects.
+func (s *Server) runApprovalInBackground(user *config.UserConfig, category, queryText string, onDone func(ApprovalDeliveryStatus, error)) {
 	s.bgMu.Lock()
 	if s.lifetimeCtx == nil {
 		s.bgMu.Unlock()
@@ -1211,6 +1217,9 @@ func (s *Server) enqueueApproval(user *config.UserConfig, category, queryText st
 		status, err := s.requestApproval(ctx, user, category, queryText)
 		if err != nil {
 			log.Printf("[web] approval %s: delivery=%s err=%v", user.Name, status, err)
+		}
+		if onDone != nil {
+			onDone(status, err)
 		}
 	}()
 }
