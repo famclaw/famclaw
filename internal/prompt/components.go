@@ -110,12 +110,17 @@ func capabilitiesComponent(c BuildContext) (string, bool) {
 			"You also have these skills available as tools: "+strings.Join(c.Skills, ", ")+
 				". Call them when relevant.")
 	}
+	if len(c.MCPTools) > 0 {
+		parts = append(parts,
+			"You have these configured tools: "+strings.Join(c.MCPTools, ", ")+
+				" — call them directly when the user's request matches; do not say you lack a tool that is listed here, and do not delegate it to a subagent (a subagent would not have access unless you explicitly pass it; the direct call is simpler and faster).")
+	}
 	if len(c.BuiltinTools) > 0 {
 		hints := make([]string, 0, len(c.BuiltinTools))
 		for _, tool := range c.BuiltinTools {
 			switch tool {
 			case "spawn_agent":
-				hints = append(hints, "Delegate research tasks to a subagent via spawn_agent — pass tools: [\"web_fetch\"] so the subagent can browse. Use it for parallel comparisons (\"compare A and B\" → one spawn per option) or deep multi-source research. NOT for simple factual questions you can answer directly.")
+				hints = append(hints, "Delegate research tasks to a subagent via spawn_agent — pass tools: [\"web_fetch\"] so the subagent can browse. Use it for parallel comparisons or deep multi-source research. NOT for a tool you are already offered this session — call that tool directly instead: a subagent only sees the tools you explicitly pass it, and by default none.")
 			case "web_search":
 				hints = append(hints, "Search the web via web_search — pass a plain-English query and get back a numbered list of title/url/snippet hits. Use it FIRST whenever you don't already have a specific URL; the snippets are often enough to answer directly, so cite the URLs. Do NOT use web_fetch to search — call web_search first, then web_fetch only when a snippet isn't enough. Results are a point-in-time snapshot for a specific place: when the user asks again or for 'the latest', run a NEW search rather than reusing an earlier answer or an earlier claim that you couldn't check; and if the request could apply to more than one location, name the place you searched (or ask which one).")
 			case "web_fetch":
@@ -127,6 +132,8 @@ func capabilitiesComponent(c BuildContext) (string, bool) {
 			}
 		}
 		parts = append(parts, strings.Join(hints, " "))
+	}
+	if len(c.BuiltinTools) > 0 {
 		parts = append(parts, behavioralRules())
 	}
 	return strings.Join(parts, " "), true
