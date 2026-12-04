@@ -6,6 +6,7 @@ package web
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"embed"
 	"encoding/hex"
@@ -678,12 +679,22 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			// the background (below); its saved-vs-delivered-vs-failed outcome
 			// arrives later as a separate 'approval_delivery' event, so the
 			// child's chat loop is never blocked on the gateway.
+			approvalID := ""
+			if resp.PolicyAction == "request_approval" {
+				var b [8]byte
+				if _, err := rand.Read(b[:]); err != nil {
+					approvalID = fmt.Sprintf("ap-%d", time.Now().UnixNano())
+				} else {
+					approvalID = hex.EncodeToString(b[:])
+				}
+			}
 			if resp.PolicyAction != "allow" {
 				s.sendWS(client, "message", map[string]any{
 					"role":          "assistant",
 					"content":       resp.Content,
 					"policy_action": resp.PolicyAction,
 					"category":      resp.Category,
+					"approval_id":   approvalID,
 				})
 			} else {
 				// Signal end of stream
@@ -704,6 +715,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 						s.sendWS(client, "approval_delivery", map[string]any{
 							"delivery_status": status,
 							"category":        string(resp.Category),
+							"approval_id":     approvalID,
 						})
 					})
 			}
