@@ -266,22 +266,27 @@ func (r *Registry) IsEnabled(name string) bool {
 	return os.IsNotExist(err)
 }
 
+// roleAllows reports whether the role-specific enablement configuration
+// permits the named skill. It is the pure, disk-free half of IsEnabledFor:
+// a nil/absent enablement map, or a role with no entry, grants access; a role
+// with an explicit entry restricts access to the skills listed for it.
+func (r *Registry) roleAllows(name, role string) bool {
+	if r.roleEnablement == nil {
+		return true
+	}
+	if skills, ok := r.roleEnablement[role]; ok {
+		return skills[name]
+	}
+	return true
+}
+
 // IsEnabledFor returns true if the skill is enabled for the given role.
 func (r *Registry) IsEnabledFor(name, role string) bool {
 	// If globally disabled, not enabled for any role.
 	if !r.IsEnabled(name) {
 		return false
 	}
-	// If there is no role-specific enablement, fall back to global (which is enabled, since we passed the global check).
-	if r.roleEnablement == nil {
-		return true
-	}
-	// Check if there is an enablement set for this role.
-	if skills, ok := r.roleEnablement[role]; ok {
-		return skills[name]
-	}
-	// No enablement config for this role -> fall back to global (enabled).
-	return true
+	return r.roleAllows(name, role)
 }
 
 // ListForRole returns the list of skills enabled for the given role.
@@ -290,13 +295,28 @@ func (r *Registry) ListForRole(role string) ([]*Skill, error) {
 	if err != nil {
 		return nil, err
 	}
-	var enabled []*Skill
+	enabled := make([]*Skill, 0, len(skills))
 	for _, s := range skills {
 		if r.IsEnabledFor(s.Name, role) {
 			enabled = append(enabled, s)
 		}
 	}
 	return enabled, nil
+}
+
+// VisibleForRole returns the subset of the provided (already globally-enabled)
+// skills that are permitted for the given role, honoring the registry's
+// role-specific enablement. It performs no disk I/O, so it is safe to apply to
+// a precomputed enabled inventory before handing it to a per-role agent. Roles
+// with no enablement restriction keep the full inventory.
+func (r *Registry) VisibleForRole(role string, skills []*Skill) []*Skill {
+	out := make([]*Skill, 0, len(skills))
+	for _, s := range skills {
+		if s != nil && r.roleAllows(s.Name, role) {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // scan runs the honeybadger scanner against a skill source. It returns
