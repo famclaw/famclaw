@@ -1200,6 +1200,21 @@ func (s *Server) enqueueApproval(user *config.UserConfig, category, queryText st
 	}()
 }
 
+// ApprovalDeliveryStatus reports the outcome of an approval save+notify
+// operation so the child's UI can distinguish saved vs delivered vs failed.
+type ApprovalDeliveryStatus string
+
+const (
+	// ApprovalDeliveryStoreError means the approval could not be persisted.
+	ApprovalDeliveryStoreError ApprovalDeliveryStatus = "store_error"
+	// ApprovalDeliveryFailed means the approval was persisted but the parent
+	// notification could not be delivered.
+	ApprovalDeliveryFailed ApprovalDeliveryStatus = "notification_failed"
+	// ApprovalDeliveryDelivered means the approval was persisted and the
+	// parent notification was sent successfully (or was already sent).
+	ApprovalDeliveryDelivered ApprovalDeliveryStatus = "delivered"
+)
+
 // requestApproval persists an approval and notifies the parent using the
 // bounded server-lifetime context supplied by the caller.
 func (s *Server) requestApproval(ctx context.Context, user *config.UserConfig, category, queryText string) {
