@@ -788,8 +788,11 @@ func main() {
 			}
 		}
 		a, err := agent.NewAgent(user, cfg, llmClient, evaluator, clf, db, agent.AgentDeps{
-			Pool:               mcpPool,
-			Skills:             enabledSkills,
+			Pool: mcpPool,
+			// Honor role-specific installed-skill visibility: hand the agent
+			// only the skills permitted for this user's role so restricted
+			// skills are never surfaced to roles that should not see them.
+			Skills:             reg.VisibleForRole(user.Role, enabledSkills),
 			Quarantine:         quarantine,
 			Scanner:            hbScanner,
 			Scheduler:          agentScheduler,

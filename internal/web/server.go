@@ -582,7 +582,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		llmClient = llm.NewClient(ep.BaseURL, ep.Model, ep.APIKey).WithTimeout(ep.Timeout).WithReasoningCache(s.reasoningCache)
 	}
 	a, err := agent.NewAgent(adjustedUser, s.cfg, llmClient, s.evaluator, s.clf, s.db, agent.AgentDeps{
-		Skills:                  s.skills,
+		Skills:                  s.skillRegistry.VisibleForRole(adjustedUser.Role, s.skills),
 		Pool:                    s.pool,
 		MsgContext:              gateway.MsgContext{Gateway: "web", ExternalID: adjustedUser.Name},
 		ReasoningCache:          s.reasoningCache,
@@ -626,7 +626,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			// `current` is the fully resolved config (resolveUserRole is the
 			// single source of truth), so all fields are preserved.
 			a, err = agent.NewAgent(current, s.cfg, llmClient, s.evaluator, s.clf, s.db, agent.AgentDeps{
-				Skills:                  s.skills,
+				Skills:                  s.skillRegistry.VisibleForRole(current.Role, s.skills),
 				Pool:                    s.pool,
 				MsgContext:              gateway.MsgContext{Gateway: "web", ExternalID: current.Name},
 				ReasoningCache:          s.reasoningCache,

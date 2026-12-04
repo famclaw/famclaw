@@ -627,3 +627,106 @@ Test skill body.`, name)), 0644); err != nil {
 	// For role "child", skill3 is not in the enablement list -> should be disabled (we want false).
 	// For role "guest", there is no enablement config -> should fall back to global -> disabled because of .disabled -> we want false (already in the test).
 }
+
+func skillNames(skills []*Skill) map[string]bool {
+	out := make(map[string]bool, len(skills))
+	for _, s := range skills {
+		if s != nil {
+			out[s.Name] = true
+		}
+	}
+	return out
+}
+
+// TestRegistryVisibleForRole exercises the runtime role-visibility gate with
+// synthetic roles: a restricted skill is absent for the role it is restricted
+// from, available to its authorized role, and unrestricted roles keep the full
+// permitted inventory.
+func TestRegistryVisibleForRole(t *testing.T) {
+	all := []*Skill{{Name: "weather"}, {Name: "homework"}, {Name: "finance"}, {Name: "photo"}}
+
+	tests := []struct {
+		name           string
+		roleEnablement map[string][]string
+		role           string
+		wantPresent    []string
+		wantAbsent     []string
+	}{
+		{
+			name:           "restricted skill absent for restricted role",
+			roleEnablement: map[string][]string{"child": {"weather", "homework"}},
+			role:           "child",
+			wantPresent:    []string{"weather", "homework"},
+			wantAbsent:     []string{"finance", "photo"},
+		},
+		{
+			name:           "restricted skill available to its authorized role",
+			roleEnablement: map[string][]string{"child": {"weather"}, "teen": {"finance"}},
+			role:           "teen",
+			wantPresent:    []string{"finance"},
+			wantAbsent:     []string{"weather", "homework", "photo"},
+		},
+		{
+			name:           "shared skill available to both authorized roles",
+			roleEnablement: map[string][]string{"child": {"weather"}, "teen": {"weather"}},
+			role:           "teen",
+			wantPresent:    []string{"weather"},
+			wantAbsent:     []string{"finance"},
+		},
+		{
+			name:           "unrestricted role keeps full inventory",
+			roleEnablement: map[string][]string{"child": {"weather"}},
+			role:           "parent",
+			wantPresent:    []string{"weather", "homework", "finance", "photo"},
+		},
+		{
+			name:           "empty role treated as unrestricted",
+			roleEnablement: map[string][]string{"child": {"weather"}},
+			role:           "",
+			wantPresent:    []string{"weather", "homework", "finance", "photo"},
+		},
+		{
+			name:           "no enablement config keeps full inventory",
+			roleEnablement: nil,
+			role:           "child",
+			wantPresent:    []string{"weather", "homework", "finance", "photo"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reg := NewRegistry(t.TempDir(), nil, InstallConfig{}, tt.roleEnablement)
+			got := reg.VisibleForRole(tt.role, all)
+			present := skillNames(got)
+
+			if len(present) != len(tt.wantPresent) {
+				t.Errorf("VisibleForRole(%q) returned %d skills %v, want %d %v", tt.role, len(present), present, len(tt.wantPresent), tt.wantPresent)
+			}
+			for _, n := range tt.wantPresent {
+				if !present[n] {
+					t.Errorf("skill %q should be visible for role %q, got %v", n, tt.role, present)
+				}
+			}
+			for _, n := range tt.wantAbsent {
+				if present[n] {
+					t.Errorf("skill %q should NOT be visible for role %q, got %v", n, tt.role, present)
+				}
+			}
+		})
+	}
+}
+
+func TestRegistryVisibleForRoleIgnoresNil(t *testing.T) {
+	reg := NewRegistry(t.TempDir(), nil, InstallConfig{}, map[string][]string{"child": {"ok"}})
+	got := reg.VisibleForRole("child", []*Skill{{Name: "ok"}, nil, {Name: "no"}})
+	present := skillNames(got)
+	if !present["ok"] {
+		t.Errorf("skill %q should be visible", "ok")
+	}
+	if len(got) != 1 {
+		t.Errorf("nil entries must be skipped without panicking; got %d skills", len(got))
+	}
+	if _, has := present["no"]; has {
+		t.Errorf("skill %q should not be visible for role child", "no")
+	}
+}
