@@ -6,9 +6,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
-	"time"
 
-	"github.com/famclaw/famclaw/internal/agent"
 	"github.com/famclaw/famclaw/internal/config"
 	"github.com/famclaw/famclaw/internal/identity"
 	"github.com/famclaw/famclaw/internal/notify"
@@ -223,6 +221,4 @@ func TestRequestApprovalStorageFailure(t *testing.T) {
 	if notifyCount != 0 {
 		t.Fatalf("notify called %d times, want 0 (no notification on store error)", notifyCount)
 	}
-	_ = time.Now() // keep time import
-	_ = agent.ApprovalID // keep agent import
 }
