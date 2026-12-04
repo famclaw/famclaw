@@ -522,8 +522,9 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 
 	// Build the pipeline turn
 	turn := &agentcore.Turn{
-		User:  a.user,
-		Input: userMessage,
+		User:   a.user,
+		Input:  userMessage,
+		ConvID: a.convID,
 	}
 
 	// Convert messages to agentcore format using the single complete
@@ -593,6 +594,7 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 		Temperature:   a.cfg.LLM.Temperature,
 		MaxTokens:     a.cfg.LLM.MaxResponseTokens,
 		ContextWindow: a.cfg.LLM.MaxContextTokens,
+		ReceiptStore:  a.db,
 	}
 	if onToken != nil {
 		deps.OnToken = func(tok string) {

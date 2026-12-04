@@ -1,0 +1,91 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/famclaw/famclaw/internal/receipt"
+)
+
+// Ensure the DB satisfies the receipt.Store interface at compile time.
+var _ receipt.Store = (*DB)(nil)
+
+// isSQLiteUniqueViolation reports whether err is a UNIQUE constraint failure
+// from modernc.org/sqlite.
+func isSQLiteUniqueViolation(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "UNIQUE constraint failed")
+}
+
+// RecordReceipt persists a mutation receipt. The receipt ID is the primary
+// key; a duplicate insert (replay) returns receipt.ErrExists.
+func (d *DB) RecordReceipt(ctx context.Context, r *receipt.Receipt) error {
+	_, err := d.sql.ExecContext(ctx, `
+		INSERT INTO receipts (id, user_name, conversation_id, tool_name, args_json, outcome, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+	`, r.ID, r.UserName, r.ConversationID, r.ToolName, r.ArgsJSON, int64(r.Outcome), r.CreatedAt.UTC().Format(time.RFC3339))
+	if err != nil {
+		if isSQLiteUniqueViolation(err) {
+			return receipt.ErrExists
+		}
+		return fmt.Errorf("recording receipt: %w", err)
+	}
+	return nil
+}
+
+// LookupReceipt finds a receipt by its deterministic ID.
+// Returns (nil, nil) when no receipt exists.
+func (d *DB) LookupReceipt(ctx context.Context, receiptID string) (*receipt.Receipt, error) {
+	row := d.sql.QueryRowContext(ctx, `
+		SELECT id, user_name, conversation_id, tool_name, args_json, outcome, created_at
+		FROM receipts WHERE id = ?
+	`, receiptID)
+	var (
+		r       receipt.Receipt
+		outcome int64
+		created string
+	)
+	err := row.Scan(&r.ID, &r.UserName, &r.ConversationID, &r.ToolName, &r.ArgsJSON, &outcome, &created)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("looking up receipt: %w", err)
+	}
+	r.Outcome = receipt.Outcome(outcome)
+	r.CreatedAt, _ = time.Parse(time.RFC3339, created)
+	return &r, nil
+}
+
+// ForConversation lists all receipts for a (user, conversation) pair,
+// ordered by creation time ascending.
+func (d *DB) ForConversation(ctx context.Context, userName, convID string) ([]*receipt.Receipt, error) {
+	rows, err := d.sql.QueryContext(ctx, `
+		SELECT id, user_name, conversation_id, tool_name, args_json, outcome, created_at
+		FROM receipts
+		WHERE user_name = ? AND conversation_id = ?
+		ORDER BY created_at ASC
+	`, userName, convID)
+	if err != nil {
+		return nil, fmt.Errorf("querying receipts for conversation: %w", err)
+	}
+	defer rows.Close()
+
+	var out []*receipt.Receipt
+	for rows.Next() {
+		var (
+			r       receipt.Receipt
+			outcome int64
+			created string
+		)
+		if err := rows.Scan(&r.ID, &r.UserName, &r.ConversationID, &r.ToolName, &r.ArgsJSON, &outcome, &created); err != nil {
+			return nil, fmt.Errorf("scanning receipt row: %w", err)
+		}
+		r.Outcome = receipt.Outcome(outcome)
+		r.CreatedAt, _ = time.Parse(time.RFC3339, created)
+		out = append(out, &r)
+	}
+	return out, rows.Err()
+}

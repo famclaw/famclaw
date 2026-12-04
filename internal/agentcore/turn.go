@@ -13,8 +13,9 @@ import (
 // Each stage reads and writes fields on the Turn as it processes.
 type Turn struct {
 	// Input
-	User  *config.UserConfig
-	Input string // raw user message
+	User         *config.UserConfig
+	Input        string // raw user message
+	ConvID       string // conversation scope for cross-turn state (receipts, etc.)
 
 	// Built by stages
 	Messages []Message           // conversation history being built

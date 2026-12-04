@@ -9,6 +9,7 @@ import (
 	"github.com/famclaw/famclaw/internal/llm"
 	"github.com/famclaw/famclaw/internal/mcp"
 	"github.com/famclaw/famclaw/internal/policy"
+	"github.com/famclaw/famclaw/internal/receipt"
 	"github.com/famclaw/famclaw/internal/skillbridge"
 	"github.com/famclaw/famclaw/internal/store"
 )
@@ -41,6 +42,11 @@ type FamilyPipelineDeps struct {
 	NotifyFunc     func(title, body string)
 	LastScanFunc   func(scanTarget string) (time.Time, bool)
 	SaveScanFunc   func(scanTarget string, result *honeybadger.ScanResult)
+
+	// ReceiptStore enables cross-turn mutation receipts. When non-nil, the
+	// tool loop records a receipt after each attempted mutation and suppresses
+	// replays of already-recorded mutations.
+	ReceiptStore receipt.Store
 }
 
 // FamilyPipeline assembles the full family chat pipeline:
@@ -84,6 +90,7 @@ func FamilyPipeline(deps FamilyPipelineDeps) Pipeline {
 			BuiltinHandler:  deps.BuiltinHandler,
 			PolicyEvaluator: deps.Evaluator,
 			ApprovalStore:   approvalStore,
+			ReceiptStore:    deps.ReceiptStore,
 		}))
 	}
 

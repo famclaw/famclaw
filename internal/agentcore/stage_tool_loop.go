@@ -16,6 +16,7 @@ import (
 	"github.com/famclaw/famclaw/internal/llm"
 	"github.com/famclaw/famclaw/internal/mcp"
 	"github.com/famclaw/famclaw/internal/policy"
+	"github.com/famclaw/famclaw/internal/receipt"
 	"github.com/famclaw/famclaw/internal/store"
 )
 
@@ -122,6 +123,11 @@ type ToolLoopDeps struct {
 	// effect unless RebuildHistory is also true (the nudge is injected into the
 	// rebuilt user message). Default false.
 	EnableLoopDetector bool
+	// ReceiptStore persists and queries cross-turn mutation receipts. When
+	// non-nil, the tool loop records a receipt after each attempted mutation
+	// and suppresses cross-turn replays of an already-recorded mutation.
+	// Provider-neutral: the receipt stores the tool name and args opaquely.
+	ReceiptStore receipt.Store
 }
 
 // NewStageToolLoop returns a stage that executes MCP tool calls from LLM responses.
@@ -328,10 +334,33 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 						ToolName:    tc.Function.Name,
 						Args:        tc.Function.Arguments,
 						Error:       fmt.Errorf("tool %q not in turn allowlist", tc.Function.Name),
-						Disposition: DispositionDenied,
-						Duration:    time.Since(start),
-					})
+					Disposition: DispositionDenied,
+					Duration:    time.Since(start),
+				})
 					continue
+				}
+
+				// Cross-turn receipt: suppress a mutation that was already
+				// recorded in a prior turn for this (user, conversation, tool,
+				// args). Only applies to mutating tools (not ReadOnly).
+				if deps.ReceiptStore != nil && !turnReadOnly[tc.Function.Name] && turn.ConvID != "" {
+					if prior := receipt.HasReceipt(ctx, deps.ReceiptStore, turn.User.Name, turn.ConvID, tc.Function.Name, tc.Function.Arguments); prior != nil {
+						msg := crossTurnReceiptMessage(prior)
+						llmMsgs = append(llmMsgs, llm.Message{
+							Role:       "tool",
+							Content:    msg,
+							ToolCallID: tc.ID,
+						})
+						turn.ToolCalls = append(turn.ToolCalls, ToolResult{
+							ToolName:    tc.Function.Name,
+							Args:        tc.Function.Arguments,
+							Output:      msg,
+							Error:       ErrReceiptSuppressed,
+							Disposition: DispositionSkipped,
+							Duration:    time.Since(start),
+						})
+						continue
+					}
 				}
 
 				// OPA tool_policy gate — replaces the older hardcoded keyword
@@ -488,15 +517,16 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 							Content:    display,
 							ToolCallID: tc.ID,
 						})
-						turn.ToolCalls = append(turn.ToolCalls, ToolResult{
-							ToolName:    tc.Function.Name,
-							Args:        invocationArgs,
-							Error:       err,
-							Output:      display,
-							Outcome:     OutcomeFailure,
-							Disposition: DispositionAttempted,
-							Duration:    duration,
-						})
+					turn.ToolCalls = append(turn.ToolCalls, ToolResult{
+						ToolName:    tc.Function.Name,
+						Args:        invocationArgs,
+						Error:       err,
+						Output:      display,
+						Outcome:     OutcomeFailure,
+						Disposition: DispositionAttempted,
+						Duration:    duration,
+					})
+					recordMutationReceipt(ctx, deps.ReceiptStore, turn, turnReadOnly, &turn.ToolCalls[len(turn.ToolCalls)-1])
 					} else {
 						log.Printf("[agentcore][%s] tool_ok: %s bytes=%d (%s)", turn.User.Name, tc.Function.Name, len(result), duration)
 						llmMsgs = append(llmMsgs, llm.Message{
@@ -504,15 +534,16 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 							Content:    result,
 							ToolCallID: tc.ID,
 						})
-						turn.ToolCalls = append(turn.ToolCalls, ToolResult{
-							ToolName:    tc.Function.Name,
-							Args:        invocationArgs,
-							Output:      result,
-							Outcome:     OutcomeSuccess,
-							Disposition: DispositionAttempted,
-							Duration:    duration,
-						})
-						if deps.AbortQueueOnPageChange && isMutatingBrowserAction(tc.Function.Name) {
+					turn.ToolCalls = append(turn.ToolCalls, ToolResult{
+						ToolName:    tc.Function.Name,
+						Args:        invocationArgs,
+						Output:      result,
+						Outcome:     OutcomeSuccess,
+						Disposition: DispositionAttempted,
+						Duration:    duration,
+					})
+					recordMutationReceipt(ctx, deps.ReceiptStore, turn, turnReadOnly, &turn.ToolCalls[len(turn.ToolCalls)-1])
+					if deps.AbortQueueOnPageChange && isMutatingBrowserAction(tc.Function.Name) {
 							if u := extractFirstURL(result); u != "" {
 								if prevURL != "" && u != prevURL {
 									pageChanged = true
@@ -557,6 +588,7 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 						Disposition: DispositionAttempted,
 						Duration:    duration,
 					})
+					recordMutationReceipt(ctx, deps.ReceiptStore, turn, turnReadOnly, &turn.ToolCalls[len(turn.ToolCalls)-1])
 				} else if result == nil || result.IsError {
 					// MCP error content is untrusted: do not copy or parse it as a
 					// builtin search cause. Outcome records unknown versus failure so
@@ -576,6 +608,7 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 						Disposition: DispositionAttempted,
 						Duration:    duration,
 					})
+					recordMutationReceipt(ctx, deps.ReceiptStore, turn, turnReadOnly, &turn.ToolCalls[len(turn.ToolCalls)-1])
 				} else {
 					var images []string
 					if result != nil && len(result.Content) > 0 {
@@ -611,6 +644,7 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 						Disposition: DispositionAttempted,
 						Duration:    duration,
 					})
+					recordMutationReceipt(ctx, deps.ReceiptStore, turn, turnReadOnly, &turn.ToolCalls[len(turn.ToolCalls)-1])
 				}
 
 				llmMsgs = append(llmMsgs, llm.Message{
@@ -939,6 +973,62 @@ var ErrToolAlreadyFailed = fmt.Errorf("tool call already failed this turn")
 
 // ErrUnknownTool identifies a call that could not be dispatched to a registered tool.
 var ErrUnknownTool = errors.New("unknown tool")
+
+// ErrReceiptSuppressed is set on a ToolResult when the cross-turn receipt
+// guard suppresses a mutation that was already recorded in a prior turn.
+// The tool is not re-executed.
+var ErrReceiptSuppressed = errors.New("mutation already recorded in a prior turn")
+
+// recordMutationReceipt persists a receipt for an attempted mutation tool
+// call. It is a no-op for non-attempted dispositions, read-only tools, or
+// when the store/conv are unavailable. A replay (ErrExists) is silently
+// ignored — the original receipt is authoritative.
+func recordMutationReceipt(ctx context.Context, store receipt.Store, turn *Turn, readOnly map[string]bool, tr *ToolResult) {
+	if store == nil || turn.ConvID == "" || turn.User == nil {
+		return
+	}
+	if tr.Disposition != DispositionAttempted {
+		return
+	}
+	if readOnly[tr.ToolName] {
+		return
+	}
+	var outcome receipt.Outcome
+	switch tr.Outcome {
+	case OutcomeSuccess:
+		outcome = receipt.OutcomeConfirmed
+	case OutcomeFailure:
+		outcome = receipt.OutcomeFailed
+	default:
+		outcome = receipt.OutcomeUnknown
+	}
+	r := &receipt.Receipt{
+		ID:             receipt.Fingerprint(turn.User.Name, turn.ConvID, tr.ToolName, tr.Args),
+		UserName:       turn.User.Name,
+		ConversationID: turn.ConvID,
+		ToolName:       tr.ToolName,
+		ArgsJSON:       receipt.CanonicalArgsJSON(tr.Args),
+		Outcome:        outcome,
+		CreatedAt:      time.Now().UTC(),
+	}
+	if err := store.RecordReceipt(ctx, r); err != nil && !errors.Is(err, receipt.ErrExists) {
+		log.Printf("[agentcore] receipt record error for %s: %v", tr.ToolName, err)
+	}
+}
+
+// crossTurnReceiptMessage builds the model-facing suppression message based
+// on the prior receipt's outcome. The message is provider-neutral: it names
+// the recorded outcome without interpreting the tool's domain semantics.
+func crossTurnReceiptMessage(prior *receipt.Receipt) string {
+	switch prior.Outcome {
+	case receipt.OutcomeConfirmed:
+		return "This mutation was already completed in a prior turn. Recorded outcome: confirmed. No further action needed."
+	case receipt.OutcomeFailed:
+		return "This mutation was already attempted in a prior turn and failed. Recorded outcome: failed. Try a different approach or verify the current state before retrying."
+	default: // OutcomeUnknown
+		return "The outcome of this mutation in a prior turn is uncertain. Recorded outcome: unknown. Verify the current state before attempting it again."
+	}
+}
 
 // priorUnsuccessfulCall finds a matching prior error or attempted non-success.
 // Map comparison is order independent; successful attempts may run again.
