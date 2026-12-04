@@ -764,9 +764,20 @@ func (p *Pool) StartAll(ctx context.Context) error {
 
 // toolCallError retains the private cause for errors.Is/As without formatting it
 // into messages or logs. A transport error does not prove whether effects occurred.
-type toolCallError struct{ cause error }
+// Tool and server identity are preserved for attribution; the cause text is never
+// exposed in the formatted string.
+type toolCallError struct {
+	cause  error
+	tool   string
+	server string
+}
 
-func (e *toolCallError) Error() string { return "MCP tool outcome uncertain" }
+func (e *toolCallError) Error() string {
+	if e.server != "" {
+		return fmt.Sprintf("MCP tool %q on server %q outcome uncertain", e.tool, e.server)
+	}
+	return fmt.Sprintf("MCP tool %q outcome uncertain", e.tool)
+}
 func (e *toolCallError) Unwrap() error { return e.cause }
 
 // CallTool calls a tool by name, lazily starting the server if needed.
@@ -864,7 +875,7 @@ func (p *Pool) callManagedWithLifecycle(ctx context.Context, name string, args m
 		mc.lastError = errors.New("MCP connection failed after tool call")
 	}
 	mc.stateMu.Unlock()
-	return nil, &toolCallError{cause: err}
+	return nil, &toolCallError{cause: err, tool: name, server: mc.name}
 }
 
 // HasTool returns true if the pool has a handler for the given tool.
