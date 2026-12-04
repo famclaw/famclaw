@@ -698,7 +698,7 @@ const state = {
   guest: false,          // true when there is no session: grid is the public directory
   mode: 'chat',           // 'chat' | 'dashboard'
   streamingMsg: null,     // DOM element being streamed into
-  pendingApprovalBubbles: new Map(), // category → assistant bubble awaiting its async delivery outcome
+  pendingApprovalBubbles: new Map(), // approval_id → assistant bubble awaiting its async delivery outcome
 };
 
 // ── Boot ──────────────────────────────────────────────────────────────────────
