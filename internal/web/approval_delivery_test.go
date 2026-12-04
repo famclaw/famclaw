@@ -100,6 +100,34 @@ func TestRequestApprovalDeliveryStatus(t *testing.T) {
 	}
 }
 
+// TestNewApprovalID guards the same-category race from PR review: two
+// request_approval events that share a category (e.g. two social-media
+// messages) must each carry a distinct approval_id so the web client's
+// pending-bubble Map can match each approval_delivery to its own bubble.
+func TestNewApprovalID(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		n    int
+	}{
+		{name: "two same-category approvals", n: 2},
+		{name: "burst of in-flight approvals", n: 512},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seen := make(map[string]struct{}, tc.n)
+			for i := 0; i < tc.n; i++ {
+				id := newApprovalID()
+				if id == "" {
+					t.Fatalf("newApprovalID() = empty string, want non-empty id")
+				}
+				if _, dup := seen[id]; dup {
+					t.Fatalf("newApprovalID() returned duplicate id %q within %d calls", id, tc.n)
+				}
+				seen[id] = struct{}{}
+			}
+		})
+	}
+}
+
 // TestRequestApprovalRepeatRecoversMissedNotification verifies that a repeat
 // request after a notification failure retries the send without duplicating
 // an already-delivered notification.

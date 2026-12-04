@@ -681,12 +681,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			// child's chat loop is never blocked on the gateway.
 			approvalID := ""
 			if resp.PolicyAction == "request_approval" {
-				var b [8]byte
-				if _, err := rand.Read(b[:]); err != nil {
-					approvalID = fmt.Sprintf("ap-%d", time.Now().UnixNano())
-				} else {
-					approvalID = hex.EncodeToString(b[:])
-				}
+				approvalID = newApprovalID()
 			}
 			if resp.PolicyAction != "allow" {
 				s.sendWS(client, "message", map[string]any{
@@ -1200,6 +1195,21 @@ func (s *Server) decideURLs(a *store.Approval) (approve, deny string) {
 	deny = fmt.Sprintf("%s/decide?id=%s&action=deny&token=%s",
 		baseURL, a.ID, notify.GenerateToken(a.ID, "deny", s.cfg.Server.Secret))
 	return approve, deny
+}
+
+// newApprovalID returns a short identifier unique to a single in-flight
+// approval so the web client can match a request_approval message to its later
+// approval_delivery outcome. Category alone is not unique when two approvals of
+// the same category (e.g. two social-media requests) are in flight at once, so
+// the client keys its pending-bubble Map by this ID instead. It uses 8 random
+// bytes (64 bits of entropy) and falls back to a Unix-nanosecond stamp only if
+// crypto/rand is unavailable.
+func newApprovalID() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("ap-%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b[:])
 }
 
 // runApprovalInBackground persists and notifies an approval in a tracked
