@@ -831,7 +831,16 @@ function handleWSMessage(msg) {
       break;
     case 'message':
       hideTyping();
-      addMessage('assistant', msg.payload.content, msg.payload.policy_action);
+      let content = msg.payload.content;
+      if (msg.payload.policy_action === 'request_approval' && msg.payload.delivery_status) {
+        const notes = {
+          delivered: ' Your parent has been notified.',
+          notification_failed: ' Your request was saved, but your parent could not be notified yet. Ask again in a moment.',
+          store_error: ' Sorry, I could not save your request. Please try again.'
+        };
+        content += notes[msg.payload.delivery_status] || '';
+      }
+      addMessage('assistant', content, msg.payload.policy_action);
       break;
     case 'dashboard_update':
       if (state.mode === 'dashboard') loadDashboard();

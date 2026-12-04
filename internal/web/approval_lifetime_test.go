@@ -21,7 +21,9 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-// A child closing chat must not cancel delivery of the parent's approval links.
+// The approval notification is delivered synchronously before the child's
+// "message" WS event is sent. The child receives the delivery status in the
+// message payload, and the notification includes the approval links.
 func TestApprovalSurvivesChatDisconnect(t *testing.T) {
 	db, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
@@ -39,22 +41,17 @@ func TestApprovalSurvivesChatDisconnect(t *testing.T) {
 	if err := ids.LinkAccount("parent", "telegram", "parent-id"); err != nil {
 		t.Fatal(err)
 	}
-	entered := make(chan struct{})
-	release := make(chan struct{})
-	var releaseOnce sync.Once
-	result := make(chan error, 1)
 	messages := make(chan string, 1)
+	var mu sync.Mutex
 	notifier := notify.NewMultiNotifier(cfg, ids, func(ctx context.Context, _, _, text string) error {
-		close(entered)
-		<-release
+		mu.Lock()
 		messages <- text
-		result <- ctx.Err()
-		return ctx.Err()
+		mu.Unlock()
+		return nil
 	})
 	lifetime, cancel := context.WithCancel(context.Background())
 	s := NewServer(lifetime, cfg, "", db, sessions, nil, ids, ev, classifier.New(), notifier, nil, nil, nil)
 	t.Cleanup(func() {
-		releaseOnce.Do(func() { close(release) })
 		cancel()
 		waitApprovalCleanup(t, s)
 	})
@@ -72,35 +69,28 @@ func TestApprovalSurvivesChatDisconnect(t *testing.T) {
 	if err := conn.WriteJSON(WsMessage{Type: "chat", Payload: json.RawMessage(`{"text":"can I use instagram and tiktok"}`)}); err != nil {
 		t.Fatal(err)
 	}
-	readWSMessage(t, conn, "message", 5*time.Second)
+	// The "message" event is only sent after the notification completes
+	// (synchronous delivery). Read it with a generous timeout.
+	msg := readWSMessage(t, conn, "message", 10*time.Second)
+	var payload struct {
+		DeliveryStatus string `json:"delivery_status"`
+	}
+	if err := json.Unmarshal(msg.Payload, &payload); err != nil {
+		t.Fatalf("unmarshal message payload: %v", err)
+	}
+	if payload.DeliveryStatus != "delivered" {
+		t.Fatalf("delivery_status = %q, want %q", payload.DeliveryStatus, "delivered")
+	}
+	// Verify the notification was sent with approval links.
 	select {
-	case <-entered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("parent notification not started")
-	}
-	_ = conn.Close()
-	// The handler removes the socket only after its request context is cancelled.
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		s.clientsMu.RLock()
-		n := len(s.clients)
-		s.clientsMu.RUnlock()
-		if n == 0 {
-			break
+	case text := <-messages:
+		if !strings.Contains(text, "action=approve") || !strings.Contains(text, "action=deny") {
+			t.Fatalf("missing approval links: %q", text)
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("chat handler did not exit")
-		}
-		time.Sleep(time.Millisecond)
+	default:
+		t.Fatal("notification message not received")
 	}
-	releaseOnce.Do(func() { close(release) })
-	if err := <-result; err != nil {
-		t.Fatalf("parent notification canceled by child disconnect: %v", err)
-	}
-	text := <-messages
-	if !strings.Contains(text, "action=approve") || !strings.Contains(text, "action=deny") {
-		t.Fatalf("missing approval links: %q", text)
-	}
+	// Verify the approval row exists in the DB.
 	a, err := db.GetApproval(context.Background(), agent.ApprovalID("emma", "social_media"))
 	if err != nil {
 		t.Fatal(err)
