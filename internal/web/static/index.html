@@ -698,7 +698,7 @@ const state = {
   guest: false,          // true when there is no session: grid is the public directory
   mode: 'chat',           // 'chat' | 'dashboard'
   streamingMsg: null,     // DOM element being streamed into
-  pendingApprovalBubble: null, // assistant bubble awaiting its async delivery outcome
+  pendingApprovalBubbles: new Map(), // category → assistant bubble awaiting its async delivery outcome
 };
 
 // ── Boot ──────────────────────────────────────────────────────────────────────
@@ -847,13 +847,18 @@ function handleWSMessage(msg) {
       // saved-vs-delivered-vs-failed outcome arrives later as
       // 'approval_delivery' and is appended to this bubble.
       const bubble = addMessage('assistant', msg.payload.content, msg.payload.policy_action);
-      state.pendingApprovalBubble = msg.payload.policy_action === 'request_approval' ? bubble : null;
+      if (msg.payload.policy_action === 'request_approval') {
+        state.pendingApprovalBubbles.set(msg.payload.category, bubble);
+      }
       break;
     case 'approval_delivery':
-      if (state.pendingApprovalBubble && msg.payload.delivery_status) {
-        state.pendingApprovalBubble.textContent += approvalDeliveryNote(msg.payload.delivery_status);
+      if (msg.payload.category && msg.payload.delivery_status) {
+        const pending = state.pendingApprovalBubbles.get(msg.payload.category);
+        if (pending) {
+          pending.textContent += approvalDeliveryNote(msg.payload.delivery_status);
+        }
       }
-      state.pendingApprovalBubble = null;
+      if (msg.payload.category) state.pendingApprovalBubbles.delete(msg.payload.category);
       break;
     case 'dashboard_update':
       if (state.mode === 'dashboard') loadDashboard();
