@@ -391,6 +391,85 @@ func TestCapabilitiesComponent_MCPTools(t *testing.T) {
 	}
 }
 
+// TestCapabilitiesComponent_BehavioralRulesMCPOnly is the DEP-37 P0 follow-up.
+// Before the fix, the tool-call-format + grounding guardrails were gated on
+// len(BuiltinTools) > 0, so an MCP-only deployment (e.g. a child whose only
+// tool is a configured calendar tool) got the MCP tools line but LOST the
+// behavioral rules that stop small models from leaking a raw tool-call block
+// and confabulating. Those rules must be bundled whenever any tool is present,
+// builtins or MCP.
+func TestCapabilitiesComponent_BehavioralRulesMCPOnly(t *testing.T) {
+	cases := []struct {
+		name     string
+		builtins []string
+		mcpTools []string
+		want     []string // substrings that MUST appear (behavioral rules present)
+		absent   []string // substrings that MUST NOT appear (no tools at all)
+	}{
+		{
+			name:     "mcp only -> rules present",
+			builtins: nil,
+			mcpTools: []string{"add_event"},
+			want:     []string{"tool call FIRST", "ONLY summarize what the tool actually returned"},
+		},
+		{
+			name:     "builtins + mcp -> rules present",
+			builtins: []string{"spawn_agent"},
+			mcpTools: []string{"add_event"},
+			want:     []string{"tool call FIRST", "ONLY summarize what the tool actually returned"},
+		},
+		{
+			name:     "no tools at all -> rules absent",
+			builtins: nil,
+			mcpTools: nil,
+			absent:   []string{"tool call FIRST", "ONLY summarize what the tool actually returned"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			text, _ := capabilitiesComponent(BuildContext{BuiltinTools: tc.builtins, MCPTools: tc.mcpTools})
+			for _, w := range tc.want {
+				if !strings.Contains(text, w) {
+					t.Errorf("expected behavioral rule %q in capabilities text:\n%s", w, text)
+				}
+			}
+			for _, w := range tc.absent {
+				if strings.Contains(text, w) {
+					t.Errorf("did not expect behavioral rule %q when no tools configured:\n%s", w, text)
+				}
+			}
+		})
+	}
+}
+
+// TestBuild_ChildTokenBudget_MCPOnly guards the child prompt budget when a
+// child has ONLY configured MCP tools (the DEP-37 motivating case: a child
+// with just a calendar tool). The DEP-37 follow-up bundles the tool-call-format
+// and grounding guardrails for MCP-only deployments (previously gated on
+// builtin tools only), so this ceiling is higher than the toolless 650 in
+// TestBuild_ChildTokenBudget; it still bounds the prompt against unbounded
+// growth.
+func TestBuild_ChildTokenBudget_MCPOnly(t *testing.T) {
+	cfg := &config.Config{
+		Users: []config.UserConfig{
+			{Name: "dep", DisplayName: "Dep", Role: "parent"},
+			{Name: "julia", DisplayName: "Julia", Role: "child", AgeGroup: "age_8_12"},
+		},
+	}
+	out := Build(BuildContext{
+		Cfg:         cfg,
+		User:        &cfg.Users[1],
+		Gateway:     "telegram",
+		HardBlocked: []string{"weapons"},
+		MCPTools:    []string{"add_event", "list_events"},
+	})
+	tokens := approxTokens(out)
+	if tokens > 1000 {
+		t.Fatalf("child prompt with MCP-only tools over budget: %d tokens (limit 1000)\n---\n%s", tokens, out)
+	}
+	t.Logf("child prompt (mcp-only): %d tokens, %d chars", tokens, len(out))
+}
+
 // TestCapabilitiesComponent_SpawnAgentSteersDirectCall pins that the
 // spawn_agent hint tells the model to prefer a tool already offered this
 // session over delegating to a subagent (subagents default to no tools).

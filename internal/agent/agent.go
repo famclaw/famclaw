@@ -2417,9 +2417,12 @@ func (a *Agent) buildMessages(ctx context.Context, history []*store.Message, cur
 	// shared by both prompt paths. See buildPromptSnapshots for nil/error handling.
 	fsSnap, umSnap := a.buildPromptSnapshots(ctx)
 
-	// Collect role-allowed MCP tool names so the capabilities section can
+	// Collect the configured MCP tool names so the capabilities section can
 	// name them truthfully (DEP-37 P0: prevent the model from spawning a
-	// research subagent for a tool it already owns).
+	// research subagent for a tool it already owns). The pool has no per-role
+	// restriction on MCP tools — each is offered to every role in the turn
+	// loop (see buildTools) — so the prompt advertises exactly the set the
+	// model can call, not a role-filtered subset.
 	var mcpNames []string
 	if a.pool != nil {
 		for _, info := range a.pool.ListToolInfos() {

@@ -133,7 +133,7 @@ func capabilitiesComponent(c BuildContext) (string, bool) {
 		}
 		parts = append(parts, strings.Join(hints, " "))
 	}
-	if len(c.BuiltinTools) > 0 {
+	if len(c.BuiltinTools) > 0 || len(c.MCPTools) > 0 {
 		parts = append(parts, behavioralRules())
 	}
 	return strings.Join(parts, " "), true
