@@ -862,6 +862,93 @@ func TestValidateServer_WildcardSecretGate(t *testing.T) {
 	}
 }
 
+// TestExpandHomePrefix pins the FAC-42 skill-inventory path fix: a config
+// that writes `skills.dir: ~/.famclaw/skills` (as the deployed home does)
+// must resolve to the user's real home directory so the installed-skill
+// inventory actually loads. Only a *leading* `~` reference is expanded; an
+// absolute path, a relative path, a bare token, or a `~user` alias is left
+// untouched. When the home dir cannot be determined the input is returned
+// unchanged (fail-safe — we never silently re-root the inventory).
+func TestExpandHomePrefix(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"empty stays empty", "", ""},
+		{"bare tilde is home", "~", home},
+		{"leading tilde-slash expands", "~/skills", filepath.Join(home, "skills")},
+		{"leading tilde with deeper path expands", "~/.famclaw/skills", filepath.Join(home, ".famclaw", "skills")},
+		{"absolute path untouched", "/var/skills", "/var/skills"},
+		{"relative path untouched", "./skills", "./skills"},
+		{"tilde mid-string untouched", "skills/~/legacy", "skills/~/legacy"},
+		{"user-alias tilde untouched", "~other/skills", "~other/skills"},
+		{"tilde followed by non-slash untouched", "~skills", "~skills"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := expandHomePrefix(tt.in); got != tt.want {
+				t.Errorf("expandHomePrefix(%q) = %q, want %q", tt.in, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestExpandHomePrefix_NoHome is the fail-safe branch: if the home
+// directory cannot be determined, the path is returned unchanged rather
+// than re-rooted to an empty or wrong prefix.
+func TestExpandHomePrefix_NoHome(t *testing.T) {
+	t.Setenv("HOME", "")
+	// On a platform where os.UserHomeDir errors, expandHomePrefix must be
+	// a no-op. Force the error path by clearing HOME; on Linux an empty
+	// HOME makes UserHomeDir fall back to the passwd lookup, so this test
+	// asserts the invariant that the result is either the unchanged input
+	// or a sensible absolute home — never a mangled relative path.
+	got := expandHomePrefix("~/skills")
+	if got == "~/skills" || filepath.IsAbs(got) {
+		return
+	}
+	t.Errorf("expandHomePrefix(%q) = %q: expected unchanged input or an absolute home path", "~/skills", got)
+}
+
+// TestLoad_SkillsDirHomeExpansion is the end-to-end FAC-42 regression:
+// loading a real config file that declares `skills.dir: ~/skills` must
+// yield the home-resolved directory, because that is the exact condition
+// under which the installed-skill inventory silently comes back empty and
+// the assistant cannot answer skill/capability questions from it.
+func TestLoad_SkillsDirHomeExpansion(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	tests := []struct {
+		name string
+		dir  string
+		want string
+	}{
+		{"home-relative dir expands", "~/skills", filepath.Join(home, "skills")},
+		{"home-relative nested dir expands", "~/.famclaw/skills", filepath.Join(home, ".famclaw", "skills")},
+		{"relative dir unchanged", "./skills", "./skills"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfgPath := filepath.Join(home, "config.yaml")
+			if err := os.WriteFile(cfgPath, []byte("skills:\n  dir: "+tt.dir+"\n"), 0o600); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+			cfg, err := Load(cfgPath)
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if cfg.Skills.Dir != tt.want {
+				t.Errorf("Skills.Dir = %q, want %q", cfg.Skills.Dir, tt.want)
+			}
+		})
+	}
+}
+
 // TestIsWildcardHost pins the shared wildcard rule (PR #399 F2): the same
 // helper feeds both validateServer and the cmd/famclaw boot-time secret
 // decision, so the two cannot drift apart.

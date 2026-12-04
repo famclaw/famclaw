@@ -612,7 +612,43 @@ func Load(path string) (*Config, error) {
 	resolveLLMAPIKey(&cfg)
 	resolveWebSearchAPIKey(&cfg)
 	applyDefaults(&cfg)
+	// os.ExpandEnv above handles $VAR/${VAR} but not a leading shell-style
+	// home reference. A deployed home typically writes skills.dir as
+	// `~/.famclaw/skills`; without expansion the registry would read a
+	// relative `~/...` path that does not exist and the installed-skill
+	// inventory would silently come back empty. Resolve it here so the
+	// inventory actually loads (FAC-42).
+	cfg.Skills.Dir = expandHomePrefix(cfg.Skills.Dir)
 	return &cfg, nil
+}
+
+// expandHomePrefix resolves a leading shell-style home reference in p to the
+// user's home directory: a bare "~" becomes the home dir, and a string of the
+// form "~/..." becomes home joined with the rest. Only a *leading* reference
+// is touched — a tilde appearing later in the path, or a "~user" alias, is
+// left as-is. When the home directory cannot be determined, p is returned
+// unchanged so the call never re-roots the inventory to an empty or wrong
+// prefix.
+func expandHomePrefix(p string) string {
+	if p == "" {
+		return p
+	}
+	switch {
+	case p == "~":
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			return p
+		}
+		return home
+	case strings.HasPrefix(p, "~/"):
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			return p
+		}
+		return filepath.Join(home, p[2:])
+	default:
+		return p
+	}
 }
 
 // resolveLLMAPIKey applies the env-var-over-YAML precedence for the LLM API key.
