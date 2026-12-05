@@ -4,12 +4,30 @@ All notable changes to FamClaw are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/).
 ## Unreleased
 
+## v0.16.0 — 2026-12-05
+
+### Added
+- **Cross-turn mutation receipts for calendar tools.** FamClaw now records a provider-neutral, deterministic receipt (SHA-256 fingerprint of `user:conversation:tool:canonical_args`) each time a state-mutating tool call (for example, adding a calendar event) is attempted, with an actual outcome of `confirmed` / `failed` / `unknown`. A scoped, conversation-bound receipt store suppresses re-execution of an already-recorded mutation on a later turn (disposition `skipped`), so a re-sent request does not create a duplicate calendar change. Read-only tools are excluded, a nil store is a no-op, and receipts are never shared across users or replayed. (#457)
+- **Role-scoped installed-skill visibility.** The installed-skill inventory is now filtered to the skills permitted for the household role before any per-role agent is constructed, so a restricted skill is never surfaced to a role that should not see it while authorized/unrestricted roles keep the full permitted inventory. The runtime role gate and `IsEnabledFor` share one pure check so they cannot diverge. (#450)
+- **Configured MCP tools advertised in the prompt.** The system-prompt capabilities section now names the role-offered MCP tools and steers the model to call them directly rather than claim it lacks them or delegate to a research subagent; `spawn_agent`'s hint and description state a subagent is not for a tool you are already offered. Behavioral guardrails are retained even in MCP-only deployments. (#452)
+
+### Changed
+- **Child web approval now reports saved vs delivered vs failed.** `requestApproval` distinguishes the outcome of the parent notification: `delivered` (parent reached), `notification_failed` (stored but gateway error), `store_error` (DB upsert failed). The chat no longer blocks on the gateway: the assistant message streams immediately and a follow-up `approval_delivery` WebSocket event carries the true outcome, which the UI appends to the matching approval bubble (keyed by a unique server-generated approval id). Delivery is idempotent — a repeat request recovers a missed notification without duplicating a delivered one. (#451)
+- **Tool-loop and subagent failure reporting is now specific and actionable.** The end-of-turn warning names each failed/uncertain tool instead of a generic "another reported a failure"; the iteration-cap note lists the exact tools that never ran; a subagent turn cap returns a truthful partial summary naming the tools it called; and an uncertain subagent MCP outcome names the specific tool. (#454)
+- **Architecture boundary documented.** `AGENTS.md` now states that external integrations belong in MCP/skill servers: no tool-name allowlists, intent classifiers, or provider/date semantics in core; passing tests do not approve moving integration semantics into core.
+
 ### Fixed
 - **Tool reconsideration no longer forces public search.** When a model answer claims inability and no tool was attempted this turn, the bounded re-prompt now points at the tools actually offered instead of forcing a public web search. The model may still choose `web_search` when it is offered; the core does not guarantee or forbid a specific source. After ANY recorded execution outcome (success, error, uncertain, skipped, pending, or denied) the outcome is preserved and no automatic second pipeline run occurs.
 - **MCP tools stay routing-neutral in core.** Real `Agent.Chat` regression tests cover renamed external MCP tools (domain request text is fixture data only), the source-neutral reconsideration, and no automatic replay after an attempted tool.
+- **Uncertain MCP receipts preserve tool identity.** `toolCallError` now carries the tool and server name so error attribution survives transport loss (the private cause text is never formatted into the user-facing error). Concurrency and lost-response tests confirm N parallel calls to distinct in-process servers each return their own correctly-attributed result, and that a dropped reply yields a tool error (never a fake success) with the handler not replayed. (#453)
+- **Installed-skill inventory loads from `~` home paths.** A leading `~` / `~/...` in `skills.dir` is now resolved to the real home directory at config load (absolute, relative, mid-string tilde, and `~user` aliases are left untouched, and the input is returned unchanged when the home cannot be determined), so installed skills are no longer silently missing from the inventory. (#455)
 
-### Changed
-- **Architecture boundary documented.** `AGENTS.md` now states that external integrations belong in MCP/skill servers: no tool-name allowlists, intent classifiers, or provider/date semantics in core; passing tests do not approve moving integration semantics into core.
+### Dependencies
+- Updated Go dependencies: `github.com/mark3labs/mcp-go` 1.5.0 → 1.6.0 and `golang.org/x/net` 0.62.0 → 0.63.0 (#444); `github.com/open-policy-agent/opa` 1.22.4 → 1.23.0 and `modernc.org/sqlite` 1.62.0 → 1.63.0 (#446).
+- Updated release CI tooling: `sigstore/cosign-installer` 4.1.3 → 4.1.4 and `anchore/sbom-action/download-syft` 0.24.3 → 0.24.4 (#447).
+
+### Testing
+- Added regression coverage: file-tool empty-string role cases for `FileWriteTool` and `FileStatTool` (#448), table-driven tests for `internal/todo` (#449), and offline browser destination-policy tests proving the host gate rejects before any network request (#456).
 
 ## v0.15.0 — 2026-11-17
 
