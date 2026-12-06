@@ -489,6 +489,67 @@ func TestCapabilitiesComponent_SpawnAgentSteersDirectCall(t *testing.T) {
 	}
 }
 
+// TestCapabilitiesComponent_ClosedWorldTools is the DEP-145 (a) manifest
+// regression: when a turn offers tools, the capability manifest names the
+// available set AND states that anything else is explicitly unavailable, so a
+// model with some tools does not invent others or report results for tools or
+// subagents that did not run. The statement is provider-neutral (no tool-name
+// allowlist), so it is present for MCP-only and builtin-only turns alike and
+// absent when no tools are offered.
+func TestCapabilitiesComponent_ClosedWorldTools(t *testing.T) {
+	cases := []struct {
+		name     string
+		builtins []string
+		mcpTools []string
+		present  bool
+	}{
+		{name: "mcp only -> closed-world present", mcpTools: []string{"add_event"}, present: true},
+		{name: "builtin only -> closed-world present", builtins: []string{"web_fetch"}, present: true},
+		{name: "mcp + builtin -> closed-world present", builtins: []string{"spawn_agent"}, mcpTools: []string{"list_events"}, present: true},
+		{name: "no tools -> closed-world absent", present: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			text, _ := capabilitiesComponent(BuildContext{BuiltinTools: tc.builtins, MCPTools: tc.mcpTools})
+			marker := "available this session"
+			got := strings.Contains(text, marker)
+			if got != tc.present {
+				t.Errorf("closed-world statement present=%v, want %v, in:\n%s", got, tc.present, text)
+			}
+			if tc.present {
+				for _, w := range []string{"anything not listed is unavailable", "Do not invent or rename a tool"} {
+					if !strings.Contains(text, w) {
+						t.Errorf("missing %q in closed-world statement:\n%s", w, text)
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestBuild_ClosedWorldToolsSurvivesAssembly asserts the closed-world
+// boundary statement is present in the fully assembled prompt whenever tools
+// are offered, and absent from the toolless baseline.
+func TestBuild_ClosedWorldToolsSurvivesAssembly(t *testing.T) {
+	marker := "available this session"
+	withTools := Build(BuildContext{
+		User:         &config.UserConfig{Name: "julia", DisplayName: "Julia", Role: "child", AgeGroup: "age_8_12"},
+		Gateway:      "telegram",
+		BuiltinTools: []string{"web_fetch"},
+		MCPTools:     []string{"add_event"},
+	})
+	if !strings.Contains(withTools, marker) {
+		t.Errorf("assembled prompt with tools missing closed-world statement:\n%s", withTools)
+	}
+	toolless := Build(BuildContext{
+		User:    &config.UserConfig{Name: "julia", DisplayName: "Julia", Role: "child", AgeGroup: "age_8_12"},
+		Gateway: "telegram",
+	})
+	if strings.Contains(toolless, marker) {
+		t.Errorf("toolless prompt must not carry closed-world statement:\n%s", toolless)
+	}
+}
+
 func TestCapabilities_Exported(t *testing.T) {
 	t.Run("includes builtin tool hints", func(t *testing.T) {
 		text := Capabilities(BuildContext{BuiltinTools: []string{"web_search", "web_fetch", "spawn_agent"}})
@@ -616,8 +677,11 @@ func TestBuild_TokenBudget_WithBuiltinTools(t *testing.T) {
 		BuiltinTools: []string{"spawn_agent", "web_fetch"},
 	})
 	tokens := approxTokens(out)
-	if tokens > 900 {
-		t.Fatalf("parent prompt with builtin tools over budget: %d tokens (limit 900)\n---\n%s", tokens, out)
+	// The DEP-145 closed-world capability statement is injected on every
+	// turn that offers tools, so the with-tools prompt sits a little above
+	// the toolless 900-token budget. Keep the headroom bounded.
+	if tokens > 1000 {
+		t.Fatalf("parent prompt with builtin tools over budget: %d tokens (limit 1000)\n---\n%s", tokens, out)
 	}
 	t.Logf("parent prompt with builtin tools: %d tokens, %d chars", tokens, len(out))
 }
