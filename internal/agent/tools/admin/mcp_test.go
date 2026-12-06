@@ -196,7 +196,7 @@ func TestHandleMCPAdd(t *testing.T) {
 		},
 		{
 			name:    "nil config returns error",
-			args:    map[string]any{"name": "x", "command": "npx"},
+			args:    map[string]any{"name": "x", "command": "/bin/echo"},
 			setup:   func(d *Deps) { d.Cfg = nil },
 			wantErr: true,
 		},
