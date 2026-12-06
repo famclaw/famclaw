@@ -113,9 +113,6 @@ func HandleMCPAdd(ctx context.Context, deps Deps, args map[string]any) (string, 
 	if err := config.ValidateMCPServer(name, mcpCfg); err != nil {
 		return "", fmt.Errorf("mcp_add: %w", err)
 	}
-	for _, w := range config.StdioMCPEnvWarnings(name, mcpCfg) {
-		log.Printf("[admin] mcp_add: %s", w)
-	}
 
 	// Check for duplicate.
 	if _, exists := deps.Cfg.Skills.MCPServers[name]; exists {

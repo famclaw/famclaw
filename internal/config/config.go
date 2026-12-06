@@ -595,27 +595,6 @@ func validateStdioCommand(name string, cfg MCPServerConfig) error {
 	return nil
 }
 
-// StdioMCPEnvWarnings returns soft warnings for a stdio MCP server config.
-// These are logged at boot or mcp_add time but do not block registration.
-func StdioMCPEnvWarnings(name string, cfg MCPServerConfig) []string {
-	var warnings []string
-	transport := cfg.Transport
-	if transport == "" {
-		if cfg.Command != "" {
-			transport = "stdio"
-		} else {
-			return nil
-		}
-	}
-	if transport != "stdio" {
-		return nil
-	}
-	if len(cfg.Env) == 0 && !filepath.IsAbs(cfg.Command) {
-		warnings = append(warnings, fmt.Sprintf("MCP server %q: no env declared; PATH-dependent commands may fail in restricted environments (e.g. launchd)", name))
-	}
-	return warnings
-}
-
 var blockedMCPEnvKeys = map[string]struct{}{
 	"FAMCLAW_LLM_API_KEY": {}, "FAMCLAW_HMAC_SECRET": {},
 	"FAMCLAW_PARENT_PIN": {}, "FAMCLAW_SMTP_PASSWORD": {},

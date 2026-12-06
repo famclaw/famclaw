@@ -611,9 +611,6 @@ func (p *Pool) RegisterFromConfig(servers map[string]config.MCPServerConfig, cre
 			log.Printf("[mcp-pool] skip %s: %v", name, err)
 			continue
 		}
-		for _, w := range config.StdioMCPEnvWarnings(name, cfg) {
-			log.Printf("[mcp-pool] %s", w)
-		}
 		c := NewTransportClient(name, cfg, p.SandboxRoot, p.Sandbox, p.AllowUnconfined)
 		if creds, ok := credentials[name]; ok {
 			c.env = creds
