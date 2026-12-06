@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -262,7 +264,7 @@ var Version = "dev"
 // Returns the pool and a list of skipped server names.
 // Errors from StartAll are non-fatal and logged; the pool is returned
 // even if some servers failed to start (caller logs and continues).
-func initMCPPool(ctx context.Context, cfg *config.Config, sandboxRoot string) (*mcp.Pool, []string, error) {
+func initMCPPool(ctx context.Context, cfg *config.Config, sandboxRoot, cfgPath string) (*mcp.Pool, []string, error) {
 	pool := mcp.NewPool(sandboxRoot, cfg.Tools.Sandbox.IsEnabled(), cfg.Tools.Sandbox.AllowUnconfined)
 	var skippedMCPs []string
 
@@ -288,8 +290,90 @@ func initMCPPool(ctx context.Context, cfg *config.Config, sandboxRoot string) (*
 		}
 		tools := pool.ListTools()
 		log.Printf("MCP: %d servers configured, %d tools available", len(cfg.Skills.MCPServers), len(tools))
+
+		// Tool-count regression alert: compare failed-server set to last boot.
+		checkMCPBootRegression(pool, cfg, cfgPath)
 	}
 	return pool, skippedMCPs, nil
+}
+
+// mcpBootState is the persisted "last good" MCP boot state used for
+// tool-count regression detection.
+type mcpBootState struct {
+	FailedServers []string `json:"failed_servers"`
+	FailedCount   int      `json:"failed_count"`
+	TotalServers  int      `json:"total_servers"`
+	UpdatedAt     string   `json:"updated_at"`
+}
+
+func mcpBootStatePath(cfgPath string) string {
+	return filepath.Join(filepath.Dir(cfgPath), "mcp_boot_state.json")
+}
+
+// checkMCPBootRegression compares the current set of failed MCP servers
+// against the last persisted boot state. If the failure count increased,
+// it logs an ERROR with a clear operator-facing message.
+func checkMCPBootRegression(pool *mcp.Pool, cfg *config.Config, cfgPath string) {
+	states := pool.ServerStates()
+	var failed []string
+	for _, s := range states {
+		if s.Status == "failed" {
+			failed = append(failed, s.Name)
+		}
+	}
+	sort.Strings(failed)
+
+	statePath := mcpBootStatePath(cfgPath)
+	previous, err := loadMCPBootState(statePath)
+	if err == nil && previous != nil {
+		if len(failed) > len(previous.FailedServers) {
+			newlyFailed := make(map[string]bool, len(failed)-len(previous.FailedServers))
+			for _, name := range failed {
+				if !containsString(previous.FailedServers, name) {
+					newlyFailed[name] = true
+				}
+			}
+			names := make([]string, 0, len(newlyFailed))
+			for n := range newlyFailed {
+				names = append(names, n)
+			}
+			sort.Strings(names)
+			log.Printf("ERROR [mcp-regression] tool-count regression: %d/%d MCP servers now failing (was %d/%d). Newly failed: %v. Check commands, PATH, and env declarations.",
+				len(failed), len(cfg.Skills.MCPServers), len(previous.FailedServers), previous.TotalServers, strings.Join(names, ", "))
+		}
+	}
+
+	// Persist current state as the new baseline.
+	state := mcpBootState{
+		FailedServers: failed,
+		FailedCount:   len(failed),
+		TotalServers:  len(cfg.Skills.MCPServers),
+		UpdatedAt:     time.Now().UTC().Format(time.RFC3339),
+	}
+	if data, err := json.MarshalIndent(&state, "", "  "); err == nil {
+		_ = os.WriteFile(statePath, data, 0o644)
+	}
+}
+
+func loadMCPBootState(path string) (*mcpBootState, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var s mcpBootState
+	if err := json.Unmarshal(data, &s); err != nil {
+		return nil, err
+	}
+	return &s, nil
+}
+
+func containsString(slice []string, s string) bool {
+	for _, v := range slice {
+		if v == s {
+			return true
+		}
+	}
+	return false
 }
 
 func main() {
@@ -521,7 +605,7 @@ func main() {
 		log.Fatalf("Sandbox migration failed: %v", err)
 	}
 	var mcpPool *mcp.Pool
-	mcpPool, skippedMCPs, _ := initMCPPool(context.Background(), cfg, sandboxRoot)
+	mcpPool, skippedMCPs, _ := initMCPPool(context.Background(), cfg, sandboxRoot, *cfgPath)
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()

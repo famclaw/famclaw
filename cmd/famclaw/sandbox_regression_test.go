@@ -88,7 +88,7 @@ func TestInitMCPPoolNonFatal(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	pool, skippedMCPs, err := initMCPPool(ctx, cfg, sandboxRoot)
+	pool, skippedMCPs, err := initMCPPool(ctx, cfg, sandboxRoot, filepath.Join(sandboxRoot, "config.yaml"))
 
 	// Should not return an error (non-fatal behavior)
 	if err != nil {

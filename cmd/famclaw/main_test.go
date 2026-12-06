@@ -43,7 +43,7 @@ func TestInitMCPPool_NonFatalOnBadConfig(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	pool, _, err := initMCPPool(ctx, cfg, sandboxRoot)
+	pool, _, err := initMCPPool(ctx, cfg, sandboxRoot, filepath.Join(sandboxRoot, "config.yaml"))
 
 	// Should not return an error (non-fatal behavior)
 	if err != nil {
@@ -91,7 +91,7 @@ func TestInitMCPPool_SandboxEnabledFailClosed(t *testing.T) {
 	defer cancel()
 
 	// This will fail on kernels without landlock/seccomp, but should not fatal
-	pool, _, err := initMCPPool(ctx, cfg, sandboxRoot)
+	pool, _, err := initMCPPool(ctx, cfg, sandboxRoot, filepath.Join(sandboxRoot, "config.yaml"))
 
 	if err != nil {
 		t.Fatalf("initMCPPool returned error (should be non-fatal): %v", err)
@@ -123,7 +123,7 @@ func TestInitMCPPool_NoServers(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	pool, _, err := initMCPPool(ctx, cfg, sandboxRoot)
+	pool, _, err := initMCPPool(ctx, cfg, sandboxRoot, filepath.Join(sandboxRoot, "config.yaml"))
 
 	if err != nil {
 		t.Fatalf("initMCPPool returned error: %v", err)

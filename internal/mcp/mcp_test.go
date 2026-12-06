@@ -248,18 +248,23 @@ func TestValidateMCPServer(t *testing.T) {
 		cfg     config.MCPServerConfig
 		wantErr bool
 	}{
-		{"valid stdio", config.MCPServerConfig{Transport: "stdio", Command: "echo"}, false},
+		{"valid stdio abs path", config.MCPServerConfig{Transport: "stdio", Command: "/bin/echo"}, false},
+		{"valid stdio with PATH env", config.MCPServerConfig{Transport: "stdio", Command: "echo", Env: map[string]string{"PATH": "/usr/bin"}}, false},
 		{"valid http", config.MCPServerConfig{Transport: "http", URL: "http://localhost/mcp"}, false},
 		{"valid sse", config.MCPServerConfig{Transport: "sse", URL: "http://localhost/sse"}, false},
-		{"infer stdio", config.MCPServerConfig{Command: "echo"}, false},
+		{"infer stdio abs", config.MCPServerConfig{Command: "/usr/bin/node", Args: []string{"server.js"}}, false},
 		{"infer http", config.MCPServerConfig{URL: "http://localhost/mcp"}, false},
 		{"stdio missing command", config.MCPServerConfig{Transport: "stdio"}, true},
 		{"http missing url", config.MCPServerConfig{Transport: "http"}, true},
 		{"unknown transport", config.MCPServerConfig{Transport: "grpc"}, true},
 		{"empty config", config.MCPServerConfig{}, true},
-		{"invalid empty env key", config.MCPServerConfig{Transport: "stdio", Command: "echo", Env: map[string]string{" ": "x"}}, true},
-		{"invalid equals env key", config.MCPServerConfig{Transport: "stdio", Command: "echo", Env: map[string]string{"BAD=KEY": "x"}}, true},
-		{"invalid dash env key", config.MCPServerConfig{Transport: "stdio", Command: "echo", Env: map[string]string{"-BAD": "x"}}, true},
+		{"stdio relative command no PATH env", config.MCPServerConfig{Transport: "stdio", Command: "echo"}, true},
+		{"bare npx without args", config.MCPServerConfig{Transport: "stdio", Command: "/usr/local/bin/npx"}, true},
+		{"bare node without args", config.MCPServerConfig{Transport: "stdio", Command: "/usr/local/bin/node"}, true},
+		{"npx with args and PATH", config.MCPServerConfig{Transport: "stdio", Command: "npx", Args: []string{"-y", "@modelcontextprotocol/server-playwright"}, Env: map[string]string{"PATH": "/usr/local/bin"}}, false},
+		{"invalid empty env key", config.MCPServerConfig{Transport: "stdio", Command: "/bin/echo", Env: map[string]string{" ": "x"}}, true},
+		{"invalid equals env key", config.MCPServerConfig{Transport: "stdio", Command: "/bin/echo", Env: map[string]string{"BAD=KEY": "x"}}, true},
+		{"invalid dash env key", config.MCPServerConfig{Transport: "stdio", Command: "/bin/echo", Env: map[string]string{"-BAD": "x"}}, true},
 	}
 
 	for _, tt := range tests {
@@ -279,7 +284,7 @@ func TestValidateMCPServerRejectsBlockedEnvKey(t *testing.T) {
 	const blockedKey = "SOME_TOKEN"
 	err := config.ValidateMCPServer("test", config.MCPServerConfig{
 		Transport: "stdio",
-		Command:   "echo",
+		Command:   "/bin/echo",
 		Env:       map[string]string{blockedKey: "secret"},
 	})
 	if err == nil {
@@ -293,7 +298,7 @@ func TestValidateMCPServerRejectsBlockedEnvKey(t *testing.T) {
 func TestPoolRegisterFromConfig(t *testing.T) {
 	pool := NewPool("", false, false)
 	servers := map[string]config.MCPServerConfig{
-		"enabled":  {Transport: "stdio", Command: "echo"},
+		"enabled":  {Transport: "stdio", Command: "/bin/echo"},
 		"disabled": {Transport: "stdio", Command: "nope", Disabled: true},
 	}
 	pool.RegisterFromConfig(servers, nil)
@@ -654,7 +659,7 @@ func TestPool_UpdateFromConfig(t *testing.T) {
 
 	// Initial server configuration
 	initialServers := map[string]config.MCPServerConfig{
-		"server1": {Transport: "stdio", Command: "echo", Args: []string{"hello"}},
+		"server1": {Transport: "stdio", Command: "/bin/echo", Args: []string{"hello"}},
 		"server2": {Transport: "http", URL: "http://localhost:8080"},
 	}
 	initialCredentials := map[string]map[string]string{
@@ -679,8 +684,8 @@ func TestPool_UpdateFromConfig(t *testing.T) {
 
 	// New server configuration - add server3, change server2, remove server1
 	newServers := map[string]config.MCPServerConfig{
-		"server2": {Transport: "stdio", Command: "echo", Args: []string{"world"}}, // Changed
-		"server3": {Transport: "http", URL: "http://localhost:9090"},              // Added
+		"server2": {Transport: "stdio", Command: "/bin/echo", Args: []string{"world"}}, // Changed
+		"server3": {Transport: "http", URL: "http://localhost:9090"},                   // Added
 	}
 	newCredentials := map[string]map[string]string{
 		"server2": {"KEY2": "NEW_VALUE2"}, // Changed
@@ -700,8 +705,8 @@ func TestPool_UpdateFromConfig(t *testing.T) {
 	if mc, exists := pool.clients["server2"]; !exists || mc.name != "server2" {
 		t.Error("server2 not found or not a server entry after update")
 	} else {
-		if mc.cfg.Command != "echo" {
-			t.Errorf("server2 command not updated: got %q, want echo", mc.cfg.Command)
+		if mc.cfg.Command != "/bin/echo" {
+			t.Errorf("server2 command not updated: got %q, want /bin/echo", mc.cfg.Command)
 		}
 		if len(mc.cfg.Args) != 1 || mc.cfg.Args[0] != "world" {
 			t.Errorf("server2 args not updated: got %v, want [world]", mc.cfg.Args)
@@ -740,7 +745,7 @@ func TestPool_UpdateFromConfig(t *testing.T) {
 
 	// Test edge case: nil credentials
 	serversWithNilCred := map[string]config.MCPServerConfig{
-		"server4": {Transport: "stdio", Command: "test"},
+		"server4": {Transport: "stdio", Command: "/bin/true"},
 	}
 	pool.UpdateFromConfig(serversWithNilCred, nil)
 	if _, exists := pool.clients["server4"]; !exists {

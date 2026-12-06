@@ -567,6 +567,9 @@ func ValidateMCPServer(name string, cfg MCPServerConfig) error {
 		if cfg.Command == "" {
 			return fmt.Errorf("MCP server %q: stdio transport requires command", name)
 		}
+		if err := validateStdioCommand(name, cfg); err != nil {
+			return err
+		}
 	case "http", "sse":
 		if cfg.URL == "" {
 			return fmt.Errorf("MCP server %q: %s transport requires url", name, transport)
@@ -575,6 +578,42 @@ func ValidateMCPServer(name string, cfg MCPServerConfig) error {
 		return fmt.Errorf("MCP server %q: unknown transport %q (use stdio, http, or sse)", name, transport)
 	}
 	return nil
+}
+
+// validateStdioCommand enforces stdio-specific constraints that prevent
+// runtime PATH drift (the Dec-2026 calendar incident).
+func validateStdioCommand(name string, cfg MCPServerConfig) error {
+	base := filepath.Base(cfg.Command)
+	if (base == "npx" || base == "node") && len(cfg.Args) == 0 {
+		return fmt.Errorf("MCP server %q: bare %q without args is not a valid MCP server invocation; specify a package or entry point in args", name, base)
+	}
+	if !filepath.IsAbs(cfg.Command) {
+		if _, ok := cfg.Env["PATH"]; !ok {
+			return fmt.Errorf("MCP server %q: command %q is not an absolute path and PATH is not in the declared env; the command may not resolve in restricted environments (e.g. launchd). Use an absolute path or declare PATH in env", name, cfg.Command)
+		}
+	}
+	return nil
+}
+
+// StdioMCPEnvWarnings returns soft warnings for a stdio MCP server config.
+// These are logged at boot or mcp_add time but do not block registration.
+func StdioMCPEnvWarnings(name string, cfg MCPServerConfig) []string {
+	var warnings []string
+	transport := cfg.Transport
+	if transport == "" {
+		if cfg.Command != "" {
+			transport = "stdio"
+		} else {
+			return nil
+		}
+	}
+	if transport != "stdio" {
+		return nil
+	}
+	if len(cfg.Env) == 0 {
+		warnings = append(warnings, fmt.Sprintf("MCP server %q: no env declared; PATH-dependent commands may fail in restricted environments (e.g. launchd)", name))
+	}
+	return warnings
 }
 
 var blockedMCPEnvKeys = map[string]struct{}{
