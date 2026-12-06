@@ -28,7 +28,7 @@ func MCPAddDefinition() agentcore.Tool {
 			"the server, and either a stdio 'command' (+ optional 'args') or " +
 			"an 'url' for http/sse transport. The server will be saved to " +
 			"config; if its connection succeeds, its tools become available immediately. " +
-			"Example: mcp_add(name=\"playwright\", command=\"npx\", args=\"-y @modelcontextprotocol/server-playwright\")",
+			"Example: mcp_add(name=\"playwright\", command=\"/usr/local/bin/npx\", args=\"-y @modelcontextprotocol/server-playwright\")",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{

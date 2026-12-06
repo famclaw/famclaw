@@ -295,6 +295,33 @@ func TestValidateMCPServerRejectsBlockedEnvKey(t *testing.T) {
 	}
 }
 
+// TestStdioMCPEnvWarningsGatedOnAbsolutePath ensures the "no env declared"
+// warning only fires for PATH-dependent (non-absolute) commands. An absolute
+// command with no env is not at risk of PATH drift, so it should not warn.
+func TestStdioMCPEnvWarningsGatedOnAbsolutePath(t *testing.T) {
+	tests := []struct {
+		name        string
+		cfg         config.MCPServerConfig
+		wantWarning bool
+	}{
+		{"absolute command no env: no warning", config.MCPServerConfig{Transport: "stdio", Command: "/usr/local/bin/npx", Args: []string{"-y", "pkg"}}, false},
+		{"relative command no env: warning", config.MCPServerConfig{Transport: "stdio", Command: "npx", Args: []string{"-y", "pkg"}}, true},
+		{"relative command, env present: no warning", config.MCPServerConfig{Transport: "stdio", Command: "node", Args: []string{"server.js"}, Env: map[string]string{"PATH": "/usr/local/bin"}}, false},
+		{"non-stdio transport: no warning", config.MCPServerConfig{Transport: "http", URL: "http://localhost/mcp"}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := config.StdioMCPEnvWarnings("test", tt.cfg)
+			if tt.wantWarning && len(got) == 0 {
+				t.Error("expected an env warning, got none")
+			}
+			if !tt.wantWarning && len(got) != 0 {
+				t.Errorf("expected no env warning, got %v", got)
+			}
+		})
+	}
+}
+
 func TestPoolRegisterFromConfig(t *testing.T) {
 	pool := NewPool("", false, false)
 	servers := map[string]config.MCPServerConfig{

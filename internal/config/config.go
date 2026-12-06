@@ -610,7 +610,7 @@ func StdioMCPEnvWarnings(name string, cfg MCPServerConfig) []string {
 	if transport != "stdio" {
 		return nil
 	}
-	if len(cfg.Env) == 0 {
+	if len(cfg.Env) == 0 && !filepath.IsAbs(cfg.Command) {
 		warnings = append(warnings, fmt.Sprintf("MCP server %q: no env declared; PATH-dependent commands may fail in restricted environments (e.g. launchd)", name))
 	}
 	return warnings
