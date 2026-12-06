@@ -134,9 +134,31 @@ func capabilitiesComponent(c BuildContext) (string, bool) {
 		parts = append(parts, strings.Join(hints, " "))
 	}
 	if len(c.BuiltinTools) > 0 || len(c.MCPTools) > 0 {
+		parts = append(parts, closedWorldToolsStatement())
 		parts = append(parts, behavioralRules())
 	}
 	return strings.Join(parts, " "), true
+}
+
+// closedWorldToolsStatement makes the capability manifest a closed set: it
+// names the tools listed above as the complete set and states that anything
+// not listed is explicitly unavailable. This stops a model that has some tools
+// from inventing tool names or reporting results for tools/subagents that did
+// not run. It is provider-neutral — it references "the tools listed above"
+// dynamically, so renaming an external tool (unchanged schema and results)
+// changes nothing about the rule.
+func closedWorldToolsStatement() string {
+	return "Only the tools above are available this session; anything not listed " +
+		"is unavailable. Do not invent or rename a tool, or report a result from a " +
+		"tool or subagent you did not actually run. If none provides what you need, " +
+		"say so plainly."
+}
+
+// ClosedWorldTools returns the closed-set capability boundary statement.
+// Exported so tests pin the wording and so the operator-override path
+// (which assembles Capabilities) keeps the same boundary.
+func ClosedWorldTools() string {
+	return closedWorldToolsStatement()
 }
 
 // Capabilities returns the capabilities component text: the always-on
