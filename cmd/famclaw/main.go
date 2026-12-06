@@ -315,7 +315,7 @@ func mcpBootStatePath(cfgPath string) string {
 // it logs an ERROR with a clear operator-facing message.
 func checkMCPBootRegression(pool *mcp.Pool, cfg *config.Config, cfgPath string) {
 	states := pool.ServerStates()
-	var failed []string
+	failed := make([]string, 0, len(states))
 	for _, s := range states {
 		if s.Status == "failed" {
 			failed = append(failed, s.Name)
@@ -351,7 +351,9 @@ func checkMCPBootRegression(pool *mcp.Pool, cfg *config.Config, cfgPath string) 
 		UpdatedAt:     time.Now().UTC().Format(time.RFC3339),
 	}
 	if data, err := json.MarshalIndent(&state, "", "  "); err == nil {
-		_ = os.WriteFile(statePath, data, 0o644)
+		if werr := os.WriteFile(statePath, data, 0o644); werr != nil {
+			log.Printf("[mcp-regression] failed to persist boot state to %s: %v", statePath, werr)
+		}
 	}
 }
 
