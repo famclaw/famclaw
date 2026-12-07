@@ -4,6 +4,9 @@ All notable changes to FamClaw are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/).
 ## Unreleased
 
+### Added
+- **Per-turn capability manifest lists available and explicitly unavailable tools.** Every system prompt that offers tools now states the available set (MCP names as reported by the pool + offered builtin tools) and names builtin registry tools that are not offered this session as "Explicitly unavailable this session", so the model cannot invent tools or claim access it does not have. MCP identities stay opaque (not-configured MCP tools are covered by the closed-set statement, not a name list) and a renamed MCP tool flows through verbatim by its current pool-reported name. (#462)
+
 ## v0.16.0 — 2026-12-05
 
 ### Added
