@@ -38,7 +38,7 @@ func TestDispatchSubagentToolPreservesExactMCPIdentity(t *testing.T) {
 				builtinCalls++
 				return "", errors.New("failure")
 			}}
-			out, ok := dispatchSubagentTool(context.Background(), llm.ToolCall{Function: llm.ToolCallFunction{Name: "web_search"}}, deps, allowed, builtins, readonly, time.Now())
+			out, ok, _ := dispatchSubagentTool(context.Background(), llm.ToolCall{Function: llm.ToolCallFunction{Name: "web_search"}}, deps, allowed, builtins, readonly, time.Now())
 			want := "changes may"
 			if rawReadOnly {
 				want = "marked read-only"
@@ -80,7 +80,7 @@ func TestDispatchSubagentToolIdentityPermissions(t *testing.T) {
 			_, builtins := filterBuiltinDefs([]llm.ToolDef{{Function: llm.ToolDefFunc{Name: "builtin__web_search"}}}, tc.allow, tc.deny)
 			builtinCalls := 0
 			deps := ExecutorDeps{Pool: pool, BuiltinHandler: func(context.Context, string, map[string]any) (string, error) { builtinCalls++; return "builtin", nil }}
-			_, ok := dispatchSubagentTool(context.Background(), llm.ToolCall{Function: llm.ToolCallFunction{Name: tc.requested}}, deps, allowed, builtins, readonly, time.Now())
+			_, ok, _ := dispatchSubagentTool(context.Background(), llm.ToolCall{Function: llm.ToolCallFunction{Name: tc.requested}}, deps, allowed, builtins, readonly, time.Now())
 			if ok != tc.wantOK || calls != tc.wantMCP || builtinCalls != tc.wantBuiltin {
 				t.Errorf("ok=%v MCP=%d builtin=%d; want %v/%d/%d", ok, calls, builtinCalls, tc.wantOK, tc.wantMCP, tc.wantBuiltin)
 			}
@@ -93,7 +93,7 @@ func TestDispatchSubagentToolUnavailableRawDoesNotFallback(t *testing.T) {
 	defer pool.StopAll()
 	builtinCalls := 0
 	deps := ExecutorDeps{Pool: pool, BuiltinHandler: func(context.Context, string, map[string]any) (string, error) { builtinCalls++; return "builtin", nil }}
-	_, ok := dispatchSubagentTool(context.Background(), llm.ToolCall{Function: llm.ToolCallFunction{Name: "web_search"}}, deps, map[string]bool{"web_search": true}, map[string]bool{"builtin__web_search": true}, nil, time.Now())
+	_, ok, _ := dispatchSubagentTool(context.Background(), llm.ToolCall{Function: llm.ToolCallFunction{Name: "web_search"}}, deps, map[string]bool{"web_search": true}, map[string]bool{"builtin__web_search": true}, nil, time.Now())
 	if ok || builtinCalls != 0 {
 		t.Errorf("offered but unavailable raw tool fell back: ok=%v builtin=%d", ok, builtinCalls)
 	}
@@ -117,7 +117,7 @@ func TestSubagentBuiltinFailureClassification(t *testing.T) {
 				calls++
 				return secret, fmt.Errorf("%s: %w", secret, tc.cause)
 			}}
-			out, ok := dispatchSubagentTool(context.Background(), llm.ToolCall{Function: llm.ToolCallFunction{Name: name}}, deps, nil, map[string]bool{name: true}, nil, time.Now())
+			out, ok, _ := dispatchSubagentTool(context.Background(), llm.ToolCall{Function: llm.ToolCallFunction{Name: name}}, deps, nil, map[string]bool{name: true}, nil, time.Now())
 			if !ok || calls != 1 || !strings.Contains(out, tc.class) || strings.Contains(out, secret) {
 				t.Fatalf("out=%q ok=%t calls=%d", out, ok, calls)
 			}

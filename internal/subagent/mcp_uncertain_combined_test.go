@@ -46,7 +46,7 @@ func TestSubagentMCPUncertainCauseMessage(t *testing.T) {
 			ctx, cancel := tc.ctx()
 			defer cancel()
 			call := llm.ToolCall{Function: llm.ToolCallFunction{Name: "operation", Arguments: map[string]any{}}}
-			got, ok := dispatchSubagentTool(ctx, call, ExecutorDeps{Pool: pool}, map[string]bool{"operation": true}, nil, nil, time.Now())
+			got, ok, _ := dispatchSubagentTool(ctx, call, ExecutorDeps{Pool: pool}, map[string]bool{"operation": true}, nil, nil, time.Now())
 			if !ok || !strings.Contains(got, "outcome uncertain") || !strings.Contains(got, "Verify before trying again") || !strings.Contains(got, "Error class: "+tc.want+".") {
 				t.Fatalf("dispatch=(%q,%v)", got, ok)
 			}
@@ -124,7 +124,7 @@ func TestSubagentMCPUncertainReadOnly(t *testing.T) {
 				t.Fatalf("readonly metadata=%v want=%v", readonly["operation"], tc.readonly)
 			}
 			call := llm.ToolCall{Function: llm.ToolCallFunction{Name: "operation", Arguments: map[string]any{}}}
-			out, ok := dispatchSubagentTool(context.Background(), call, ExecutorDeps{Pool: pool}, allowed, nil, readonly, time.Now())
+			out, ok, _ := dispatchSubagentTool(context.Background(), call, ExecutorDeps{Pool: pool}, allowed, nil, readonly, time.Now())
 			if !ok || out != tc.want {
 				t.Fatalf("dispatch=(%q,%v) want=(%q,true)", out, ok, tc.want)
 			}

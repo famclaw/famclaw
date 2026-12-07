@@ -5,6 +5,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 ## Unreleased
 
 ### Added
+- **Outbound provenance gate: claims must map to real tool receipts.** A final answer that asserts a result now has to be backed by a real `tool_ok` recorded in the turn: when the model stops and every requested tool interaction was denied, skipped, pending, failed, or uncertain, a language-neutral disclosure ("No tool call completed successfully this turn…") is prepended ahead of the per-tool outcome warning. Subagent final narration obeys the same single rule through one shared `receipt.ClaimLedger` (success flags only — no tool names, semantics, or provider logic), so a subagent that failed or invented a tool cannot narrate an unverified result to the parent. Purely conversational turns and any turn with at least one real tool_ok pass unflagged. (#463)
 - **Per-turn capability manifest lists available and explicitly unavailable tools.** Every system prompt that offers tools now states the available set (MCP names as reported by the pool + offered builtin tools) and names builtin registry tools that are not offered this session as "Explicitly unavailable this session", so the model cannot invent tools or claim access it does not have. MCP identities stay opaque (not-configured MCP tools are covered by the closed-set statement, not a name list) and a renamed MCP tool flows through verbatim by its current pool-reported name. (#462)
 
 ### Tests
