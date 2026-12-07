@@ -134,9 +134,62 @@ func capabilitiesComponent(c BuildContext) (string, bool) {
 		parts = append(parts, strings.Join(hints, " "))
 	}
 	if len(c.BuiltinTools) > 0 || len(c.MCPTools) > 0 {
+		parts = append(parts, closedWorldToolsStatement(c))
 		parts = append(parts, behavioralRules())
 	}
 	return strings.Join(parts, " "), true
+}
+
+// closedWorldToolsStatement makes the capability manifest a closed set: it
+// names the tools listed above as the complete available set and explicitly
+// lists the builtin registry tools that are not offered this session as
+// unavailable. This stops a model that has some tools from inventing tool
+// names or reporting results for tools/subagents that did not run. It is
+// provider-neutral — it references "the tools listed above" dynamically, so
+// renaming an external tool (unchanged schema and results) changes nothing
+// about the rule.
+func closedWorldToolsStatement(c BuildContext) string {
+	s := "Only the tools above are available this session; anything not listed " +
+		"is unavailable. Do not invent or rename a tool, or report a result from a " +
+		"tool or subagent you did not actually run. If none provides what you need, " +
+		"say so plainly."
+	if unavail := explicitUnavailableTools(c); unavail != "" {
+		s += " " + unavail
+	}
+	return s
+}
+
+// explicitUnavailableTools lists, by name, the builtin registry tools that
+// are not offered this session (registry minus the available builtin set).
+// Only names from the process's own builtin tool registry are listed; MCP
+// identities stay opaque, so not-configured MCP tools are covered by the
+// closed-set statement rather than a name list.
+func explicitUnavailableTools(c BuildContext) string {
+	if len(c.BuiltinRegistry) == 0 {
+		return ""
+	}
+	offered := make(map[string]bool, len(c.BuiltinTools))
+	for _, n := range c.BuiltinTools {
+		offered[n] = true
+	}
+	var unavail []string
+	for _, n := range c.BuiltinRegistry {
+		if !offered[n] {
+			unavail = append(unavail, n)
+		}
+	}
+	if len(unavail) == 0 {
+		return ""
+	}
+	return "Explicitly unavailable this session: " + strings.Join(unavail, ", ") + "."
+}
+
+// ClosedWorldTools returns the closed-set capability boundary statement
+// (without the per-session unavailable list). Exported so tests pin the
+// wording and so the operator-override path (which assembles Capabilities)
+// keeps the same boundary.
+func ClosedWorldTools() string {
+	return closedWorldToolsStatement(BuildContext{})
 }
 
 // Capabilities returns the capabilities component text: the always-on

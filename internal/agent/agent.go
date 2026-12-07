@@ -2434,6 +2434,14 @@ func (a *Agent) buildMessages(ctx context.Context, history []*store.Message, cur
 		}
 	}
 
+	// The complete builtin tool registry, unfiltered: the capability
+	// manifest uses it to explicitly list registry tools that are not
+	// offered this session as unavailable.
+	var allBuiltinNames []string
+	for _, t := range a.builtinTools {
+		allBuiltinNames = append(allBuiltinNames, strings.TrimPrefix(t.Name, "builtin__"))
+	}
+
 	var systemPrompt string
 	if a.cfg.LLM.SystemPrompt != "" {
 		// Operator override — start from the custom prompt, then always
@@ -2454,7 +2462,7 @@ func (a *Agent) buildMessages(ctx context.Context, history []*store.Message, cur
 		// are none, fall back to the standalone rules to preserve leak/
 		// hallucination protection.
 		if len(builtinNames) > 0 || len(mcpNames) > 0 {
-			systemPrompt += "\n\n" + prompt.Capabilities(prompt.BuildContext{BuiltinTools: builtinNames, MCPTools: mcpNames})
+			systemPrompt += "\n\n" + prompt.Capabilities(prompt.BuildContext{BuiltinTools: builtinNames, BuiltinRegistry: allBuiltinNames, MCPTools: mcpNames})
 		} else {
 			systemPrompt += "\n\n" + prompt.BehavioralRules()
 		}
@@ -2545,13 +2553,14 @@ func (a *Agent) buildMessages(ctx context.Context, history []*store.Message, cur
 		}
 
 		systemPrompt = prompt.Build(prompt.BuildContext{
-			Cfg:          a.cfg,
-			User:         a.user,
-			Skills:       skillNames,
-			BuiltinTools: builtinNames,
-			MCPTools:     mcpNames,
-			FamilyState:  fsSnap,
-			UserMemory:   umSnap,
+			Cfg:             a.cfg,
+			User:            a.user,
+			Skills:          skillNames,
+			BuiltinTools:    builtinNames,
+			BuiltinRegistry: allBuiltinNames,
+			MCPTools:        mcpNames,
+			FamilyState:     fsSnap,
+			UserMemory:      umSnap,
 			// Gateway and HardBlocked left empty for now — wired by future PRs
 			// that thread gateway and policy info through Agent.
 		})

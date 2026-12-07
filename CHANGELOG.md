@@ -4,6 +4,12 @@ All notable changes to FamClaw are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/).
 ## Unreleased
 
+### Added
+- **Per-turn capability manifest lists available and explicitly unavailable tools.** Every system prompt that offers tools now states the available set (MCP names as reported by the pool + offered builtin tools) and names builtin registry tools that are not offered this session as "Explicitly unavailable this session", so the model cannot invent tools or claim access it does not have. MCP identities stay opaque (not-configured MCP tools are covered by the closed-set statement, not a name list) and a renamed MCP tool flows through verbatim by its current pool-reported name. (#462)
+
+### Tests
+- **Butler gate slice 3 acceptance tests (architecture-gate proof).** Two new real `Agent.Chat` tests pin the gate end to end: `TestButlerGate_RenamedMCPPreservesBehavior_RealChat` proves a renamed external MCP tool with unchanged schema/results preserves behavior and that the per-turn manifest advertises the current pool-reported name (never the pre-rename name), with identical behavior for a calendar-domain fixture and an opaque fixture; `TestButlerGate_RecoverySemantics_RealChat` proves the one-time reconsideration does not force a different data source, does not replay an attempted action (success, error, or uncertain mutation), and does not discard execution outcomes. Both fail under the rejected PR438 approach (calendar-domain keying / automatic second pipeline) and pass on the generic fix; no English intents or provider semantics are encoded in core. (#462)
+
 ## v0.16.0 — 2026-12-05
 
 ### Added
