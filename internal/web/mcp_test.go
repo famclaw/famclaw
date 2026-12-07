@@ -166,7 +166,7 @@ func TestMCPAdd_HappyPath(t *testing.T) {
 		"name": "test",
 		"config": map[string]interface{}{
 			"transport": "stdio",
-			"command":   "echo",
+			"command":   "/bin/echo",
 			"args":      []string{"hello"},
 		},
 	})
@@ -196,8 +196,8 @@ func TestMCPAdd_HappyPath(t *testing.T) {
 	if cfg, ok := s.cfg.Skills.MCPServers["test"]; !ok {
 		t.Errorf("expected server 'test' not found")
 	} else {
-		if cfg.Command != "echo" {
-			t.Errorf("expected command 'echo', got %s", cfg.Command)
+		if cfg.Command != "/bin/echo" {
+			t.Errorf("expected command '/bin/echo', got %s", cfg.Command)
 		}
 		if len(cfg.Args) != 1 || cfg.Args[0] != "hello" {
 			t.Errorf("expected args ['hello'], got %v", cfg.Args)
@@ -337,7 +337,7 @@ func TestMCPAddReturnsPoolFailureStatus(t *testing.T) {
 func TestMCPAddFailsClosedWithoutScanner(t *testing.T) {
 	s, _ := newMCPSignalTestServer(t)
 	s.cfg.SecCheck.Enabled = true
-	body, _ := json.Marshal(map[string]any{"name": "blocked", "config": map[string]any{"transport": "stdio", "command": "echo"}})
+	body, _ := json.Marshal(map[string]any{"name": "blocked", "config": map[string]any{"transport": "stdio", "command": "/bin/echo"}})
 	rec := httptest.NewRecorder()
 	s.handleMCPAdd(rec, httptest.NewRequest(http.MethodPost, "/api/mcp/add", bytes.NewReader(body)))
 	if rec.Code != http.StatusServiceUnavailable {

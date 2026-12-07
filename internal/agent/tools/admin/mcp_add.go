@@ -28,15 +28,16 @@ func MCPAddDefinition() agentcore.Tool {
 			"the server, and either a stdio 'command' (+ optional 'args') or " +
 			"an 'url' for http/sse transport. The server will be saved to " +
 			"config; if its connection succeeds, its tools become available immediately. " +
-			"Example: mcp_add(name=\"playwright\", command=\"npx\", args=\"-y @modelcontextprotocol/server-playwright\")",
+			"Example: mcp_add(name=\"playwright\", command=\"/usr/local/bin/npx\", args=\"-y @modelcontextprotocol/server-playwright\")",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"name":      map[string]any{"type": "string", "description": "Unique name for the server (e.g. 'playwright')."},
-				"command":   map[string]any{"type": "string", "description": "Command to run for stdio transport (e.g. 'npx')."},
+				"command":   map[string]any{"type": "string", "description": "Command to run for stdio transport. Must be an absolute path (e.g. '/usr/local/bin/npx') or declare PATH in env."},
 				"args":      map[string]any{"type": "string", "description": "Space-separated arguments for the command (e.g. '-y @modelcontextprotocol/server-playwright')."},
 				"url":       map[string]any{"type": "string", "description": "URL for http/sse transport."},
 				"transport": map[string]any{"type": "string", "description": "Optional: 'stdio', 'http', or 'sse'. Auto-detected from command/url if omitted."},
+				"env":       map[string]any{"type": "object", "description": "Optional environment variables for the stdio process. Must include PATH if command is not an absolute path."},
 			},
 			"required": []string{"name"},
 		},
@@ -61,6 +62,20 @@ func HandleMCPAdd(ctx context.Context, deps Deps, args map[string]any) (string, 
 	url, _ := args["url"].(string)
 	transport, _ := args["transport"].(string)
 
+	// Parse env: accept a JSON object (map of key → value).
+	var mcpEnv map[string]string
+	if rawEnv, ok := args["env"]; ok {
+		switch v := rawEnv.(type) {
+		case map[string]any:
+			mcpEnv = make(map[string]string, len(v))
+			for k, val := range v {
+				if s, ok := val.(string); ok {
+					mcpEnv[k] = s
+				}
+			}
+		}
+	}
+
 	// Parse args: accept either a space-separated string or a JSON array.
 	var mcpArgs []string
 	if rawArgs, ok := args["args"]; ok {
@@ -82,6 +97,7 @@ func HandleMCPAdd(ctx context.Context, deps Deps, args map[string]any) (string, 
 		Transport: transport,
 		Command:   strings.TrimSpace(command),
 		Args:      mcpArgs,
+		Env:       mcpEnv,
 		URL:       strings.TrimSpace(url),
 	}
 

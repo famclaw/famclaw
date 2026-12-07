@@ -134,7 +134,7 @@ func TestHandleMCPAdd(t *testing.T) {
 			name: "stdio happy path with string args",
 			args: map[string]any{
 				"name":    "playwright",
-				"command": "npx",
+				"command": "/usr/local/bin/npx",
 				"args":    "-y @modelcontextprotocol/server-playwright",
 			},
 			wantSub:      "registered",
@@ -163,12 +163,12 @@ func TestHandleMCPAdd(t *testing.T) {
 			name: "duplicate name rejected",
 			args: map[string]any{
 				"name":    "existing",
-				"command": "npx",
+				"command": "/usr/local/bin/npx",
 				"args":    "server",
 			},
 			setup: func(d *Deps) {
 				d.Cfg.Skills.MCPServers = map[string]config.MCPServerConfig{
-					"existing": {Transport: "stdio", Command: "npx", Args: []string{"server"}},
+					"existing": {Transport: "stdio", Command: "/usr/local/bin/npx", Args: []string{"server"}},
 				}
 			},
 			wantSub: "already exists",
@@ -196,7 +196,7 @@ func TestHandleMCPAdd(t *testing.T) {
 		},
 		{
 			name:    "nil config returns error",
-			args:    map[string]any{"name": "x", "command": "npx"},
+			args:    map[string]any{"name": "x", "command": "/bin/echo"},
 			setup:   func(d *Deps) { d.Cfg = nil },
 			wantErr: true,
 		},
@@ -204,7 +204,7 @@ func TestHandleMCPAdd(t *testing.T) {
 			name: "args as array supported",
 			args: map[string]any{
 				"name":    "arrargs",
-				"command": "npx",
+				"command": "/usr/local/bin/npx",
 				"args":    []any{"-y", "server-playwright"},
 			},
 			wantSub:      "registered",
@@ -247,7 +247,7 @@ func TestHandleMCPAdd_NilPoolSkipsReload(t *testing.T) {
 	deps := newMCPTestDeps(t)
 	out, err := HandleMCPAdd(context.Background(), deps, map[string]any{
 		"name":    "testsrv",
-		"command": "npx",
+		"command": "/usr/local/bin/npx",
 		"args":    "test",
 	})
 	if err != nil {
@@ -269,7 +269,7 @@ func TestHandleMCPAdd_PoolReloadFailureSurfacesToUser(t *testing.T) {
 
 	out, err := HandleMCPAdd(context.Background(), deps, map[string]any{
 		"name":    "flaky",
-		"command": "npx",
+		"command": "/usr/local/bin/npx",
 		"args":    "server",
 	})
 	if err != nil {
@@ -337,7 +337,7 @@ func TestHandleMCPAddSecurityGate(t *testing.T) {
 			deps.Cfg.SecCheck.Enabled = true
 			deps.Cfg.SecCheck.BlockOnFail = true
 			deps.Scanner = tt.scanner
-			_, err := HandleMCPAdd(context.Background(), deps, map[string]any{"name": "blocked", "command": "echo"})
+			_, err := HandleMCPAdd(context.Background(), deps, map[string]any{"name": "blocked", "command": "/bin/echo"})
 			if err == nil || !strings.Contains(err.Error(), tt.want) {
 				t.Fatalf("error = %v, want substring %q", err, tt.want)
 			}
@@ -363,9 +363,9 @@ func TestMCPAdminReportsGlobalReloadFailure(t *testing.T) {
 			var out string
 			var err error
 			if operation == "add" {
-				out, err = HandleMCPAdd(context.Background(), deps, map[string]any{"name": "test", "transport": "stdio", "command": "test"})
+				out, err = HandleMCPAdd(context.Background(), deps, map[string]any{"name": "test", "transport": "stdio", "command": "/usr/bin/true"})
 			} else {
-				deps.Cfg.Skills.MCPServers["test"] = config.MCPServerConfig{Transport: "stdio", Command: "test"}
+				deps.Cfg.Skills.MCPServers["test"] = config.MCPServerConfig{Transport: "stdio", Command: "/usr/bin/true"}
 				out, err = HandleMCPRemove(context.Background(), deps, map[string]any{"name": "test"})
 			}
 			if err != nil {
