@@ -4,6 +4,9 @@ All notable changes to FamClaw are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/).
 ## Unreleased
 
+### Added
+- **Outbound provenance gate: claims must map to real tool receipts.** A final answer that asserts a result now has to be backed by a real `tool_ok` recorded in the turn: when the model stops and every requested tool interaction was denied, skipped, pending, failed, or uncertain, a language-neutral disclosure ("No tool call completed successfully this turn…") is prepended ahead of the per-tool outcome warning. Subagent final narration obeys the same single rule through one shared `receipt.ClaimLedger` (success flags only — no tool names, semantics, or provider logic), so a subagent that failed or invented a tool cannot narrate an unverified result to the parent. Purely conversational turns and any turn with at least one real tool_ok pass unflagged. (#463)
+
 ## v0.16.0 — 2026-12-05
 
 ### Added
