@@ -772,6 +772,10 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 		// Summarize attempted outcomes separately from policy and skipped
 		// dispositions, including turns that exhaust the iteration budget.
 		warning := outcomeWarningWithIndex(turn.ToolCalls, readOnlyCache.get(turn.Tools))
+		// The model's result-bearing answer, captured before any runtime note
+		// is prepended. The outbound provenance gate inspects only this, so the
+		// gate is independent of the per-tool outcome warnings above it.
+		asserted := strings.TrimSpace(turn.Output) != ""
 		if len(pendingCalls) > 0 {
 			// The model's last text is an intermediate report, not a completed
 			// answer: it still requests calls the budget prevented us from
@@ -795,11 +799,31 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 			} else {
 				turn.Output = capNote
 			}
-		} else if warning != "" {
-			if turn.Output == "" {
-				turn.Output = warning
-			} else {
-				turn.Output = warning + "\n\n" + turn.Output
+		} else {
+			// The model stopped (no further tool calls requested).
+			//
+			// Outbound provenance gate (DEP-145 b): an answer that asserts a
+			// result must map to a real tool_ok this turn. When every requested
+			// interaction failed or was denied/skipped/pending, flag the
+			// unverified claim. Language- and tool-name-neutral: it records
+			// success flags only, so renaming an external tool (unchanged
+			// schema and results) does not change the gate.
+			//
+			// Applied before the outcome warning so the per-tool warning still
+			// leads the response (existing contract).
+			if note := outboundProvenanceNote(turn.ToolCalls, true, asserted); note != "" {
+				if turn.Output == "" {
+					turn.Output = note
+				} else {
+					turn.Output = note + "\n\n" + turn.Output
+				}
+			}
+			if warning != "" {
+				if turn.Output == "" {
+					turn.Output = warning
+				} else {
+					turn.Output = warning + "\n\n" + turn.Output
+				}
 			}
 		}
 
@@ -1258,4 +1282,20 @@ func shouldPrependFailureNote(toolCalls []ToolResult, modelStopped bool) bool {
 		}
 	}
 	return true
+}
+
+// outboundProvenanceNote derives the outbound provenance disclosure for a
+// finished turn from its recorded tool interactions. It delegates to
+// receipt.ClaimLedger, which records success flags only — never tool
+// semantics or names — so the gate is identical in every language and is
+// unaffected by an external tool being renamed with unchanged schema and
+// results. It returns the disclosure only when the model stopped
+// (modelStopped) with a result-bearing answer (asserted) that no real tool_ok
+// this turn backs; otherwise it returns the empty string.
+func outboundProvenanceNote(toolCalls []ToolResult, modelStopped, asserted bool) string {
+	led := receipt.NewClaimLedger()
+	for _, tr := range toolCalls {
+		led.Record(tr.Disposition == DispositionAttempted && tr.Outcome == OutcomeSuccess)
+	}
+	return led.Note(modelStopped, asserted)
 }
