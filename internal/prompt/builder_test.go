@@ -550,6 +550,41 @@ func TestBuild_ClosedWorldToolsSurvivesAssembly(t *testing.T) {
 	}
 }
 
+// TestCapabilityManifest_RenamedMCPAndExplicitUnavailable is the DEP-172
+// slice-1 manifest regression: the per-turn capability manifest reflects a
+// renamed MCP tool by its current pool-reported name (schema and results are
+// not manifest inputs, so an unchanged-schema rename flows through verbatim)
+// and lists a not-configured builtin registry tool as explicitly unavailable.
+func TestCapabilityManifest_RenamedMCPAndExplicitUnavailable(t *testing.T) {
+	const renamed = "ext_read_renamed" // pool-reported name after an opaque rename
+	const notConfigured = "web_search" // registry tool not offered this turn
+	text, _ := capabilitiesComponent(BuildContext{
+		BuiltinTools:    []string{"web_fetch", "spawn_agent"},
+		BuiltinRegistry: []string{"spawn_agent", "web_search", "web_fetch"},
+		MCPTools:        []string{renamed},
+	})
+	if !strings.Contains(text, "You have these configured tools: "+renamed+" ") {
+		t.Errorf("manifest does not reflect renamed MCP tool %q in the available set:\n%s", renamed, text)
+	}
+	const oldName = "ext_read_v1" // pre-rename name, must not be advertised
+	if strings.Contains(text, oldName) {
+		t.Errorf("manifest still advertises the pre-rename tool name:\n%s", text)
+	}
+	const marker = "Explicitly unavailable this session: "
+	i := strings.Index(text, marker)
+	if i < 0 {
+		t.Fatalf("manifest does not list any tool as explicitly unavailable:\n%s", text)
+	}
+	j := strings.Index(text[i:], ".")
+	if j < 0 {
+		t.Fatalf("malformed explicit-unavailable list:\n%s", text)
+	}
+	got := text[i+len(marker) : i+j]
+	if got != notConfigured {
+		t.Errorf("explicitly-unavailable list = %q, want %q (offered tools excluded):\n%s", got, notConfigured, text)
+	}
+}
+
 func TestCapabilities_Exported(t *testing.T) {
 	t.Run("includes builtin tool hints", func(t *testing.T) {
 		text := Capabilities(BuildContext{BuiltinTools: []string{"web_search", "web_fetch", "spawn_agent"}})

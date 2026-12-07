@@ -16,12 +16,13 @@ import (
 // BuildContext is the input to every component. Components only
 // read from it — never mutate.
 type BuildContext struct {
-	Cfg          *config.Config     // family config (users list, etc.)
-	User         *config.UserConfig // the user this prompt is for
-	Gateway      string             // "telegram" | "discord" | "web" | ""
-	Skills       []string           // skill names loaded for this user; can be empty
-	HardBlocked  []string           // hard-blocked policy categories for this user
-	BuiltinTools []string           // builtin tool bare names (e.g. "spawn_agent", "web_fetch")
+	Cfg             *config.Config     // family config (users list, etc.)
+	User            *config.UserConfig // the user this prompt is for
+	Gateway         string             // "telegram" | "discord" | "web" | ""
+	Skills          []string           // skill names loaded for this user; can be empty
+	HardBlocked     []string           // hard-blocked policy categories for this user
+	BuiltinTools    []string           // builtin tool bare names (e.g. "spawn_agent", "web_fetch")
+	BuiltinRegistry []string           // every builtin tool bare name the process registers, unfiltered; the manifest lists registry tools not offered this session as explicitly unavailable
 	// MCPTools are the bare names of the configured MCP tools the model can
 	// call directly this turn. The pool offers every configured MCP tool to
 	// all roles (no per-role restriction), so this is the same set the turn
