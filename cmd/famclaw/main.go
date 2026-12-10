@@ -315,7 +315,7 @@ func checkMCPResponsiveness(ctx context.Context, pool *mcp.Pool) {
 	states := pool.ServerStates()
 	started := make(map[string]bool)
 	for _, st := range states {
-		if st.Status == "started" {
+		if st.Status == mcp.StatusStarted {
 			started[st.Name] = true
 		}
 	}
@@ -366,7 +366,7 @@ func checkMCPBootRegression(pool *mcp.Pool, cfg *config.Config, cfgPath string) 
 	states := pool.ServerStates()
 	failed := make([]string, 0, len(states))
 	for _, s := range states {
-		if s.Status == "failed" {
+		if s.Status == mcp.StatusFailed {
 			failed = append(failed, s.Name)
 		}
 	}

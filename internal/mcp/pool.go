@@ -489,6 +489,14 @@ func (p *Pool) refreshToolAliases() {
 	}
 }
 
+// Server lifecycle status values reported by ServerStates. Consumers compare
+// against these constants so status strings cannot drift between packages.
+const (
+	StatusPending = "pending"
+	StatusStarted = "started"
+	StatusFailed  = "failed"
+)
+
 // ServerState describes the connection state for a configured server.
 type ServerState struct {
 	Name      string `json:"name"`
@@ -508,13 +516,13 @@ func (p *Pool) ServerStates() []ServerState {
 			continue
 		}
 		c := mc.snapshotClient()
-		state := ServerState{Name: name, Transport: c.transportType, Status: "pending", Tools: len(c.Tools())}
+		state := ServerState{Name: name, Transport: c.transportType, Status: StatusPending, Tools: len(c.Tools())}
 		if c.started() {
-			state.Status = "started"
+			state.Status = StatusStarted
 		} else {
 			mc.stateMu.Lock()
 			if mc.lastError != nil {
-				state.Status = "failed"
+				state.Status = StatusFailed
 				state.Error = mc.lastError.Error()
 			}
 			mc.stateMu.Unlock()
@@ -539,6 +547,11 @@ func (p *Pool) ServerStates() []ServerState {
 // cancellation cannot hang boot indefinitely; servers unfinished when the cap
 // fires get a clear timeout status. Probe results never mutate cached tools
 // or retire a transport.
+//
+// A transport that ignores cancellation leaves its probe goroutine blocked in
+// Probe until that call returns or the process exits; this is an accepted
+// tradeoff of keeping HealthCheck non-destructive, and callers must treat
+// HealthCheck as a single boot-time check, not a repeatedly invoked probe.
 func (p *Pool) HealthCheck(ctx context.Context, timeout time.Duration) map[string]Liveness {
 	p.mu.RLock()
 	clients := make([]*Client, 0, len(p.clients))
