@@ -5,10 +5,12 @@ package mcp
 import (
 	"context"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/exec"
 	"sort"
+	"strings"
 	"sync"
 
 	"time"
@@ -40,6 +42,7 @@ type Client struct {
 	// OS sandboxing when kernel support is missing. This is an explicit opt-in
 	// for platforms like macOS that lack landlock/seccomp, with a loud warning.
 	AllowUnconfined bool
+	stderrCapture   *stderrCapture    // child stderr tail for diagnosis (nil for non-stdio)
 	env             map[string]string // per-skill credential env vars
 	mu              sync.Mutex
 	// startGate is retained across stop/restart generations: replacing it could
@@ -84,7 +87,7 @@ func NewTransportClient(name string, cfg config.MCPServerConfig, sandboxRoot str
 			t = "http"
 		}
 	}
-	return &Client{
+	c := &Client{
 		name:            name,
 		transportType:   t,
 		cfg:             cfg,
@@ -92,6 +95,10 @@ func NewTransportClient(name string, cfg config.MCPServerConfig, sandboxRoot str
 		Sandbox:         sandboxEnabled,
 		AllowUnconfined: allowUnconfined,
 	}
+	if t == "stdio" {
+		c.stderrCapture = stderrWriterForServer(name).(*stderrCapture)
+	}
+	return c
 }
 
 // Start connects to the MCP server and performs the initialize handshake.
@@ -185,6 +192,7 @@ func (c *Client) start(ctx context.Context, reopen bool) error {
 					landlockOK, seccompOK, c.name)
 				// Skip adding sandbox launcher - fall through to default mcp-go exec
 			} else {
+				opts = append(opts, transport.WithCommandStderrWriter(c.stderrCapture))
 				opts = append(opts, transport.WithCommandFunc(func(ctx context.Context, command string, env []string, args []string) (*exec.Cmd, error) {
 					launcherArgs := []string{
 						"-sandbox-launcher",
@@ -205,6 +213,11 @@ func (c *Client) start(ctx context.Context, reopen bool) error {
 		// skipped and the subprocess is started without landlock/seccomp
 		// (operator explicitly opted out). We do NOT add WithCommandFunc,
 		// so mcp-go falls back to its default exec path.
+		// Forward the child stderr so transport-closed-during-initialize
+		// failures are diagnosable (a silently exited child previously left only
+		// "MCP initialize" in the log). Does not alter framing: stdout remains
+		// the only protocol stream.
+		opts = append(opts, transport.WithCommandStderrWriter(c.stderrCapture))
 		inner, err = client.NewStdioMCPClientWithOptions(c.cfg.Command, allowlist, c.cfg.Args, opts...)
 	case "http":
 		var opts []transport.StreamableHTTPCOption
@@ -305,6 +318,15 @@ func (c *Client) completeStartup(inner client.MCPClient, generation uint64, tool
 
 var errClientStopped = fmt.Errorf("MCP client stopped")
 
+// stderrTail returns the child stderr capture for a stdio transport, or nil
+// for non-stdio transports / unstarted clients. Used by Pool.ServerStates to
+// surface child-side errors when an initialize handshake fails.
+func (c *Client) stderrTail() *stderrCapture {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.stderrCapture
+}
+
 // started reports whether a transport is currently attached.
 func (c *Client) started() bool {
 	c.mu.Lock()
@@ -372,6 +394,49 @@ func (c *Client) closeUnready(inner client.MCPClient) {
 	if owned {
 		_ = inner.Close()
 	}
+}
+
+// stderrWriterForServer returns an io.Writer that captures a stdio MCP server's
+// stderr for diagnosis. mcp-go's stdio transport drains stderr continuously
+// (default io.Discard) so a full OS pipe can never deadlock the child; the
+// transport-closed-during-initialize failure observed in Dec 2026 can leave
+// operators with only "MCP initialize" and no child-side trace. Capturing
+// here does not change transport framing. stdout remains the only protocol
+// stream; it only makes a crashed/exited child's stderr available to Pool
+// health diagnostics. The writer is concurrency-safe.
+func stderrWriterForServer(name string) io.Writer {
+	return &stderrCapture{name: name}
+}
+
+// stderrCapture keeps the tail of a child process's stderr in a bounded ring so
+// a chatty/hung child cannot grow memory without bound.
+type stderrCapture struct {
+	name string
+	mu   sync.Mutex
+	buf  []string
+}
+
+func (w *stderrCapture) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	line := strings.TrimRight(string(p), "\n")
+	if line == "" {
+		return len(p), nil
+	}
+	const max = 256
+	if len(w.buf) >= max {
+		w.buf = append(w.buf[1:], line)
+	} else {
+		w.buf = append(w.buf, line)
+	}
+	return len(p), nil
+}
+
+// snapshot returns a copy of the captured stderr tail. Concurrency-safe.
+func (w *stderrCapture) snapshot() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append([]string(nil), w.buf...)
 }
 
 // detach atomically prevents further use of this transport; Close may block.
