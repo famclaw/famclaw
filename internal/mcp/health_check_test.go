@@ -146,7 +146,7 @@ func TestPoolHealth_FullRingDoesNotForceStderrCopy(t *testing.T) {
 	fullLine := strings.Repeat("x", maxStderrLineLen) + "\n"
 	for i := 0; i < numServers; i++ {
 		name := fmt.Sprintf("chatty-%d", i)
-		capture := &stderrCapture{name: name}
+		capture := &stderrCapture{}
 		for w := 0; w < maxStderrLines; w++ {
 			if _, err := capture.Write([]byte(fullLine)); err != nil {
 				t.Fatalf("filling stderr ring: %v", err)
@@ -267,7 +267,7 @@ func TestStderrCapture_LineCap(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			w := &stderrCapture{name: "capture-test"}
+			w := &stderrCapture{}
 			if _, err := w.Write([]byte(tt.write)); err != nil {
 				t.Fatalf("Write: %v", err)
 			}

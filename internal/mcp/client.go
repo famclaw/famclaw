@@ -96,7 +96,7 @@ func NewTransportClient(name string, cfg config.MCPServerConfig, sandboxRoot str
 		AllowUnconfined: allowUnconfined,
 	}
 	if t == "stdio" {
-		c.stderrCapture = stderrWriterForServer(name)
+		c.stderrCapture = stderrWriterForServer()
 	}
 	return c
 }
@@ -408,16 +408,15 @@ func (c *Client) closeUnready(inner client.MCPClient) {
 // here does not change transport framing. stdout remains the only protocol
 // stream; it only makes a crashed/exited child's stderr available to Pool
 // health diagnostics. The writer is concurrency-safe.
-func stderrWriterForServer(name string) *stderrCapture {
-	return &stderrCapture{name: name}
+func stderrWriterForServer() *stderrCapture {
+	return &stderrCapture{}
 }
 
 // stderrCapture keeps the tail of a child process's stderr in a bounded ring so
 // a chatty/hung child cannot grow memory without bound.
 type stderrCapture struct {
-	name string
-	mu   sync.Mutex
-	buf  []string
+	mu  sync.Mutex
+	buf []string
 }
 
 const (

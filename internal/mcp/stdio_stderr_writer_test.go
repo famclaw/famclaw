@@ -46,7 +46,7 @@ func TestStdioOptionPrecedence_StderrWriterAppliesWithCommandFunc(t *testing.T) 
 			// provides without any filesystem dependency.
 			const child = "echo '" + marker + "' >&2; sleep 5"
 
-			capture := stderrWriterForServer("cmdfunc-capture-test")
+			capture := stderrWriterForServer()
 
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 
