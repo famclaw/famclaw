@@ -171,6 +171,29 @@ func TestHealthCheckHungProbeReturnsPromptly(t *testing.T) {
 	}
 }
 
+func TestHealthCheckNonPositiveTimeoutUsesDefault(t *testing.T) {
+	pool := &Pool{clients: map[string]*managedClient{
+		"slow": {name: "slow", client: &Client{name: "slow", ready: true,
+			inner: &fakePingClient{ping: func(ctx context.Context) error {
+				select {
+				case <-time.After(200 * time.Millisecond):
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}}},
+		}}}
+
+	got := pool.HealthCheck(context.Background(), 0)
+	l, ok := got["slow"]
+	if !ok {
+		t.Fatal("HealthCheck returned no result for slow server")
+	}
+	if !l.Responding {
+		t.Errorf("Responding = false with timeout 0 (%q); a non-positive timeout must use the 5s default, not collapse the wall-clock cap to ~50ms", l.Err)
+	}
+}
+
 func TestHealthCheckCancelledParentReturnsPromptly(t *testing.T) {
 	const servers = 4
 	pool := &Pool{clients: make(map[string]*managedClient, servers)}

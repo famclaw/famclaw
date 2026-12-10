@@ -331,7 +331,7 @@ func checkMCPResponsiveness(ctx context.Context, pool *mcp.Pool) {
 		case live.Responding:
 			log.Printf("[mcp-health] server %q responding (%d tools)", name, live.Tools)
 		default:
-			log.Printf("ERROR [mcp-health] server %q is running but NOT responding: %s. Its tools are unavailable; do not report them as usable.", name, live.Err)
+			log.Printf("ERROR [mcp-health] server %q is running but NOT responding: %s. Its tools remain registered and calls to them will fail until the server answers again.", name, live.Err)
 		}
 	}
 }

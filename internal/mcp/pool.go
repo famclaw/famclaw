@@ -553,6 +553,9 @@ func (p *Pool) ServerStates() []ServerState {
 // tradeoff of keeping HealthCheck non-destructive, and callers must treat
 // HealthCheck as a single boot-time check, not a repeatedly invoked probe.
 func (p *Pool) HealthCheck(ctx context.Context, timeout time.Duration) map[string]Liveness {
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
 	p.mu.RLock()
 	clients := make([]*Client, 0, len(p.clients))
 	for name, mc := range p.clients {
