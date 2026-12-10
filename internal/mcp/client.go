@@ -364,7 +364,8 @@ type Liveness struct {
 	// Responding is true only when the protocol endpoint answered within the
 	// probe timeout.
 	Responding bool
-	// Tools is the number of tools the server listed when it answered.
+	// Tools is the cached tool count from the last successful list, not a
+	// count enumerated by this probe (ping does not return a tool list).
 	Tools int
 	// Err is the probe failure, empty when Responding is true.
 	Err string
