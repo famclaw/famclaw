@@ -525,6 +525,37 @@ func (p *Pool) ServerStates() []ServerState {
 	return states
 }
 
+// HealthCheck probes every started MCP server for ACTUAL responsiveness and
+// returns the results keyed by server name. "Started" only means a transport
+// is attached; a server can be running and still not answer a protocol
+// round trip (misconfigured credentials, dead upstream, hung child). This
+// probe answers the question that matters for truthful tool-access claims:
+// is the server answering right now?
+//
+// timeout bounds each probe; a non-positive timeout uses the default of 5s.
+// Probe results never mutate cached tools or retire a transport.
+func (p *Pool) HealthCheck(ctx context.Context, timeout time.Duration) map[string]Liveness {
+	p.mu.RLock()
+	clients := make([]*Client, 0, len(p.clients))
+	for name, mc := range p.clients {
+		if mc == nil || mc.name != name {
+			continue
+		}
+		c := mc.snapshotClient()
+		if !c.started() {
+			continue
+		}
+		clients = append(clients, c)
+	}
+	p.mu.RUnlock()
+
+	out := make(map[string]Liveness, len(clients))
+	for _, c := range clients {
+		out[c.name] = c.Probe(ctx, timeout)
+	}
+	return out
+}
+
 // sliceEqual compares two slices for equality.
 func sliceEqual(a, b []string) bool {
 	if len(a) != len(b) {

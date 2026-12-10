@@ -355,6 +355,50 @@ func (c *Client) Tools() []mcp.Tool {
 	return append([]mcp.Tool(nil), c.tools...)
 }
 
+// Liveness is the result of an active reachability probe against a running
+// MCP server. A server whose process is up but whose protocol endpoint does
+// not answer is NOT serving tools, so lifecycle state alone ("started") must
+// never be reported as proof of tool access.
+type Liveness struct {
+	// Responding is true only when the protocol endpoint answered within the
+	// probe timeout.
+	Responding bool
+	// Tools is the number of tools the server listed when it answered.
+	Tools int
+	// Err is the probe failure, empty when Responding is true.
+	Err string
+}
+
+// Probe asks the attached server whether it is actually answering, by
+// performing a protocol round trip (initialize is already established, so
+// this exercises the live transport rather than process liveness). It
+// returns Responding=false when no transport is attached, when the call
+// errors, or when it does not answer within timeout.
+//
+// Probe never mutates cached tool state or the transport generation, so a
+// failed probe cannot retire a healthy transport.
+func (c *Client) Probe(ctx context.Context, timeout time.Duration) Liveness {
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	c.mu.Lock()
+	inner, ready := c.inner, c.ready
+	c.mu.Unlock()
+	if inner == nil || !ready {
+		return Liveness{Err: "no transport attached (server is not running)"}
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	tools := len(c.Tools())
+	if err := inner.Ping(probeCtx); err != nil {
+		if ctxErr := probeCtx.Err(); ctxErr != nil {
+			return Liveness{Tools: tools, Err: fmt.Sprintf("probe timed out after %s: %v", timeout, err)}
+		}
+		return Liveness{Tools: tools, Err: err.Error()}
+	}
+	return Liveness{Responding: true, Tools: tools}
+}
+
 // closeUnready closes an interrupted startup only while it still owns it.
 func (c *Client) closeUnready(inner client.MCPClient) {
 	c.mu.Lock()
@@ -440,6 +484,15 @@ func BuildAllowlist(credKeys map[string]string) []string {
 		}
 	}
 	return result
+}
+
+// ChildEnv returns the environment slice that a stdio MCP subprocess is
+// launched with for the given credential map. It is the single source of
+// truth shared by Client.start and its tests, so a test asserting that
+// configured credentials reach the child exercises the same code path
+// production uses.
+func ChildEnv(creds map[string]string) []string {
+	return BuildAllowlist(creds)
 }
 
 // buildAllowlist is the unexported form kept for backward-compatible
