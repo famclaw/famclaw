@@ -533,7 +533,8 @@ func (p *Pool) ServerStates() []ServerState {
 // is the server answering right now?
 //
 // timeout bounds each probe; a non-positive timeout uses the default of 5s.
-// Probe results never mutate cached tools or retire a transport.
+// Probes run concurrently, so a hung server costs one timeout, not one per
+// server. Probe results never mutate cached tools or retire a transport.
 func (p *Pool) HealthCheck(ctx context.Context, timeout time.Duration) map[string]Liveness {
 	p.mu.RLock()
 	clients := make([]*Client, 0, len(p.clients))
@@ -550,8 +551,18 @@ func (p *Pool) HealthCheck(ctx context.Context, timeout time.Duration) map[strin
 	p.mu.RUnlock()
 
 	out := make(map[string]Liveness, len(clients))
-	for _, c := range clients {
-		out[c.name] = c.Probe(ctx, timeout)
+	results := make([]Liveness, len(clients))
+	var wg sync.WaitGroup
+	for i, c := range clients {
+		wg.Add(1)
+		go func(i int, c *Client) {
+			defer wg.Done()
+			results[i] = c.Probe(ctx, timeout)
+		}(i, c)
+	}
+	wg.Wait()
+	for i, c := range clients {
+		out[c.name] = results[i]
 	}
 	return out
 }

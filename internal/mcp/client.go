@@ -4,6 +4,7 @@ package mcp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -391,10 +392,14 @@ func (c *Client) Probe(ctx context.Context, timeout time.Duration) Liveness {
 	defer cancel()
 	tools := len(c.Tools())
 	if err := inner.Ping(probeCtx); err != nil {
-		if ctxErr := probeCtx.Err(); ctxErr != nil {
+		switch {
+		case ctx.Err() != nil:
+			return Liveness{Tools: tools, Err: fmt.Sprintf("probe cancelled: %v", err)}
+		case errors.Is(probeCtx.Err(), context.DeadlineExceeded):
 			return Liveness{Tools: tools, Err: fmt.Sprintf("probe timed out after %s: %v", timeout, err)}
+		default:
+			return Liveness{Tools: tools, Err: err.Error()}
 		}
-		return Liveness{Tools: tools, Err: err.Error()}
 	}
 	return Liveness{Responding: true, Tools: tools}
 }
