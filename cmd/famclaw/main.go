@@ -362,6 +362,14 @@ func mcpBootStatePath(cfgPath string) string {
 // checkMCPBootRegression compares the current set of failed MCP servers
 // against the last persisted boot state. If the failure count increased,
 // it logs an ERROR with a clear operator-facing message.
+//
+// The persisted set tracks transport-lifecycle failures only: servers whose
+// process or transport could not start. Servers that start but do not answer
+// are reported per boot by checkMCPResponsiveness and are deliberately not
+// persisted here. Responsiveness is a point-in-time observation; folding it
+// into the cross-boot baseline would conflate two failure modes and make the
+// regression alert (which points at commands, PATH, and env declarations)
+// misleading for a hung server.
 func checkMCPBootRegression(pool *mcp.Pool, cfg *config.Config, cfgPath string) {
 	states := pool.ServerStates()
 	failed := make([]string, 0, len(states))
