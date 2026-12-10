@@ -534,7 +534,11 @@ func (p *Pool) ServerStates() []ServerState {
 //
 // timeout bounds each probe; a non-positive timeout uses the default of 5s.
 // Probes run concurrently, so a hung server costs one timeout, not one per
-// server. Probe results never mutate cached tools or retire a transport.
+// server. HealthCheck additionally caps its own wall-clock time at timeout
+// plus a small grace margin, so a transport whose Ping ignores context
+// cancellation cannot hang boot indefinitely; servers unfinished when the cap
+// fires get a clear timeout status. Probe results never mutate cached tools
+// or retire a transport.
 func (p *Pool) HealthCheck(ctx context.Context, timeout time.Duration) map[string]Liveness {
 	p.mu.RLock()
 	clients := make([]*Client, 0, len(p.clients))
@@ -551,18 +555,66 @@ func (p *Pool) HealthCheck(ctx context.Context, timeout time.Duration) map[strin
 	p.mu.RUnlock()
 
 	out := make(map[string]Liveness, len(clients))
-	results := make([]Liveness, len(clients))
-	var wg sync.WaitGroup
-	for i, c := range clients {
-		wg.Add(1)
-		go func(i int, c *Client) {
-			defer wg.Done()
-			results[i] = c.Probe(ctx, timeout)
-		}(i, c)
+	if len(clients) == 0 {
+		return out
 	}
-	wg.Wait()
-	for i, c := range clients {
-		out[c.name] = results[i]
+
+	type probeResult struct {
+		idx int
+		l   Liveness
+	}
+	// Buffered so a probe that ignores ctx cancellation can never block the
+	// fan-out goroutine or race a later read of the results.
+	results := make(chan probeResult, len(clients))
+	done := make(chan struct{})
+	go func() {
+		var wg sync.WaitGroup
+		for i, c := range clients {
+			wg.Add(1)
+			go func(i int, c *Client) {
+				defer wg.Done()
+				results <- probeResult{idx: i, l: c.Probe(ctx, timeout)}
+			}(i, c)
+		}
+		wg.Wait()
+		close(done)
+	}()
+
+	grace := timeout / 10
+	if grace < 50*time.Millisecond {
+		grace = 50 * time.Millisecond
+	}
+	reason := "done"
+	select {
+	case <-done:
+	case <-ctx.Done():
+		reason = "cancelled"
+	case <-time.After(timeout + grace):
+		reason = "deadline"
+	}
+
+collect:
+	for {
+		select {
+		case r := <-results:
+			out[clients[r.idx].name] = r.l
+		default:
+			break collect
+		}
+	}
+	if reason == "done" {
+		return out
+	}
+	for _, c := range clients {
+		if _, ok := out[c.name]; ok {
+			continue
+		}
+		switch reason {
+		case "cancelled":
+			out[c.name] = Liveness{Tools: len(c.Tools()), Err: fmt.Sprintf("probe cancelled: %v", ctx.Err())}
+		case "deadline":
+			out[c.name] = Liveness{Tools: len(c.Tools()), Err: fmt.Sprintf("probe timed out after %s: transport ignored context cancellation", timeout)}
+		}
 	}
 	return out
 }

@@ -142,6 +142,35 @@ func TestHealthCheckProbesConcurrently(t *testing.T) {
 	}
 }
 
+func TestHealthCheckHungProbeReturnsPromptly(t *testing.T) {
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+
+	pool := &Pool{clients: map[string]*managedClient{
+		"hung": {name: "hung", client: &Client{name: "hung", ready: true,
+			inner: &fakePingClient{ping: func(context.Context) error {
+				<-release
+				return errors.New("released")
+			}}},
+		}}}
+
+	start := time.Now()
+	got := pool.HealthCheck(context.Background(), 100*time.Millisecond)
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("HealthCheck took %s; hung probe not bounded by overall deadline", elapsed)
+	}
+	l, ok := got["hung"]
+	if !ok {
+		t.Fatal("HealthCheck returned no result for hung server")
+	}
+	if l.Responding {
+		t.Error("Responding = true for hung probe")
+	}
+	if !strings.Contains(l.Err, "timed out") {
+		t.Errorf("Err = %q, want it to contain %q", l.Err, "timed out")
+	}
+}
+
 func TestHealthCheckCancelledParentReturnsPromptly(t *testing.T) {
 	const servers = 4
 	pool := &Pool{clients: make(map[string]*managedClient, servers)}
