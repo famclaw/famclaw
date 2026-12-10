@@ -69,10 +69,11 @@ func TestPoolHealth_VerifiesInitializedAndResponding(t *testing.T) {
 
 // TestPoolHealth_StdioFailureStderrSurfacing pins the two-sided surface of a
 // failed stdio server: Pool.Health() — consumed by the unauthenticated
-// /api/health endpoint — reports the failure status but redacts the child
-// stderr tail (a crashing child may echo secrets), while the session-protected
-// ServerStates surface carries the tail so operators can still diagnose
-// connector-side failures from /api/mcp.
+// /api/health endpoint — reports the failure status but redacts both the child
+// stderr tail and the child error string (a crashing child or failing transport
+// may echo secrets and paths), while the session-protected ServerStates
+// surface carries them so operators can still diagnose connector-side failures
+// from /api/mcp.
 func TestPoolHealth_StdioFailureStderrSurfacing(t *testing.T) {
 	t.Parallel()
 
@@ -105,6 +106,9 @@ func TestPoolHealth_StdioFailureStderrSurfacing(t *testing.T) {
 	if len(st.Stderr) != 0 {
 		t.Errorf("public Health() must redact child stderr, got %q", st.Stderr)
 	}
+	if st.Error != "" {
+		t.Errorf("public Health() must redact child error strings, got %q", st.Error)
+	}
 
 	full := pool.ServerStates()
 	var fullSt *ServerState
@@ -122,6 +126,9 @@ func TestPoolHealth_StdioFailureStderrSurfacing(t *testing.T) {
 	}
 	if !strings.Contains(joined, "initialization refused") {
 		t.Errorf("stderr tail = %q, want it to mention 'initialization refused'", fullSt.Stderr)
+	}
+	if fullSt.Error == "" {
+		t.Errorf("ServerStates() must carry the failure text so operators can diagnose via /api/mcp")
 	}
 }
 

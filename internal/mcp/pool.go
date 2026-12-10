@@ -500,12 +500,13 @@ type ServerState struct {
 }
 
 // Health reports per-server liveness for the pool, with child stderr tails
-// redacted. It is the provider-neutral equivalent of an operator poking the
-// pool: callers (e.g. the unauthenticated /api/health endpoint) can surface
-// which MCP servers are up and which failed at boot. The raw stderr tail —
-// which may contain secrets echoed by a crashing child — is deliberately
-// withheld here; it remains available via ServerStates on the
-// session-protected /api/mcp endpoint.
+// and per-server error strings redacted. It is the provider-neutral
+// equivalent of an operator poking the pool: callers (e.g. the unauthenticated
+// /api/health endpoint) can surface which MCP servers are up and which failed
+// at boot, but not why. Both the raw stderr tail and the error string may
+// contain secrets echoed by a crashing child, so they are deliberately
+// withheld here; they remain available via ServerStates on the session-protected
+// /api/mcp endpoint.
 //
 // The method takes only the pool's read lock briefly; it never starts a server
 // or performs a live tool call, so it is safe to call from an HTTP handler at
@@ -514,6 +515,7 @@ func (p *Pool) Health() []ServerState {
 	states := p.ServerStates()
 	for i := range states {
 		states[i].Stderr = nil
+		states[i].Error = ""
 	}
 	return states
 }
