@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/famclaw/famclaw/internal/config"
 )
@@ -66,11 +67,13 @@ func TestPoolHealth_VerifiesInitializedAndResponding(t *testing.T) {
 	}
 }
 
-// TestPoolHealth_StdioFailureExposesStderr pins that a failed stdio server's
-// health entry carries the captured child stderr tail, so connector-side
-// failures are diagnosable from /api/health without a provider-specific
-// test in core.
-func TestPoolHealth_StdioFailureExposesStderr(t *testing.T) {
+// TestPoolHealth_StdioFailureStderrSurfacing pins the two-sided surface of a
+// failed stdio server: Pool.Health() — consumed by the unauthenticated
+// /api/health endpoint — reports the failure status but redacts the child
+// stderr tail (a crashing child may echo secrets), while the session-protected
+// ServerStates surface carries the tail so operators can still diagnose
+// connector-side failures from /api/mcp.
+func TestPoolHealth_StdioFailureStderrSurfacing(t *testing.T) {
 	t.Parallel()
 
 	script := "#!/bin/sh\necho 'stdio child diagnostic: initialization refused' >&2\nexit 1\n"
@@ -99,15 +102,134 @@ func TestPoolHealth_StdioFailureExposesStderr(t *testing.T) {
 	if st.Status != "failed" {
 		t.Fatalf("status = %q, want %q", st.Status, "failed")
 	}
-	if len(st.Stderr) == 0 {
-		t.Fatal("stderr tail not populated on failure")
+	if len(st.Stderr) != 0 {
+		t.Errorf("public Health() must redact child stderr, got %q", st.Stderr)
+	}
+
+	full := pool.ServerStates()
+	var fullSt *ServerState
+	for i := range full {
+		if full[i].Name == "stdio-fail" {
+			fullSt = &full[i]
+		}
+	}
+	if fullSt == nil {
+		t.Fatalf("stdio-fail missing from server states: %+v", full)
 	}
 	joined := ""
-	for _, l := range st.Stderr {
+	for _, l := range fullSt.Stderr {
 		joined += l + "\n"
 	}
 	if !strings.Contains(joined, "initialization refused") {
-		t.Errorf("stderr tail = %q, want it to mention 'initialization refused'", st.Stderr)
+		t.Errorf("stderr tail = %q, want it to mention 'initialization refused'", fullSt.Stderr)
+	}
+}
+
+// TestStderrCapture_LineCap pins the bounded-memory guarantees of the stderr
+// ring: multi-line writes become separate entries, individual lines are capped
+// at maxStderrLineLen and truncated at a rune boundary with a marker, the ring
+// is bounded at maxStderrLines, and reset clears the tail so a restarted
+// generation does not mix diagnostics.
+func TestStderrCapture_LineCap(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		write string
+		check func(t *testing.T, w *stderrCapture)
+	}{
+		{
+			name:  "short line stored intact",
+			write: "hello stderr\n",
+			check: func(t *testing.T, w *stderrCapture) {
+				got := w.snapshot()
+				if len(got) != 1 || got[0] != "hello stderr" {
+					t.Errorf("snapshot = %q, want [\"hello stderr\"]", got)
+				}
+			},
+		},
+		{
+			name:  "multi-line write becomes separate entries",
+			write: "line-one\nline-two\nline-three",
+			check: func(t *testing.T, w *stderrCapture) {
+				want := []string{"line-one", "line-two", "line-three"}
+				got := w.snapshot()
+				if len(got) != len(want) {
+					t.Fatalf("snapshot = %q, want %q", got, want)
+				}
+				for i := range want {
+					if got[i] != want[i] {
+						t.Errorf("entry %d = %q, want %q", i, got[i], want[i])
+					}
+				}
+			},
+		},
+		{
+			name:  "overlong line truncated with marker",
+			write: strings.Repeat("a", maxStderrLineLen*2),
+			check: func(t *testing.T, w *stderrCapture) {
+				got := w.snapshot()
+				if len(got) != 1 {
+					t.Fatalf("snapshot = %d entries, want 1", len(got))
+				}
+				if !strings.HasSuffix(got[0], "…(truncated)") {
+					t.Errorf("truncated line missing marker: %q", got[0])
+				}
+				if len(got[0]) > maxStderrLineLen+len("…(truncated)") {
+					t.Errorf("line length %d exceeds cap %d + marker", len(got[0]), maxStderrLineLen)
+				}
+			},
+		},
+		{
+			name:  "cut lands mid-rune: truncation backs off to rune boundary",
+			write: strings.Repeat("日", maxStderrLineLen),
+			check: func(t *testing.T, w *stderrCapture) {
+				got := w.snapshot()
+				if len(got) != 1 {
+					t.Fatalf("snapshot = %d entries, want 1", len(got))
+				}
+				if !utf8.ValidString(got[0]) {
+					t.Errorf("truncation split a multi-byte rune: %q", got[0])
+				}
+				if !strings.HasSuffix(got[0], "…(truncated)") {
+					t.Errorf("truncated line missing marker: %q", got[0])
+				}
+			},
+		},
+		{
+			name:  "ring bounded at maxStderrLines",
+			write: strings.Repeat("x\n", maxStderrLines+50),
+			check: func(t *testing.T, w *stderrCapture) {
+				got := w.snapshot()
+				if len(got) != maxStderrLines {
+					t.Fatalf("ring len = %d, want %d", len(got), maxStderrLines)
+				}
+			},
+		},
+		{
+			name:  "reset clears the tail for a new generation",
+			write: "before restart\n",
+			check: func(t *testing.T, w *stderrCapture) {
+				if len(w.snapshot()) != 1 {
+					t.Fatalf("pre-reset snapshot = %q, want one entry", w.snapshot())
+				}
+				w.reset()
+				if got := w.snapshot(); len(got) != 0 {
+					t.Errorf("post-reset snapshot = %q, want empty", got)
+				}
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			w := &stderrCapture{name: "capture-test"}
+			if _, err := w.Write([]byte(tt.write)); err != nil {
+				t.Fatalf("Write: %v", err)
+			}
+			tt.check(t, w)
+		})
 	}
 }
 

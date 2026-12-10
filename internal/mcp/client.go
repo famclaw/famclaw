@@ -3,15 +3,15 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"fmt"
-	"io"
 	"log"
 	"os"
 	"os/exec"
 	"sort"
-	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"time"
 
@@ -96,7 +96,7 @@ func NewTransportClient(name string, cfg config.MCPServerConfig, sandboxRoot str
 		AllowUnconfined: allowUnconfined,
 	}
 	if t == "stdio" {
-		c.stderrCapture = stderrWriterForServer(name).(*stderrCapture)
+		c.stderrCapture = stderrWriterForServer(name)
 	}
 	return c
 }
@@ -158,6 +158,11 @@ func (c *Client) start(ctx context.Context, reopen bool) error {
 
 	switch c.transportType {
 	case "stdio":
+		// A restarted generation gets a clean stderr tail so diagnostics from
+		// the previous generation are not mixed into the new one.
+		if tail := c.stderrTail(); tail != nil {
+			tail.reset()
+		}
 		// Build a minimal environment: base allowlist + skill-declared vars +
 		// per-skill credentials.  Never passes os.Environ() — a skill inherits
 		// only the variables explicitly named in its allowlist (or the base set
@@ -192,7 +197,6 @@ func (c *Client) start(ctx context.Context, reopen bool) error {
 					landlockOK, seccompOK, c.name)
 				// Skip adding sandbox launcher - fall through to default mcp-go exec
 			} else {
-				opts = append(opts, transport.WithCommandStderrWriter(c.stderrCapture))
 				opts = append(opts, transport.WithCommandFunc(func(ctx context.Context, command string, env []string, args []string) (*exec.Cmd, error) {
 					launcherArgs := []string{
 						"-sandbox-launcher",
@@ -404,7 +408,7 @@ func (c *Client) closeUnready(inner client.MCPClient) {
 // here does not change transport framing. stdout remains the only protocol
 // stream; it only makes a crashed/exited child's stderr available to Pool
 // health diagnostics. The writer is concurrency-safe.
-func stderrWriterForServer(name string) io.Writer {
+func stderrWriterForServer(name string) *stderrCapture {
 	return &stderrCapture{name: name}
 }
 
@@ -416,20 +420,53 @@ type stderrCapture struct {
 	buf  []string
 }
 
+const (
+	// maxStderrLines bounds the ring so a chatty child cannot grow memory
+	// without bound.
+	maxStderrLines = 256
+	// maxStderrLineLen caps a single captured line so one huge line cannot
+	// dominate the tail; longer lines are truncated at a rune boundary.
+	maxStderrLineLen = 4096
+	// truncatedMarker flags a line that exceeded maxStderrLineLen, so an
+	// operator reading the tail knows it is partial rather than verbatim.
+	truncatedMarker = "…(truncated)"
+)
+
 func (w *stderrCapture) Write(p []byte) (int, error) {
+	n := len(p)
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	line := strings.TrimRight(string(p), "\n")
-	if line == "" {
-		return len(p), nil
+	for len(p) > 0 {
+		// Scan line by line instead of Split, so a write carrying megabytes of
+		// stderr costs one pass over the caller's buffer rather than a second
+		// full copy of every line.
+		line := p
+		if i := bytes.IndexByte(line, '\n'); i >= 0 {
+			line, p = line[:i], line[i+1:]
+		} else {
+			p = nil
+		}
+		if len(line) == 0 {
+			continue
+		}
+		if len(line) > maxStderrLineLen {
+			cut := maxStderrLineLen
+			for cut > 0 && !utf8.RuneStart(line[cut]) {
+				cut--
+			}
+			// Copy into a fresh slice: line still aliases the caller's write
+			// buffer, which must not be mutated in place.
+			line = []byte(string(line[:cut]) + truncatedMarker)
+		}
+		if len(w.buf) == maxStderrLines {
+			// Evict in place: shifting the ring left inside its own array keeps
+			// the capacity stable, so a full ring appends without reallocating
+			// on every line.
+			w.buf = append(w.buf[:0], w.buf[1:]...)
+		}
+		w.buf = append(w.buf, string(line))
 	}
-	const max = 256
-	if len(w.buf) >= max {
-		w.buf = append(w.buf[1:], line)
-	} else {
-		w.buf = append(w.buf, line)
-	}
-	return len(p), nil
+	return n, nil
 }
 
 // snapshot returns a copy of the captured stderr tail. Concurrency-safe.
@@ -437,6 +474,14 @@ func (w *stderrCapture) snapshot() []string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return append([]string(nil), w.buf...)
+}
+
+// reset clears the captured tail so a restarted child starts with a clean
+// diagnostic buffer instead of mixing generations.
+func (w *stderrCapture) reset() {
+	w.mu.Lock()
+	w.buf = nil
+	w.mu.Unlock()
 }
 
 // detach atomically prevents further use of this transport; Close may block.
