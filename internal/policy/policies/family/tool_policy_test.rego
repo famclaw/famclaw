@@ -629,3 +629,21 @@ test_child_send_message_blocked_not_approval if {
         "tool_name": "send_message"
     }
 }
+
+# ── Calendar MCP write tools: parent read/write, child read-only ──────────────
+
+test_child_calendar_read_allowed if {
+    tool_policy.allow with input as child_input("list_events", null)
+}
+
+test_child_calendar_write_blocked if {
+    not tool_policy.allow with input as child_input("create_events", null)
+}
+
+test_child_calendar_delete_blocked if {
+    not tool_policy.allow with input as child_input("delete_events", null)
+}
+
+test_parent_calendar_write_allowed if {
+    tool_policy.allow with input as parent_input("create_events")
+}

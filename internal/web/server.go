@@ -1134,12 +1134,22 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if skipped == nil {
 		skipped = []string{}
 	}
+	mcpHealth := []mcp.ServerState{}
+	if s.pool != nil {
+		// Surface live per-server state (started / failed / pending) and,
+		// for stdio servers, the child stderr tail so a transport-closed-
+		// during-initialize failure is diagnosable from the health endpoint
+		// instead of only the boot log. Provider-neutral: no calendar or
+		// MCP-specific semantics are encoded here.
+		mcpHealth = s.pool.Health()
+	}
 	jsonOK(w, map[string]any{
 		"status":      "ok",
 		"version":     "1.0.0",
 		"time":        time.Now().UTC(),
 		"needs_setup": s.NeedsSetup(),
 		"mcp_skipped": skipped,
+		"mcp":         mcpHealth,
 		"seccheck":    s.seccheckStatus,
 	})
 }

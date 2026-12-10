@@ -90,6 +90,15 @@ _child_blocked if { effective_age_group in {"under_8", "age_8_12"}; input.tool_n
 # Admin tools are restricted to parent role only — never approvable.
 _child_blocked if { admin_tools[input.tool_name] }
 
+# Calendar MCP write tools: children are READ-ONLY on the shared calendar,
+# parents may read and write. This is generic per-role tool policy (the same
+# mechanism as admin_tools), not calendar routing in core: the tool names are
+# opaque, and read tools (list_events, list_calendars, search_events,
+# freebusy) stay allowed for children via the general child rule. Pinned by
+# TestPerUserCalendarPermissions_ParentReadWriteChildRead.
+child_write_tools := { "create_events", "delete_events" }
+_child_blocked if { child_write_tools[input.tool_name] }
+
 # ── Executable-content detection for file_write ─────────────────────────────
 # Returns true when the file_write args look like an executable script or
 # binary: a #! shebang in the content, an executable extension in the path,

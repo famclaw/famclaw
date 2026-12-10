@@ -491,14 +491,30 @@ func (p *Pool) refreshToolAliases() {
 
 // ServerState describes the connection state for a configured server.
 type ServerState struct {
-	Name      string `json:"name"`
-	Transport string `json:"transport"`
-	Status    string `json:"status"`
-	Tools     int    `json:"tools"`
-	Error     string `json:"error,omitempty"`
+	Name      string   `json:"name"`
+	Transport string   `json:"transport"`
+	Status    string   `json:"status"`
+	Tools     int      `json:"tools"`
+	Error     string   `json:"error,omitempty"`
+	Stderr    []string `json:"stderr,omitempty"` // child stderr tail (stdio only), for diagnosing init failures
 }
 
 // ServerStates returns sorted lifecycle snapshots without exposing credentials.
+// Health reports per-server liveness for the pool. A server is healthy when
+// its transport is started and its last observed error is nil. It is the
+// provider-neutral equivalent of an operator poking the pool: callers (e.g.
+// the /api/health endpoint) can surface which MCP servers are up, which failed
+// at boot, and — for stdio servers — the child stderr tail that explains an
+// initialize failure such as the "transport closed during initialize" the
+// calendar MCP hit when its child exited before the handshake completed.
+//
+// The method takes only the pool's read lock briefly; it never starts a server
+// or performs a live tool call, so it is safe to call from an HTTP handler at
+// any cadence.
+func (p *Pool) Health() []ServerState {
+	return p.ServerStates()
+}
+
 func (p *Pool) ServerStates() []ServerState {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -509,6 +525,9 @@ func (p *Pool) ServerStates() []ServerState {
 		}
 		c := mc.snapshotClient()
 		state := ServerState{Name: name, Transport: c.transportType, Status: "pending", Tools: len(c.Tools())}
+		if cap := c.stderrTail(); cap != nil {
+			state.Stderr = cap.snapshot()
+		}
 		if c.started() {
 			state.Status = "started"
 		} else {
