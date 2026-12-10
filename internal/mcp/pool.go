@@ -506,22 +506,29 @@ type ServerState struct {
 // at boot, but not why. Both the raw stderr tail and the error string may
 // contain secrets echoed by a crashing child, so they are deliberately
 // withheld here; they remain available via ServerStates on the session-protected
-// /api/mcp endpoint.
+// /api/mcp endpoint. Withholding them up front (rather than copying the ring
+// and discarding it) also keeps the copy out of the read-lock path: a full
+// ring is up to maxStderrLines*maxStderrLineLen bytes per server, and a hot
+// poll must not pay for text the caller throws away or block write-lock
+// writers such as StartAll/StopAll.
 //
 // The method takes only the pool's read lock briefly; it never starts a server
 // or performs a live tool call, so it is safe to call from an HTTP handler at
 // any cadence.
 func (p *Pool) Health() []ServerState {
-	states := p.ServerStates()
-	for i := range states {
-		states[i].Stderr = nil
-		states[i].Error = ""
-	}
-	return states
+	return p.serverStates(false)
 }
 
 // ServerStates returns sorted lifecycle snapshots without exposing credentials.
 func (p *Pool) ServerStates() []ServerState {
+	return p.serverStates(true)
+}
+
+// serverStates builds the sorted snapshot under the pool's read lock. When
+// withStderr is true it also copies each child's stderr ring and error string
+// (the expensive part); false skips them entirely so aggregate health polls
+// do not pay for diagnostics they discard.
+func (p *Pool) serverStates(withStderr bool) []ServerState {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	states := make([]ServerState, 0, len(p.clients))
@@ -531,8 +538,10 @@ func (p *Pool) ServerStates() []ServerState {
 		}
 		c := mc.snapshotClient()
 		state := ServerState{Name: name, Transport: c.transportType, Status: "pending", Tools: len(c.Tools())}
-		if cap := c.stderrTail(); cap != nil {
-			state.Stderr = cap.snapshot()
+		if withStderr {
+			if cap := c.stderrTail(); cap != nil {
+				state.Stderr = cap.snapshot()
+			}
 		}
 		if c.started() {
 			state.Status = "started"
@@ -540,7 +549,9 @@ func (p *Pool) ServerStates() []ServerState {
 			mc.stateMu.Lock()
 			if mc.lastError != nil {
 				state.Status = "failed"
-				state.Error = mc.lastError.Error()
+				if withStderr {
+					state.Error = mc.lastError.Error()
+				}
 			}
 			mc.stateMu.Unlock()
 		}

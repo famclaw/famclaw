@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -129,6 +130,41 @@ func TestPoolHealth_StdioFailureStderrSurfacing(t *testing.T) {
 	}
 	if fullSt.Error == "" {
 		t.Errorf("ServerStates() must carry the failure text so operators can diagnose via /api/mcp")
+	}
+}
+
+// TestPoolHealth_FullRingDoesNotForceStderrCopy pins that the public Health()
+// surface never copies a child's stderr ring: /api/health discards the tail,
+// so copying up to maxStderrLines*maxStderrLineLen bytes per server on every
+// poll would waste allocations and hold the pool read lock longer, blocking
+// write-lock writers such as StartAll/StopAll. ServerStates() must still copy.
+func TestPoolHealth_FullRingDoesNotForceStderrCopy(t *testing.T) {
+	// Not t.Parallel: testing.AllocsPerRun forbids parallel tests.
+	pool := NewPool("", false, false)
+
+	const numServers = 4
+	fullLine := strings.Repeat("x", maxStderrLineLen) + "\n"
+	for i := 0; i < numServers; i++ {
+		name := fmt.Sprintf("chatty-%d", i)
+		capture := &stderrCapture{name: name}
+		for w := 0; w < maxStderrLines; w++ {
+			if _, err := capture.Write([]byte(fullLine)); err != nil {
+				t.Fatalf("filling stderr ring: %v", err)
+			}
+		}
+		if got := len(capture.snapshot()); got != maxStderrLines {
+			t.Fatalf("ring len = %d, want %d (test must exercise a full ring)", got, maxStderrLines)
+		}
+		pool.clients[name] = &managedClient{name: name, client: &Client{stderrCapture: capture}}
+	}
+
+	// Each full-ring copy is one allocation, so ServerStates() must allocate at
+	// least one more time per server than Health() does. If Health() starts
+	// copying rings again, the gap collapses to zero and this fires.
+	healthAllocs := testing.AllocsPerRun(5, func() { _ = pool.Health() })
+	fullAllocs := testing.AllocsPerRun(5, func() { _ = pool.ServerStates() })
+	if gap := fullAllocs - healthAllocs; gap < numServers {
+		t.Fatalf("Health() copied full stderr rings: %.0f allocs/run vs ServerStates %.0f (gap %.0f, want >= %d); Health must skip the ring copy", healthAllocs, fullAllocs, gap, numServers)
 	}
 }
 

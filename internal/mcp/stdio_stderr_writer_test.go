@@ -38,8 +38,13 @@ func TestStdioOptionPrecedence_StderrWriterAppliesWithCommandFunc(t *testing.T) 
 
 			// sleep 5 keeps the child's stdout open so Start does not race
 			// the transport-closed path before the stderr contract is checked.
-			script := "#!/bin/sh\necho '" + marker + "' >&2\nsleep 5\n"
-			scriptPath := writeTempScript(t, script)
+			// Exec an inline `sh -c` child rather than a freshly written
+			// script file: under parallel load the kernel can still hold a
+			// write reference on a just-written file and fork/exec fails
+			// with ETXTBSY ("text file busy"). The child contract under test
+			// is only "a separate process writing to stderr", which sh -c
+			// provides without any filesystem dependency.
+			const child = "echo '" + marker + "' >&2; sleep 5"
 
 			capture := stderrWriterForServer("cmdfunc-capture-test")
 
@@ -59,7 +64,7 @@ func TestStdioOptionPrecedence_StderrWriterAppliesWithCommandFunc(t *testing.T) 
 				}))
 			}
 
-			st := transport.NewStdioWithOptions(scriptPath, []string{"HOME=" + t.TempDir()}, nil, opts...)
+			st := transport.NewStdioWithOptions("/bin/sh", []string{"HOME=" + t.TempDir()}, []string{"-c", child}, opts...)
 
 			// Cleanups run LIFO: cancel first (kills the sleeping child via
 			// exec.CommandContext), then Close returns promptly.
