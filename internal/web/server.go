@@ -574,6 +574,34 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 
 	log.Printf("[ws] %s connected", userCfg.DisplayName)
 
+	// Compute the conversation ID with the same idle-gap rule the gateway
+	// router applies per inbound message (reuse the stored ID while the
+	// gap since the user's last message is under ConversationIdleTimeout;
+	// otherwise mint a fresh one). Without this, every reconnect (page
+	// refresh, new tab, dropped socket) would fork a new conversation:
+	// the model would lose its history and any cross-turn mutation
+	// receipts keyed on the conversation would stop matching, allowing a
+	// replayed mutation. A DB error must not block the user: log it and
+	// use the caller's fallback, exactly like the router's cold start at
+	// connect time — but on an OPEN socket the fallback is the current ID,
+	// so a transient failure (e.g. "database is locked" under load) cannot
+	// silently fork a live conversation and defeat receipt-based replay
+	// suppression. Recomputed per inbound chat frame so a long-lived socket
+	// that crosses the idle boundary starts a new conversation instead of
+	// appending to a stale one.
+	conversationIDFor := func(name, fallback string) string {
+		lastConvID, lastMsg, hasLast, err := s.db.LastMessage(r.Context(), name)
+		if err != nil {
+			log.Printf("[ws] %s: LastMessage error: %v — keeping fallback conversation ID", name, err)
+			return fallback
+		}
+		return store.ConversationID(name, lastMsg, hasLast, lastConvID, time.Now().UTC())
+	}
+	// At connect time there is no live conversation to keep, so the
+	// fallback is a freshly minted cold-start ID.
+	convID := conversationIDFor(adjustedUser.Name,
+		store.ConversationID(adjustedUser.Name, time.Time{}, false, "", time.Now().UTC()))
+
 	var llmClient llm.Chatter
 	switch s.cfg.LLM.Provider {
 	case "claude_cli":
@@ -585,7 +613,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	a, err := agent.NewAgent(adjustedUser, s.cfg, llmClient, s.evaluator, s.clf, s.db, agent.AgentDeps{
 		Skills:                  s.skillRegistry.VisibleForRole(adjustedUser.Role, s.skills),
 		Pool:                    s.pool,
-		MsgContext:              gateway.MsgContext{Gateway: "web", ExternalID: adjustedUser.Name},
+		MsgContext:              gateway.MsgContext{Gateway: "web", ExternalID: adjustedUser.Name, ConvID: convID},
 		ReasoningCache:          s.reasoningCache,
 		OnNewSuspiciousApproval: s.notifySuspiciousApproval,
 		LifetimeCtx:             s.lifetimeCtx,
@@ -622,14 +650,26 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		currentRole, currentAgeGroup := current.Role, current.AgeGroup
-		if currentRole != lastRole || currentAgeGroup != lastAgeGroup {
-			// Recreate agent with the new effective role/ageGroup.
-			// `current` is the fully resolved config (resolveUserRole is the
-			// single source of truth), so all fields are preserved.
+		// Recompute the conversation ID per inbound CHAT frame, matching
+		// the gateway router's per-message semantics: a socket left open
+		// across the idle boundary must start a new conversation, not
+		// append to the one minted at connect time. Non-chat frames
+		// (keepalive pings) skip the DB read entirely — the idle-gap
+		// transition is tied to actual user activity, so a keepalive can
+		// neither fork the conversation nor cost a round-trip per frame.
+		nextConvID := convID
+		if msg.Type == "chat" {
+			nextConvID = conversationIDFor(current.Name, convID)
+		}
+		if currentRole != lastRole || currentAgeGroup != lastAgeGroup || nextConvID != convID {
+			// Recreate agent with the new effective role/ageGroup and
+			// conversation. `current` is the fully resolved config
+			// (resolveUserRole is the single source of truth), so all
+			// fields are preserved.
 			a, err = agent.NewAgent(current, s.cfg, llmClient, s.evaluator, s.clf, s.db, agent.AgentDeps{
 				Skills:                  s.skillRegistry.VisibleForRole(current.Role, s.skills),
 				Pool:                    s.pool,
-				MsgContext:              gateway.MsgContext{Gateway: "web", ExternalID: current.Name},
+				MsgContext:              gateway.MsgContext{Gateway: "web", ExternalID: current.Name, ConvID: nextConvID},
 				ReasoningCache:          s.reasoningCache,
 				OnNewSuspiciousApproval: s.notifySuspiciousApproval,
 				LifetimeCtx:             s.lifetimeCtx,
@@ -641,6 +681,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			lastAgeGroup = currentAgeGroup
+			convID = nextConvID
 		}
 
 		switch msg.Type {

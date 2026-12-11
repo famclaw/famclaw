@@ -112,7 +112,15 @@ func TestOriginPolicyUpgrader(t *testing.T) {
 				if err != nil {
 					t.Fatalf("dial failed: %v (resp=%v)", err, resp)
 				}
-				defer conn.Close()
+				defer func() {
+					conn.Close()
+					// The handler goroutine must fully exit before this
+					// test's cleanup removes its TempDir and DB: the
+					// post-upgrade work (per-frame convID computation,
+					// sandbox-root creation) otherwise races cleanup and
+					// fails with "directory not empty" under CI load.
+					waitForWsHandlerExit(t, deps, "emma")
+				}()
 				return
 			}
 			if err == nil {
