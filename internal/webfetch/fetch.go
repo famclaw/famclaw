@@ -37,20 +37,36 @@ type HostNotAllowedError struct {
 
 func (e *HostNotAllowedError) Error() string {
 	switch e.Reason {
-	case "denylist", "baseline":
+	case "allowlist", "":
+		// Parent-maintained allowlist mode; "" is the legacy back-compat
+		// value. Enumerated explicitly (PR-Agent finding adf817ce10d5) so
+		// `default` stays a true fallback instead of silently reporting an
+		// unknown reason as an allowlist block. The allowlist is a
+		// parent-maintained allow-set the parent edits to fix this, so
+		// naming the config key here is correct (and historical).
+		return fmt.Sprintf(`host %q is not on the URL allowlist (tools.web_fetch.url_allowlist): access was blocked by configuration, not by a network failure. A parent can add this host to tools.web_fetch.url_allowlist to permit it`, e.Host)
+	case "denylist":
 		// Kid-safe neutral message (design §3.3): names the requested host and
 		// the family web-policy block. Never says "on the block list", never
 		// enumerates entries, never names config paths.
 		return fmt.Sprintf(`host %q is not available on this family's FamClaw (blocked by the family's web policy, not by a network failure). If you think it should be available, ask a parent`, e.Host)
+	case "baseline":
+		// Distinguished from the parent-denylist wording so a family member can
+		// tell WHICH mechanism blocked the host: the bundled
+		// kid-safe baseline is famclaw's built-in safety layer, not a
+		// parent-maintained entry. Same no-leak rules (design §3.3): names the
+		// host and the reason class, never enumerates entries, never names
+		// config paths.
+		return fmt.Sprintf(`host %q is not available on this family's FamClaw (blocked by the built-in kid-safe baseline of the family's web policy, not by a network failure). If you think it should be available, ask a parent`, e.Host)
 	case "suspicious":
 		return fmt.Sprintf(`host %q looks unusual, so it was not opened (family web policy, not a network failure). A parent can allow it if they approve`, e.Host)
 	case "policy":
 		return fmt.Sprintf(`host %q was blocked by the URL policy (a configuration decision, not a network failure)`, e.Host)
 	default:
-		// "" / "allowlist" — legacy allowlist rejection, unchanged wording.
-		// The allowlist is a parent-maintained allow-set the parent edits to
-		// fix this, so naming the config key here is correct (and historical).
-		return fmt.Sprintf(`host %q is not on the URL allowlist (tools.web_fetch.url_allowlist): access was blocked by configuration, not by a network failure. A parent can add this host to tools.web_fetch.url_allowlist to permit it`, e.Host)
+		// Unrecognized reason class: never misattribute the blocking
+		// mechanism. Neutral family-web-policy wording, same no-leak rules
+		// (design §3.3).
+		return fmt.Sprintf(`host %q is not available on this family's FamClaw (blocked by the family's web policy configuration, not by a network failure). If you think it should be available, ask a parent`, e.Host)
 	}
 }
 
