@@ -3,6 +3,7 @@ package web
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -397,4 +398,43 @@ func TestMCPAddFailsClosedWithoutScanner(t *testing.T) {
 	if _, exists := s.cfg.Skills.MCPServers["blocked"]; exists {
 		t.Fatal("server config mutated despite unavailable scanner")
 	}
+}
+
+// TestMCPSkipped_ConcurrentSetAndList pins that the boot skip list is safe to
+// read while it is being written: SetMCPSkipped replaces the whole slice under
+// mcpSkippedMu and handleMCP reads it through getMCPSkipped, so concurrent
+// -race runs must see no data race and every response must carry a well-formed
+// skipped list.
+func TestMCPSkipped_ConcurrentSetAndList(t *testing.T) {
+	s, _ := newMCPSignalTestServer(t)
+
+	const goroutines = 50
+	var wg sync.WaitGroup
+	wg.Add(goroutines * 2)
+	for i := 0; i < goroutines; i++ {
+		go func(i int) {
+			defer wg.Done()
+			s.SetMCPSkipped([]string{fmt.Sprintf("server-%d", i)})
+		}(i)
+		go func() {
+			defer wg.Done()
+			rec := httptest.NewRecorder()
+			s.handleMCP(rec, httptest.NewRequest(http.MethodGet, "/api/mcp", nil))
+			if rec.Code != http.StatusOK {
+				t.Errorf("expected status OK, got %d", rec.Code)
+				return
+			}
+			var resp struct {
+				Skipped []string `json:"skipped"`
+			}
+			if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+				t.Errorf("decode JSON: %v", err)
+				return
+			}
+			if len(resp.Skipped) != 1 || !strings.HasPrefix(resp.Skipped[0], "server-") {
+				t.Errorf("skipped = %q, want a single server-<n> entry", resp.Skipped)
+			}
+		}()
+	}
+	wg.Wait()
 }

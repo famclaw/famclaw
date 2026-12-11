@@ -86,7 +86,8 @@ type Server struct {
 	join           *JoinHandler // child join-code flow; shares auth's limiter
 	vaultMismatch  bool         // protected by vaultMu — true once a probe finds the on-disk vault was sealed by a different machine
 	vaultMu        sync.RWMutex
-	mcpSkipped     []string       // MCP servers skipped at boot, surfaced by /api/mcp
+	mcpSkipped     []string // MCP servers skipped at boot, protected by mcpSkippedMu, surfaced by /api/mcp
+	mcpSkippedMu   sync.RWMutex
 	seccheckStatus SecCheckStatus // scanner availability, surfaced by /api/health
 
 	// reasoningCache is the shared gateway reasoning auto-detect cache,
@@ -480,10 +481,21 @@ func (s *Server) SetVaultMismatch(v bool) {
 
 // SetMCPSkipped records the MCP servers that were skipped at boot so /api/mcp
 // can surface them. Operators otherwise have no way to see a misconfigured
-// server: the skip is only written to the log at startup and then lost. It is
-// written once at boot and read by the session-protected MCP list handler.
+// server: the skip is only written to the log at startup and then lost. The
+// slice is replaced whole under mcpSkippedMu so concurrent readers always
+// observe a complete, immutable snapshot (mirrors vaultMismatch/vaultMu).
 func (s *Server) SetMCPSkipped(skipped []string) {
+	s.mcpSkippedMu.Lock()
 	s.mcpSkipped = skipped
+	s.mcpSkippedMu.Unlock()
+}
+
+// getMCPSkipped returns the current skip list. The stored slice is never
+// mutated in place, so sharing it after the lock is released is safe.
+func (s *Server) getMCPSkipped() []string {
+	s.mcpSkippedMu.RLock()
+	defer s.mcpSkippedMu.RUnlock()
+	return s.mcpSkipped
 }
 
 // SetSecCheckStatus records the scanner availability determined at boot so
@@ -1000,7 +1012,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	// The boot skip list moved here from the public /api/health endpoint:
 	// it is operator-facing detail and belongs on this session-protected
 	// surface. Serialize as [] rather than null when empty.
-	skipped := s.mcpSkipped
+	skipped := s.getMCPSkipped()
 	if skipped == nil {
 		skipped = []string{}
 	}
