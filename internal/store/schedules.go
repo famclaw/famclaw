@@ -56,50 +56,50 @@ var ErrOccurrenceExists = errors.New("occurrence already exists")
 // Schedule is a recurring family reminder: recurrence rule, wall-clock
 // timezone, delivery target, and the precomputed next fire instant (UTC).
 type Schedule struct {
-	ID         int64
-	OwnerUser  string
-	Timezone   string
-	Recurrence string
-	Message    string
-	Gateway    string
-	ExternalID string
-	GroupID    string
-	IsGroup    bool
-	NextFireAt time.Time
-	Status     string
-	CreatedBy  string
-	CreatedAt  time.Time
-	UpdatedAt  time.Time
+	ID         int64     `json:"id"`
+	OwnerUser  string    `json:"owner_user"`
+	Timezone   string    `json:"timezone"`
+	Recurrence string    `json:"recurrence"`
+	Message    string    `json:"message"`
+	Gateway    string    `json:"gateway,omitempty"`
+	ExternalID string    `json:"external_id,omitempty"`
+	GroupID    string    `json:"group_id,omitempty"`
+	IsGroup    bool      `json:"is_group,omitempty"`
+	NextFireAt time.Time `json:"next_fire_at"`
+	Status     string    `json:"status"`
+	CreatedBy  string    `json:"created_by"`
+	CreatedAt  time.Time `json:"created_at"`
+	UpdatedAt  time.Time `json:"updated_at"`
 }
 
 // Occurrence is one ledger entry for one scheduled instant of a schedule.
 type Occurrence struct {
-	ID           int64
-	ScheduleID   int64
-	OccurrenceAt time.Time
-	State        string
-	FiredAt      *time.Time
-	ReminderID   int64
-	SkipReason   string
+	ID           int64      `json:"id"`
+	ScheduleID   int64      `json:"schedule_id"`
+	OccurrenceAt time.Time  `json:"occurrence_at"`
+	State        string     `json:"state"`
+	FiredAt      *time.Time `json:"fired_at,omitempty"`
+	ReminderID   int64      `json:"reminder_id,omitempty"`
+	SkipReason   string     `json:"skip_reason,omitempty"`
 }
 
 // OccurrenceLedgerRow pairs an occurrence with the delivery truth JOINed
 // from its materialized reminder ("" when the occurrence never fired).
 type OccurrenceLedgerRow struct {
-	Occurrence        Occurrence
-	DeliveryState     string
-	UndeliveredReason string
+	Occurrence        Occurrence `json:"occurrence"`
+	DeliveryState     string     `json:"delivery_state,omitempty"`
+	UndeliveredReason string     `json:"undelivered_reason,omitempty"`
 }
 
 // OccurrenceLedger is the scheduled-vs-fired-vs-missed summary for one
 // schedule: the honest record the design requires ("never fabricated").
 type OccurrenceLedger struct {
-	Schedule         *Schedule
-	Rows             []OccurrenceLedgerRow
-	Counts           map[string]int
-	NextScheduled    *time.Time
-	DeliveredCount   int
-	UndeliveredCount int
+	Schedule         *Schedule             `json:"schedule"`
+	Rows             []OccurrenceLedgerRow `json:"rows"`
+	Counts           map[string]int        `json:"counts"`
+	NextScheduled    *time.Time            `json:"next_scheduled,omitempty"`
+	DeliveredCount   int                   `json:"delivered_count"`
+	UndeliveredCount int                   `json:"undelivered_count"`
 }
 
 // validScheduleStatus reports whether s is one of the lifecycle states.
@@ -130,6 +130,7 @@ func (d *DB) CreateSchedule(ctx context.Context, s *Schedule, now time.Time) err
 		return fmt.Errorf("creating schedule: %w", err)
 	}
 	s.ID = id
+	s.Status = s.ScheduleStatus()
 	s.CreatedAt, _ = time.Parse(time.RFC3339, ts)
 	s.UpdatedAt = s.CreatedAt
 	return nil
@@ -247,6 +248,20 @@ func (d *DB) SetScheduleNextFire(ctx context.Context, id int64, nextFireAt time.
 		nextFireAt.UTC().Format(time.RFC3339), status, now.UTC().Format(time.RFC3339), id)
 	if err != nil {
 		return fmt.Errorf("setting schedule next fire: %w", err)
+	}
+	return nil
+}
+
+// UpdateSchedule writes a schedule's mutable definition fields (message,
+// timezone, recurrence, next_fire_at) and stamps updated_at. Lifecycle
+// transitions go through SetScheduleStatus so a status change is never
+// bundled into a definition edit.
+func (d *DB) UpdateSchedule(ctx context.Context, id int64, message, timezone, recurrence string, nextFireAt time.Time, now time.Time) error {
+	_, err := d.sql.ExecContext(ctx,
+		`UPDATE schedules SET message = ?, timezone = ?, recurrence = ?, next_fire_at = ?, updated_at = ? WHERE id = ?`,
+		message, timezone, recurrence, nextFireAt.UTC().Format(time.RFC3339), now.UTC().Format(time.RFC3339), id)
+	if err != nil {
+		return fmt.Errorf("updating schedule: %w", err)
 	}
 	return nil
 }

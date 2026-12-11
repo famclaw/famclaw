@@ -898,6 +898,13 @@ func (a *Agent) makeBuiltinHandler() func(ctx context.Context, name string, args
 			message, _ := args["message"].(string)
 			forUser, _ := args["for_user"].(string)
 			return reminder.HandleAddReminder(ctx, a.db, a.cfg, a.user, a.msgContext.Gateway, a.msgContext.ExternalID, a.msgContext.GroupID, a.msgContext.IsGroup, when, message, forUser)
+		case "builtin__add_recurring_reminder":
+			recurrence, _ := args["recurrence"].(string)
+			message, _ := args["message"].(string)
+			timezone, _ := args["timezone"].(string)
+			bound, _ := args["bound"].(string)
+			forUser, _ := args["for_user"].(string)
+			return reminder.HandleAddRecurringReminder(ctx, a.db, a.cfg, a.user, a.msgContext.Gateway, a.msgContext.ExternalID, a.msgContext.GroupID, a.msgContext.IsGroup, recurrence, message, timezone, bound, forUser)
 		case "builtin__send_message":
 			to, _ := args["to"].(string)
 			msg, _ := args["message"].(string)

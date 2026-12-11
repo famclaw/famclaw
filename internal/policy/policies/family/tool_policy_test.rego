@@ -598,6 +598,34 @@ test_under8_add_reminder if {
     }
 }
 
+# ── 9b. add_recurring_reminder (recurring schedules) ────────────────────────
+
+# add_recurring_reminder mirrors add_reminder: allowed for all roles at the
+# policy level; the cross-user (for_user) gate is enforced in the Go handler,
+# not in OPA. Pinned so a future admin_tools addition cannot silently change
+# the child-facing behavior without a policy test update.
+
+test_parent_add_recurring_reminder if {
+    tool_policy.allow with input as {
+        "user": {"role": "parent", "age_group": ""},
+        "tool_name": "add_recurring_reminder"
+    }
+}
+
+test_child_add_recurring_reminder if {
+    tool_policy.allow with input as {
+        "user": {"role": "child", "age_group": "age_13_17"},
+        "tool_name": "add_recurring_reminder"
+    }
+}
+
+test_under8_add_recurring_reminder if {
+    tool_policy.allow with input as {
+        "user": {"role": "child", "age_group": "under_8"},
+        "tool_name": "add_recurring_reminder"
+    }
+}
+
 # ── 10. send_message (proactive cross-chat messaging) ────────────────────────
 
 # send_message is parent-only — children (any age) are hard-blocked.

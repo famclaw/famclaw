@@ -19,6 +19,7 @@ package reminder
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"time"
 
@@ -43,6 +44,76 @@ var _ ScheduleStore = (*store.DB)(nil)
 // came due while the service was down and were NOT fired, because the
 // catch-up bound (D5 = 1) lets only the most recent missed instant fire.
 const ReasonPastCatchupBound = "past_catchup_bound"
+
+// loadScheduleLocation resolves a schedule's wall-clock timezone. The empty
+// string and the special name "Local" both mean the server's local zone;
+// anything else must be a loadable IANA name ("America/New_York"). The
+// scheduler and the tool/web surfaces share this resolution so a schedule
+// can never be stored with a timezone the scheduler cannot interpret.
+func loadScheduleLocation(tz string) (*time.Location, error) {
+	if tz == "" || tz == "Local" {
+		return time.Local, nil
+	}
+	return time.LoadLocation(tz)
+}
+
+// InterpretRecurrence normalizes a recurrence input — a natural-language
+// phrase ("every wed at 5") plus an optional bound phrase ("for 10 times"),
+// or a raw "FREQ=..." RRULE subset — into its stored form: the RRULE-subset
+// string, the timezone name to persist ("Local" or the IANA name), and the
+// first fire instant strictly after now. CreateRecurringSchedule and the
+// web edit path share this so an edited schedule always shows its
+// re-interpreted first occurrence.
+func InterpretRecurrence(recurrence, bound, timezone string, now time.Time) (ruleStr, tzName string, nextFire time.Time, err error) {
+	loc, err := loadScheduleLocation(timezone)
+	if err != nil {
+		return "", "", time.Time{}, fmt.Errorf("invalid timezone %q: %w", timezone, err)
+	}
+	tzName = "Local"
+	if loc != time.Local {
+		tzName = loc.String()
+	}
+	ruleStr, err = buildRuleString(recurrence, bound, loc, now)
+	if err != nil {
+		return "", "", time.Time{}, err
+	}
+	rule, err := ParseRRule(ruleStr, loc)
+	if err != nil {
+		return "", "", time.Time{}, fmt.Errorf("invalid recurrence: %w", err)
+	}
+	nextFire, ok := rule.Next(now)
+	if !ok {
+		return "", "", time.Time{}, fmt.Errorf("recurrence %q produces no future occurrence", recurrence)
+	}
+	return ruleStr, tzName, nextFire, nil
+}
+
+// NextOccurrenceEcho returns the schedule's next n occurrence instants as
+// RFC3339 UTC strings — the "interpreted next-occurrence echo" the design
+// requires on the schedules listing. Best effort: nil when the schedule has
+// no next fire instant or its rule/timezone cannot be parsed (the listing
+// still shows the schedule itself).
+func NextOccurrenceEcho(sch *store.Schedule, n int) []string {
+	if sch == nil || sch.NextFireAt.IsZero() || n <= 0 {
+		return nil
+	}
+	loc, err := loadScheduleLocation(sch.Timezone)
+	if err != nil {
+		return nil
+	}
+	rule, err := ParseRRule(sch.Recurrence, loc)
+	if err != nil {
+		return nil
+	}
+	// Echo from just before the stored grid point so an occurrence that is
+	// due but not yet fired still appears first.
+	out := rule.NextN(sch.NextFireAt.Add(-time.Second), n)
+	strs := make([]string, 0, len(out))
+	for _, t := range out {
+		strs = append(strs, t.UTC().Format(time.RFC3339))
+	}
+	return strs
+}
 
 // SetRecurrenceStore installs the schedule store. Without one, schedule
 // processing is a no-op (the one-shot reminder behavior is unchanged) —
@@ -96,7 +167,7 @@ func (s *Scheduler) processSchedules(ctx context.Context, now time.Time) {
 // The materialized reminder is delivered by the regular one-shot pass; this
 // function never sends anything itself.
 func (s *Scheduler) fireSchedule(ctx context.Context, rs ScheduleStore, sch *store.Schedule, now time.Time) {
-	loc, err := time.LoadLocation(sch.Timezone)
+	loc, err := loadScheduleLocation(sch.Timezone)
 	if err != nil {
 		log.Printf("[reminder] event=schedule_paused schedule_id=%d reason=bad_timezone detail=%v", sch.ID, redactErr(err))
 		s.pauseSchedule(ctx, rs, sch, now, "bad_timezone")

@@ -283,6 +283,15 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/api/unknown-accounts/dismiss", s.protectParent(s.handleUnknownAccountDismiss))
 	mux.Handle("/api/conversations", s.protectParent(s.handleConversations))
 	mux.Handle("/api/reminders/undelivered", s.protectParent(s.handleUndeliveredReminders))
+	// Recurring reminder schedules (design §4). The collection endpoint
+	// dispatches GET (parent-gated household listing, role check inside) and
+	// POST (owner create, identity check inside). Mutations verify
+	// owner-or-parent inside the handler; the occurrence ledger is a
+	// household-wide surface, so it sits behind protectParent like
+	// /api/reminders/undelivered.
+	mux.Handle("/api/schedules", s.protect(s.handleSchedulesCollection))
+	mux.Handle("/api/schedules/{id}", s.protect(s.handleUpdateSchedule))
+	mux.Handle("/api/schedules/{id}/occurrences", s.protectParent(s.handleScheduleOccurrences))
 	// F8: reads stay open to every household member (s.protect); the
 	// manager gate for POST/DELETE mutations lives inside the handlers
 	// (requireManager in familystate_handler.go) so a child's GET is not
