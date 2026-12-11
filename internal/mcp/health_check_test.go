@@ -3,7 +3,6 @@ package mcp
 import (
 	"context"
 	"fmt"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -78,13 +77,18 @@ func TestPoolHealth_VerifiesInitializedAndResponding(t *testing.T) {
 func TestPoolHealth_StdioFailureStderrSurfacing(t *testing.T) {
 	t.Parallel()
 
-	script := "#!/bin/sh\necho 'stdio child diagnostic: initialization refused' >&2\nexit 1\n"
-	scriptPath := writeTempScript(t, script)
+	// Inline sh -c child, not a script file: under parallel load the kernel may
+	// still hold a write reference on a just-written file and fork/exec fails
+	// with ETXTBSY ("text file busy"). The sleep keeps the child alive briefly
+	// after writing stderr so mcp-go's stderr drain goroutine reads the chunk
+	// before the child's exit triggers the transport Close that discards the
+	// pipe; without it the diagnostic can be lost on loaded CI runners.
+	const childScript = "echo 'stdio child diagnostic: initialization refused' >&2; sleep 1; exit 1"
 
 	pool := NewPool("", false, false)
 	t.Cleanup(pool.StopAll)
 	pool.RegisterFromConfig(map[string]config.MCPServerConfig{
-		"stdio-fail": {Transport: "stdio", Command: scriptPath},
+		"stdio-fail": {Transport: "stdio", Command: "/bin/sh", Args: []string{"-c", childScript}},
 	}, nil)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -111,20 +115,28 @@ func TestPoolHealth_StdioFailureStderrSurfacing(t *testing.T) {
 		t.Errorf("public Health() must redact child error strings, got %q", st.Error)
 	}
 
-	full := pool.ServerStates()
+	// The child's stderr is mirrored into the capture ring asynchronously
+	// (mcp-go documents the mirror goroutine as intentionally not waited for),
+	// so poll ServerStates() within a bounded deadline instead of reading once.
 	var fullSt *ServerState
-	for i := range full {
-		if full[i].Name == "stdio-fail" {
-			fullSt = &full[i]
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		full := pool.ServerStates()
+		for i := range full {
+			if full[i].Name == "stdio-fail" {
+				fullSt = &full[i]
+				break
+			}
 		}
+		if fullSt != nil && strings.Contains(strings.Join(fullSt.Stderr, "\n"), "initialization refused") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	if fullSt == nil {
-		t.Fatalf("stdio-fail missing from server states: %+v", full)
+		t.Fatalf("stdio-fail missing from server states: %+v", pool.ServerStates())
 	}
-	joined := ""
-	for _, l := range fullSt.Stderr {
-		joined += l + "\n"
-	}
+	joined := strings.Join(fullSt.Stderr, "\n")
 	if !strings.Contains(joined, "initialization refused") {
 		t.Errorf("stderr tail = %q, want it to mention 'initialization refused'", fullSt.Stderr)
 	}
@@ -274,15 +286,4 @@ func TestStderrCapture_LineCap(t *testing.T) {
 			tt.check(t, w)
 		})
 	}
-}
-
-// writeTempScript writes a 0755 shell script to a temp dir and returns its path.
-func writeTempScript(t *testing.T, body string) string {
-	t.Helper()
-	dir := t.TempDir()
-	path := dir + "/child.sh"
-	if err := os.WriteFile(path, []byte(body), 0o755); err != nil {
-		t.Fatalf("write script: %v", err)
-	}
-	return path
 }
