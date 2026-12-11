@@ -348,8 +348,17 @@ func checkMCPResponsivenessDelay(ctx context.Context, pool mcpProber, retryDelay
 	if anyNonResponding(liveness) {
 		select {
 		case <-time.After(retryDelay):
-			for name, second := range pool.HealthCheck(ctx, mcpProbeTimeout) {
-				liveness[name] = second
+			second := pool.HealthCheck(ctx, mcpProbeTimeout)
+			// Merge only first-pass failures: a retry must never downgrade a
+			// truthful success into an ERROR, and a server omitted from the
+			// second pass keeps its first-pass result.
+			for name, first := range liveness {
+				if first.Responding {
+					continue
+				}
+				if s, ok := second[name]; ok {
+					liveness[name] = s
+				}
 			}
 		case <-ctx.Done():
 		}

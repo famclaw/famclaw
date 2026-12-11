@@ -62,6 +62,7 @@ func TestCheckMCPResponsivenessDelay(t *testing.T) {
 	responding := map[string]mcp.Liveness{"srv": {Responding: true, Tools: 3}}
 	hung := map[string]mcp.Liveness{"srv": {Responding: false, Tools: 3, Err: "probe timed out after 5s: transport ignored context cancellation"}}
 	cancelled := map[string]mcp.Liveness{"srv": {Responding: false, Tools: 3, Err: "probe cancelled: context canceled"}}
+	auxStarted := mcp.ServerState{Name: "aux", Transport: "stdio", Status: mcp.StatusStarted, Tools: 2}
 
 	cases := []struct {
 		name              string
@@ -103,6 +104,37 @@ func TestCheckMCPResponsivenessDelay(t *testing.T) {
 			results:      []map[string]mcp.Liveness{hung, responding},
 			wantCalls:    2,
 			wantContains: []string{`server "srv" responding (3 tools)`},
+			wantAbsent:   []string{"ERROR", "NOT responding"},
+		},
+		{
+			name:   "retry does not downgrade a first-pass success",
+			states: []mcp.ServerState{started, auxStarted},
+			results: []map[string]mcp.Liveness{
+				{
+					"srv": {Responding: true, Tools: 3},
+					"aux": {Responding: false, Tools: 2, Err: "probe timed out after 5s: transport ignored context cancellation"},
+				},
+				{
+					"srv": {Responding: false, Tools: 3, Err: "probe timed out after 5s: transport ignored context cancellation"},
+					"aux": {Responding: true, Tools: 2},
+				},
+			},
+			wantCalls:    2,
+			wantContains: []string{`server "srv" responding (3 tools)`, `server "aux" responding (2 tools)`},
+			wantAbsent:   []string{"ERROR", "NOT responding"},
+		},
+		{
+			name:   "server omitted from retry pass keeps its first-pass result",
+			states: []mcp.ServerState{started, auxStarted},
+			results: []map[string]mcp.Liveness{
+				{
+					"srv": {Responding: true, Tools: 3},
+					"aux": {Responding: false, Tools: 2, Err: "probe timed out after 5s: transport ignored context cancellation"},
+				},
+				{"aux": {Responding: true, Tools: 2}},
+			},
+			wantCalls:    2,
+			wantContains: []string{`server "srv" responding (3 tools)`, `server "aux" responding (2 tools)`},
 			wantAbsent:   []string{"ERROR", "NOT responding"},
 		},
 		{
