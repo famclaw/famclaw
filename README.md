@@ -173,7 +173,7 @@ Each family member's gateway account maps to their profile. Emma's Telegram acco
 
 **File delivery.** When the assistant produces a file in the conversation workspace (e.g. via `file_write`), it can attach and send it back into the same conversation through the `send_file` built-in tool — currently on Discord (the group channel or DM the user is in). Files are confined to the conversation sandbox, capped at 25 MiB (Discord's bot upload limit), and every delivery is audit-logged. Which roles may call the tool is decided by OPA `tool_policy`; on gateways without file support yet, the tool returns an honest "not available" error instead of silently dropping the request.
 
-**File intake.** Files sent to the bot (e.g. a `.md` document on Discord) are downloaded into the same per-conversation sandbox, so the assistant can read them with its `file_*` tools right away. Accepted types include images (5 MiB cap), audio (transcribed), and text documents — `.txt`, `.md`, `.html`, `.csv`, `.json`, `.pdf`, `.zip` — each MIME/extension-checked, with documents capped at 25 MiB.
+**File intake.** Files sent to the bot on Discord (e.g. a `.md` document) are downloaded into the same per-conversation sandbox, so the assistant can read them with its `file_*` tools right away. Accepted types include images (5 MiB cap), audio (transcribed), and text documents — `.txt`, `.md`, `.html`, `.csv`, `.json`, `.pdf`, `.zip` — each MIME/extension-checked, with documents capped at 25 MiB.
 
 ---
 
