@@ -574,6 +574,21 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 
 	log.Printf("[ws] %s connected", userCfg.DisplayName)
 
+	// Compute the conversation ID once per WebSocket connection using the
+	// same idle-gap rule the gateway router applies (reuse the stored ID
+	// while the gap since the user's last message is under
+	// ConversationIdleTimeout; otherwise mint a fresh one). Without this,
+	// every reconnect (page refresh, new tab, dropped socket) would fork a
+	// new conversation: the model would lose its history and any
+	// cross-turn mutation receipts keyed on the conversation would stop
+	// matching, allowing a replayed mutation. A DB error must not block
+	// the user: log it and treat as a cold start, exactly like the router.
+	lastConvID, lastMsg, hasLast, convErr := s.db.LastMessage(r.Context(), adjustedUser.Name)
+	if convErr != nil {
+		log.Printf("[ws] %s: LastMessage error: %v — treating as cold start", adjustedUser.Name, convErr)
+	}
+	convID := store.ConversationID(adjustedUser.Name, lastMsg, hasLast, lastConvID, time.Now().UTC())
+
 	var llmClient llm.Chatter
 	switch s.cfg.LLM.Provider {
 	case "claude_cli":
@@ -585,7 +600,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	a, err := agent.NewAgent(adjustedUser, s.cfg, llmClient, s.evaluator, s.clf, s.db, agent.AgentDeps{
 		Skills:                  s.skillRegistry.VisibleForRole(adjustedUser.Role, s.skills),
 		Pool:                    s.pool,
-		MsgContext:              gateway.MsgContext{Gateway: "web", ExternalID: adjustedUser.Name},
+		MsgContext:              gateway.MsgContext{Gateway: "web", ExternalID: adjustedUser.Name, ConvID: convID},
 		ReasoningCache:          s.reasoningCache,
 		OnNewSuspiciousApproval: s.notifySuspiciousApproval,
 		LifetimeCtx:             s.lifetimeCtx,
@@ -629,7 +644,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			a, err = agent.NewAgent(current, s.cfg, llmClient, s.evaluator, s.clf, s.db, agent.AgentDeps{
 				Skills:                  s.skillRegistry.VisibleForRole(current.Role, s.skills),
 				Pool:                    s.pool,
-				MsgContext:              gateway.MsgContext{Gateway: "web", ExternalID: current.Name},
+				MsgContext:              gateway.MsgContext{Gateway: "web", ExternalID: current.Name, ConvID: convID},
 				ReasoningCache:          s.reasoningCache,
 				OnNewSuspiciousApproval: s.notifySuspiciousApproval,
 				LifetimeCtx:             s.lifetimeCtx,

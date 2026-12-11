@@ -335,9 +335,10 @@ func NewAgent(user *config.UserConfig, cfg *config.Config, llmClient llm.Chatter
 	// (e.g., tests), start a fresh conversation. We deliberately do NOT
 	// call db.LastMessage here — NewAgent has no request context and
 	// a DB query could produce a stale ID if the agent is reused. Using
-	// time.Now() means each fallback invocation gets a unique convID,
-	// which is safe: no stale IDs, no mixing of messages across sessions.
-	// In production, the router always sets ConvID.
+	// time.Now() mints a fresh convID per invocation: fine for tests and
+	// one-shot callers, but production surfaces (gateway router, web
+	// chat handler) must set ConvID themselves so a conversation stays
+	// stable across reconnects and its receipts keep matching.
 	var convID string
 	if deps.MsgContext.ConvID != "" {
 		convID = deps.MsgContext.ConvID

@@ -52,10 +52,11 @@ type MsgContext struct {
 	// audio attachments are transcribed into text before the policy
 	// gates run.
 	Attachments []Attachment
-	// ConvID is the stable conversation ID computed by the router
-	// using the idle-gap rule. When non-empty, the agent reuses it
-	// instead of computing its own, ensuring router and agent share
-	// the same conversation context.
+	// ConvID is the stable conversation ID computed by the gateway
+	// router (and the web chat handler) using the idle-gap rule. When
+	// non-empty, the agent reuses it instead of computing its own,
+	// ensuring the gateway and agent share the same conversation
+	// context.
 	ConvID string
 }
 
