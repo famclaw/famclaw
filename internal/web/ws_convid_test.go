@@ -13,6 +13,33 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+// waitForWsHandlerExit polls the server's client registry until no live
+// handler goroutine remains for userName. The chat handler outlives the
+// client-side Close by a goroutine scheduling hop; without this sync point,
+// its post-upgrade work (sandbox-root creation, DB reads/writes) races the
+// test cleanup that removes the TempDir and DB backing it — surfacing as
+// "directory not empty" RemoveAll failures or "database is closed" errors.
+// Shared with origin_policy_test.go, which dials the same endpoint.
+func waitForWsHandlerExit(t *testing.T, deps *joinSecurityDeps, userName string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		deps.s.clientsMu.RLock()
+		live := 0
+		for _, c := range deps.s.clients {
+			if c.userName == userName {
+				live++
+			}
+		}
+		deps.s.clientsMu.RUnlock()
+		if live == 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("ws handler for %s still running 5s after close", userName)
+}
+
 // wsChatConnect dials /api/chat as the given session user and waits for the
 // server-side registration pong before returning the live connection.
 func wsChatConnect(t *testing.T, ts *httptest.Server, deps *joinSecurityDeps, userName string) *websocket.Conn {
@@ -159,6 +186,7 @@ func TestWebChatConversationIDStability(t *testing.T) {
 				t.Fatal("connection 1 produced no conversation ID")
 			}
 			c1.Close()
+			waitForWsHandlerExit(t, deps, "emma")
 
 			// Cross a second boundary: the cold-start conversation seed is
 			// second-precision (RFC3339), so two connections inside the same
@@ -178,6 +206,7 @@ func TestWebChatConversationIDStability(t *testing.T) {
 			wsChatSend(t, c2, "hello from connection two")
 			convID2 := waitForUserMessage(t, deps, "emma", "hello from connection two")
 			c2.Close()
+			waitForWsHandlerExit(t, deps, "emma")
 
 			if tc.wantSameConv && convID2 != convID1 {
 				t.Errorf("reconnect forked the conversation: convID %q != %q — web chat must apply the gateway router's idle-gap rule so history and cross-turn receipts survive refreshes", convID2, convID1)
@@ -227,7 +256,10 @@ func TestWebChatIdleGapOnOpenSocket(t *testing.T) {
 	ctx := context.Background()
 
 	conn := wsChatConnect(t, ts, deps, "emma")
-	defer conn.Close()
+	defer func() {
+		conn.Close()
+		waitForWsHandlerExit(t, deps, "emma")
+	}()
 
 	wsChatSend(t, conn, "before the idle boundary")
 	convID1 := waitForUserMessage(t, deps, "emma", "before the idle boundary")
@@ -270,11 +302,13 @@ func TestWebChatConversationPerUserIsolation(t *testing.T) {
 	wsChatSend(t, emma, "emma private note")
 	emmaConv := waitForUserMessage(t, deps, "emma", "emma private note")
 	emma.Close()
+	waitForWsHandlerExit(t, deps, "emma")
 
 	olivia := wsChatConnect(t, ts, deps, "olivia")
 	wsChatSend(t, olivia, "olivia private note")
 	oliviaConv := waitForUserMessage(t, deps, "olivia", "olivia private note")
 	olivia.Close()
+	waitForWsHandlerExit(t, deps, "olivia")
 
 	if oliviaConv == emmaConv {
 		t.Fatalf("cross-user conversation leak: both users share conv %q", emmaConv)
