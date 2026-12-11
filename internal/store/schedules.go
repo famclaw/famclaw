@@ -1,0 +1,403 @@
+package store
+
+// Recurring schedules and their occurrence ledger (Phase 5).
+//
+// A schedule is a recurrence definition (RRule subset + wall-clock timezone)
+// plus the precomputed next_fire_at in UTC. An occurrence row is the
+// truthful ledger entry for one scheduled instant: pending → fired (with its
+// materialized reminder), or missed / skipped with a reason, or cancelled.
+//
+// Two invariants, both enforced here in SQL:
+//   - No double-fire: UNIQUE(schedule_id, occurrence_at) plus
+//     ON CONFLICT DO NOTHING in ClaimAndFireOccurrence — a backward clock
+//     jump or a restart re-encountering an old instant can never
+//     materialize the same occurrence twice.
+//   - No false delivery: occurrence.state never claims "delivered".
+//     Delivery truth lives in reminders.delivery_state and is JOINed in
+//     the ledger; "fired" means the reminder was materialized, nothing more.
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+)
+
+// Schedule lifecycle states (schedules.status).
+const (
+	// ScheduleStatusActive: the scheduler considers next_fire_at for firing.
+	ScheduleStatusActive = "active"
+	// ScheduleStatusPaused: next_fire_at is held; the scheduler ignores it.
+	ScheduleStatusPaused = "paused"
+	// ScheduleStatusCancelled: terminal — no further occurrences.
+	ScheduleStatusCancelled = "cancelled"
+	// ScheduleStatusCompleted: terminal — the rule is exhausted (COUNT
+	// reached or UNTIL passed); kept for ledger honesty, not deleted.
+	ScheduleStatusCompleted = "completed"
+)
+
+// Occurrence ledger states (occurrences.state). 'fired' is a claim of
+// materialization only — see the package note about delivery truth.
+const (
+	OccurrenceStatePending   = "pending"
+	OccurrenceStateFired     = "fired"
+	OccurrenceStateMissed    = "missed"
+	OccurrenceStateSkipped   = "skipped"
+	OccurrenceStateCancelled = "cancelled"
+)
+
+// ErrOccurrenceExists is returned by ClaimAndFireOccurrence when the
+// occurrence row already exists — the no-double-fire guard fired. Callers
+// treat this as "already handled, skip", not as an error to retry.
+var ErrOccurrenceExists = errors.New("occurrence already exists")
+
+// Schedule is a recurring family reminder: recurrence rule, wall-clock
+// timezone, delivery target, and the precomputed next fire instant (UTC).
+type Schedule struct {
+	ID         int64
+	OwnerUser  string
+	Timezone   string
+	Recurrence string
+	Message    string
+	Gateway    string
+	ExternalID string
+	GroupID    string
+	IsGroup    bool
+	NextFireAt time.Time
+	Status     string
+	CreatedBy  string
+	CreatedAt  time.Time
+	UpdatedAt  time.Time
+}
+
+// Occurrence is one ledger entry for one scheduled instant of a schedule.
+type Occurrence struct {
+	ID           int64
+	ScheduleID   int64
+	OccurrenceAt time.Time
+	State        string
+	FiredAt      *time.Time
+	ReminderID   int64
+	SkipReason   string
+}
+
+// OccurrenceLedgerRow pairs an occurrence with the delivery truth JOINed
+// from its materialized reminder ("" when the occurrence never fired).
+type OccurrenceLedgerRow struct {
+	Occurrence        Occurrence
+	DeliveryState     string
+	UndeliveredReason string
+}
+
+// OccurrenceLedger is the scheduled-vs-fired-vs-missed summary for one
+// schedule: the honest record the design requires ("never fabricated").
+type OccurrenceLedger struct {
+	Schedule         *Schedule
+	Rows             []OccurrenceLedgerRow
+	Counts           map[string]int
+	NextScheduled    *time.Time
+	DeliveredCount   int
+	UndeliveredCount int
+}
+
+// validScheduleStatus reports whether s is one of the lifecycle states.
+func validScheduleStatus(s string) bool {
+	switch s {
+	case ScheduleStatusActive, ScheduleStatusPaused, ScheduleStatusCancelled, ScheduleStatusCompleted:
+		return true
+	}
+	return false
+}
+
+// CreateSchedule inserts a new schedule. On success s.ID is populated and
+// s.CreatedAt/s.UpdatedAt reflect now.
+func (d *DB) CreateSchedule(ctx context.Context, s *Schedule, now time.Time) error {
+	ts := now.UTC().Format(time.RFC3339)
+	res, err := d.sql.ExecContext(ctx, `
+		INSERT INTO schedules (owner_user, timezone, recurrence, message, gateway, external_id,
+			group_id, is_group, next_fire_at, status, created_by, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		s.OwnerUser, s.Timezone, s.Recurrence, s.Message, s.Gateway, s.ExternalID,
+		s.GroupID, boolToInt(s.IsGroup), s.NextFireAt.UTC().Format(time.RFC3339),
+		s.ScheduleStatus(), s.CreatedBy, ts, ts)
+	if err != nil {
+		return fmt.Errorf("creating schedule: %w", err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return fmt.Errorf("creating schedule: %w", err)
+	}
+	s.ID = id
+	s.CreatedAt, _ = time.Parse(time.RFC3339, ts)
+	s.UpdatedAt = s.CreatedAt
+	return nil
+}
+
+// ScheduleStatus normalizes the status for persistence: an empty string
+// means the default ('active').
+func (s *Schedule) ScheduleStatus() string {
+	if s.Status == "" {
+		return ScheduleStatusActive
+	}
+	return s.Status
+}
+
+const schedulesSelectColumns = `id, owner_user, timezone, recurrence, message, gateway, external_id,
+	group_id, is_group, next_fire_at, status, created_by, created_at, updated_at`
+
+// scanSchedules drains a schedules query result into []*Schedule.
+func scanSchedules(rows *sql.Rows) ([]*Schedule, error) {
+	defer rows.Close()
+	var out []*Schedule
+	for rows.Next() {
+		s := &Schedule{}
+		var nextFire, createdAt, updatedAt string
+		var isGroup int
+		if err := rows.Scan(&s.ID, &s.OwnerUser, &s.Timezone, &s.Recurrence, &s.Message,
+			&s.Gateway, &s.ExternalID, &s.GroupID, &isGroup, &nextFire, &s.Status,
+			&s.CreatedBy, &createdAt, &updatedAt); err != nil {
+			return nil, fmt.Errorf("scanning schedule: %w", err)
+		}
+		s.IsGroup = isGroup == 1
+		s.NextFireAt, _ = time.Parse(time.RFC3339, nextFire)
+		s.CreatedAt, _ = time.Parse(time.RFC3339, createdAt)
+		s.UpdatedAt, _ = time.Parse(time.RFC3339, updatedAt)
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+// GetSchedule returns one schedule by ID.
+func (d *DB) GetSchedule(ctx context.Context, id int64) (*Schedule, error) {
+	rows, err := d.sql.QueryContext(ctx, `SELECT `+schedulesSelectColumns+` FROM schedules WHERE id = ?`, id)
+	if err != nil {
+		return nil, fmt.Errorf("querying schedule: %w", err)
+	}
+	schedules, err := scanSchedules(rows)
+	if err != nil {
+		return nil, err
+	}
+	if len(schedules) == 0 {
+		return nil, fmt.Errorf("schedule %d: %w", id, sql.ErrNoRows)
+	}
+	return schedules[0], nil
+}
+
+// ListSchedules returns schedules ordered by ID. An empty ownerUser lists
+// every owner's schedules; an empty/nil statuses slice lists every status.
+// Both filters are parameterized (no string-built SQL).
+func (d *DB) ListSchedules(ctx context.Context, ownerUser string, statuses []string) ([]*Schedule, error) {
+	where := []string{"1=1"}
+	args := make([]any, 0, len(statuses)+1)
+	if ownerUser != "" {
+		where = append(where, "owner_user = ?")
+		args = append(args, ownerUser)
+	}
+	if len(statuses) > 0 {
+		ph := make([]string, len(statuses))
+		for i, st := range statuses {
+			ph[i] = "?"
+			args = append(args, st)
+		}
+		where = append(where, "status IN ("+strings.Join(ph, ",")+")")
+	}
+	q := `SELECT ` + schedulesSelectColumns + ` FROM schedules WHERE ` + strings.Join(where, " AND ") + ` ORDER BY id ASC`
+	rows, err := d.sql.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("listing schedules: %w", err)
+	}
+	return scanSchedules(rows)
+}
+
+// SetScheduleStatus moves a schedule between lifecycle states, stamping
+// updated_at. Invalid target states are rejected before touching the DB.
+func (d *DB) SetScheduleStatus(ctx context.Context, id int64, status string, now time.Time) error {
+	if !validScheduleStatus(status) {
+		return fmt.Errorf("setting schedule status: unknown status %q", status)
+	}
+	_, err := d.sql.ExecContext(ctx,
+		`UPDATE schedules SET status = ?, updated_at = ? WHERE id = ?`,
+		status, now.UTC().Format(time.RFC3339), id)
+	if err != nil {
+		return fmt.Errorf("setting schedule status: %w", err)
+	}
+	return nil
+}
+
+// SetScheduleNextFire advances (or holds) the schedule's next fire instant,
+// optionally changing its status in the same statement. The reminder layer
+// computes the next instant from the RRULE; the store only persists it.
+func (d *DB) SetScheduleNextFire(ctx context.Context, id int64, nextFireAt time.Time, status string, now time.Time) error {
+	if status != "" && !validScheduleStatus(status) {
+		return fmt.Errorf("setting schedule next fire: unknown status %q", status)
+	}
+	if status == "" {
+		_, err := d.sql.ExecContext(ctx,
+			`UPDATE schedules SET next_fire_at = ?, updated_at = ? WHERE id = ?`,
+			nextFireAt.UTC().Format(time.RFC3339), now.UTC().Format(time.RFC3339), id)
+		if err != nil {
+			return fmt.Errorf("setting schedule next fire: %w", err)
+		}
+		return nil
+	}
+	_, err := d.sql.ExecContext(ctx,
+		`UPDATE schedules SET next_fire_at = ?, status = ?, updated_at = ? WHERE id = ?`,
+		nextFireAt.UTC().Format(time.RFC3339), status, now.UTC().Format(time.RFC3339), id)
+	if err != nil {
+		return fmt.Errorf("setting schedule next fire: %w", err)
+	}
+	return nil
+}
+
+// GetDueSchedules returns active schedules whose next_fire_at has arrived
+// (or passed), oldest first. Paused/cancelled/completed schedules are
+// never returned.
+func (d *DB) GetDueSchedules(ctx context.Context, now time.Time) ([]*Schedule, error) {
+	rows, err := d.sql.QueryContext(ctx, `SELECT `+schedulesSelectColumns+`
+		FROM schedules
+		WHERE status = ? AND next_fire_at <= ?
+		ORDER BY next_fire_at ASC, id ASC`,
+		ScheduleStatusActive, now.UTC().Format(time.RFC3339))
+	if err != nil {
+		return nil, fmt.Errorf("querying due schedules: %w", err)
+	}
+	return scanSchedules(rows)
+}
+
+// ClaimAndFireOccurrence atomically claims one occurrence and materializes
+// its reminder in a single transaction: either the occurrence row, the
+// reminder row, and the fired claim all commit, or none do. If the
+// occurrence already exists (no-double-fire guard), ErrOccurrenceExists is
+// returned and nothing is written. The passed Reminder is populated with
+// its new ID on success.
+func (d *DB) ClaimAndFireOccurrence(ctx context.Context, s *Schedule, occurrenceAt time.Time, r *Reminder, now time.Time) error {
+	tx, err := d.sql.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin fire tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	ts := now.UTC().Format(time.RFC3339)
+	occRes, err := tx.ExecContext(ctx, `
+		INSERT INTO occurrences (schedule_id, occurrence_at, state)
+		VALUES (?, ?, ?)
+		ON CONFLICT(schedule_id, occurrence_at) DO NOTHING`,
+		s.ID, occurrenceAt.UTC().Format(time.RFC3339), OccurrenceStatePending)
+	if err != nil {
+		return fmt.Errorf("claiming occurrence: %w", err)
+	}
+	claimed, err := occRes.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("claiming occurrence: %w", err)
+	}
+	if claimed == 0 {
+		return ErrOccurrenceExists
+	}
+
+	remRes, err := tx.ExecContext(ctx, `
+		INSERT INTO reminders (user_name, gateway, external_id, group_id, is_group, message, due_at, dispatched, created_at, setter_gateway, setter_external_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+		s.OwnerUser, s.Gateway, s.ExternalID, s.GroupID, boolToInt(s.IsGroup), r.Message,
+		occurrenceAt.UTC().Format(time.RFC3339), ts, r.SetterGateway, r.SetterExternalID)
+	if err != nil {
+		return fmt.Errorf("materializing reminder: %w", err)
+	}
+	remID, err := remRes.LastInsertId()
+	if err != nil {
+		return fmt.Errorf("materializing reminder: %w", err)
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE occurrences SET state = ?, fired_at = ?, reminder_id = ?
+		WHERE schedule_id = ? AND occurrence_at = ? AND state = ?`,
+		OccurrenceStateFired, ts, remID,
+		s.ID, occurrenceAt.UTC().Format(time.RFC3339), OccurrenceStatePending); err != nil {
+		return fmt.Errorf("claiming fired occurrence: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit fire tx: %w", err)
+	}
+	r.ID = remID
+	return nil
+}
+
+// RecordMissedOccurrences writes truthful ledger rows for scheduled
+// instants that will NOT fire (e.g. older than the catch-up bound, or
+// cancelled), each with the given state and reason. Rows that already
+// exist are left untouched (INSERT OR IGNORE): the ledger records what
+// happened, never overwrites it.
+func (d *DB) RecordMissedOccurrences(ctx context.Context, scheduleID int64, instants []time.Time, state, reason string, now time.Time) error {
+	if state != OccurrenceStateMissed && state != OccurrenceStateSkipped && state != OccurrenceStateCancelled {
+		return fmt.Errorf("recording occurrences: state must be missed/skipped/cancelled, got %q", state)
+	}
+	for _, at := range instants {
+		if _, err := d.sql.ExecContext(ctx, `
+			INSERT OR IGNORE INTO occurrences (schedule_id, occurrence_at, state, skip_reason)
+			VALUES (?, ?, ?, ?)`,
+			scheduleID, at.UTC().Format(time.RFC3339), state, reason); err != nil {
+			return fmt.Errorf("recording occurrence: %w", err)
+		}
+	}
+	return nil
+}
+
+const occurrenceLedgerJoin = `
+		o.id, o.schedule_id, o.occurrence_at, o.state, o.fired_at, o.reminder_id, o.skip_reason,
+		       COALESCE(r.delivery_state, ''), COALESCE(r.undelivered_reason, '')
+		FROM occurrences o
+		LEFT JOIN reminders r ON r.id = o.reminder_id
+		WHERE o.schedule_id = ?
+		ORDER BY o.occurrence_at ASC, o.id ASC`
+
+// OccurrenceLedger reads the full scheduled-vs-fired-vs-missed record for
+// one schedule: every occurrence row, the delivery truth JOINed from its
+// reminder, per-state counts, and the schedule's next fire instant (nil
+// when the schedule is terminal or already past due).
+func (d *DB) OccurrenceLedger(ctx context.Context, scheduleID int64) (*OccurrenceLedger, error) {
+	s, err := d.GetSchedule(ctx, scheduleID)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := d.sql.QueryContext(ctx, `SELECT `+occurrenceLedgerJoin, scheduleID)
+	if err != nil {
+		return nil, fmt.Errorf("querying occurrence ledger: %w", err)
+	}
+	ledger := &OccurrenceLedger{Schedule: s, Counts: map[string]int{}}
+	for rows.Next() {
+		o := Occurrence{}
+		var occAtStr string
+		var firedAt sql.NullString
+		row := OccurrenceLedgerRow{}
+		if err := rows.Scan(&o.ID, &o.ScheduleID, &occAtStr, &o.State, &firedAt,
+			&o.ReminderID, &o.SkipReason, &row.DeliveryState, &row.UndeliveredReason); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("scanning occurrence: %w", err)
+		}
+		o.OccurrenceAt, _ = time.Parse(time.RFC3339, occAtStr)
+		if firedAt.Valid {
+			if t, err := time.Parse(time.RFC3339, firedAt.String); err == nil {
+				o.FiredAt = &t
+			}
+		}
+		row.Occurrence = o
+		ledger.Rows = append(ledger.Rows, row)
+		ledger.Counts[o.State]++
+		switch row.DeliveryState {
+		case ReminderStateDelivered:
+			ledger.DeliveredCount++
+		case ReminderStateUndelivered, ReminderStateUndeliveredRetry:
+			ledger.UndeliveredCount++
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("querying occurrence ledger: %w", err)
+	}
+	if s.Status == ScheduleStatusActive && !s.NextFireAt.IsZero() {
+		nt := s.NextFireAt
+		ledger.NextScheduled = &nt
+	}
+	return ledger, nil
+}

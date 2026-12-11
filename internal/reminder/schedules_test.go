@@ -1,0 +1,393 @@
+package reminder
+
+// Table-driven tests for the recurring-schedule tick integration
+// (internal/reminder/schedules.go): same-tick delivery through the existing
+// one-shot pipeline, the D5 catch-up bound, the no-double-fire guard,
+// pause-on-bad-config, rule exhaustion, and the elapsed-occurrence
+// enumeration.
+
+import (
+	"context"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/famclaw/famclaw/internal/store"
+)
+
+// claimedOccurrence records one ClaimAndFireOccurrence call.
+type claimedOccurrence struct {
+	scheduleID int64
+	at         time.Time
+}
+
+// missedRecord records one RecordMissedOccurrences call.
+type missedRecord struct {
+	scheduleID int64
+	instants   []time.Time
+	state      string
+	reason     string
+}
+
+// advanceCall records one SetScheduleNextFire call.
+type advanceCall struct {
+	id       int64
+	nextFire time.Time
+	status   string
+}
+
+// mockScheduleStore implements ScheduleStore for testing. When db is set,
+// a successful claim materializes the reminder there exactly like the real
+// store does (due_at = occurrence_at, pending state) — that is what lets
+// these tests verify same-tick delivery through the hardened one-shot pass.
+type mockScheduleStore struct {
+	mu         sync.Mutex
+	db         *mockDB
+	due        []*store.Schedule
+	dueErr     error
+	claimErr   error
+	setNextErr error
+	pauseErr   error
+	claimed    []claimedOccurrence
+	missedRec  []missedRecord
+	advanced   []advanceCall
+	paused     []int64
+}
+
+func (m *mockScheduleStore) GetDueSchedules(ctx context.Context, now time.Time) ([]*store.Schedule, error) {
+	if m.dueErr != nil {
+		return nil, m.dueErr
+	}
+	out := make([]*store.Schedule, len(m.due))
+	copy(out, m.due)
+	return out, nil
+}
+
+func (m *mockScheduleStore) ClaimAndFireOccurrence(ctx context.Context, s *store.Schedule, occurrenceAt time.Time, r *store.Reminder, now time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.claimErr != nil {
+		return m.claimErr
+	}
+	m.claimed = append(m.claimed, claimedOccurrence{scheduleID: s.ID, at: occurrenceAt})
+	if m.db != nil {
+		// Mirror the real store: the reminder row's delivery target comes
+		// from the schedule, not from the passed reminder.
+		r.UserName = s.OwnerUser
+		r.Gateway = s.Gateway
+		r.ExternalID = s.ExternalID
+		r.GroupID = s.GroupID
+		r.IsGroup = s.IsGroup
+		r.DueAt = occurrenceAt
+		return m.db.CreateReminder(ctx, r)
+	}
+	return nil
+}
+
+func (m *mockScheduleStore) RecordMissedOccurrences(ctx context.Context, scheduleID int64, instants []time.Time, state, reason string, now time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.missedRec = append(m.missedRec, missedRecord{scheduleID: scheduleID, instants: instants, state: state, reason: reason})
+	return nil
+}
+
+func (m *mockScheduleStore) SetScheduleNextFire(ctx context.Context, id int64, nextFireAt time.Time, status string, now time.Time) error {
+	if m.setNextErr != nil {
+		return m.setNextErr
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.advanced = append(m.advanced, advanceCall{id: id, nextFire: nextFireAt, status: status})
+	return nil
+}
+
+func (m *mockScheduleStore) SetScheduleStatus(ctx context.Context, id int64, status string, now time.Time) error {
+	if m.pauseErr != nil {
+		return m.pauseErr
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if status == store.ScheduleStatusPaused {
+		m.paused = append(m.paused, id)
+	}
+	return nil
+}
+
+func schedTime(t *testing.T, s string) time.Time {
+	t.Helper()
+	ts, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		t.Fatalf("parsing %q: %v", s, err)
+	}
+	return ts
+}
+
+func newScheduleTestScheduler(t *testing.T, mss *mockScheduleStore, ms *mockSender, now time.Time) *Scheduler {
+	t.Helper()
+	db := newMockDB()
+	dispatcher := NewDispatcher()
+	dispatcher.RegisterSender("telegram", ms)
+	s := NewScheduler(db, dispatcher, time.Hour)
+	s.SetClock(func() time.Time { return now })
+	if mss != nil {
+		mss.db = db
+		s.SetRecurrenceStore(mss)
+	}
+	return s
+}
+
+func TestProcessSchedulesSameTickDelivery(t *testing.T) {
+	now := schedTime(t, "2026-12-11T12:00:00Z")
+	sch := &store.Schedule{
+		ID: 1, OwnerUser: "julia", Timezone: "UTC",
+		Recurrence: "FREQ=DAILY;DTSTART=20261211T120000",
+		Message:    "water the plants",
+		Gateway:    "telegram",
+		ExternalID: "123",
+		NextFireAt: now,
+		CreatedBy:  "julia",
+	}
+	ms := &mockSender{}
+	mss := &mockScheduleStore{due: []*store.Schedule{sch}}
+	s := newScheduleTestScheduler(t, mss, ms, now)
+
+	s.processDue(context.Background())
+
+	sent := ms.getSent()
+	if len(sent) != 1 {
+		t.Fatalf("sent = %d, want 1 (same-tick delivery)", len(sent))
+	}
+	if sent[0].chatID != "123" || sent[0].text != "⏰ Reminder: water the plants" {
+		t.Errorf("sent = %+v", sent[0])
+	}
+	if len(mss.claimed) != 1 || !mss.claimed[0].at.Equal(now) {
+		t.Errorf("claimed = %+v, want one at %v", mss.claimed, now)
+	}
+	if len(mss.missedRec) != 0 {
+		t.Errorf("missed records = %+v, want none", mss.missedRec)
+	}
+	if len(mss.advanced) != 1 || !mss.advanced[0].nextFire.Equal(now.Add(24*time.Hour)) || mss.advanced[0].status != store.ScheduleStatusActive {
+		t.Errorf("advanced = %+v, want next=%v status=active", mss.advanced, now.Add(24*time.Hour))
+	}
+}
+
+func TestProcessSchedulesCatchupBound(t *testing.T) {
+	// Daily rule; service was down for 2 occurrences (Dec 9, Dec 10).
+	// D5 bound = 1: only the most recent missed instant (Dec 11 12:00)
+	// fires; the older ones go to the ledger as missed.
+	now := schedTime(t, "2026-12-11T12:00:00Z")
+	sch := &store.Schedule{
+		ID: 1, OwnerUser: "julia", Timezone: "UTC",
+		Recurrence: "FREQ=DAILY;DTSTART=20261208T120000",
+		Message:    "feed the fish",
+		Gateway:    "telegram",
+		ExternalID: "123",
+		NextFireAt: schedTime(t, "2026-12-09T12:00:00Z"),
+	}
+	ms := &mockSender{}
+	mss := &mockScheduleStore{due: []*store.Schedule{sch}}
+	s := newScheduleTestScheduler(t, mss, ms, now)
+
+	s.processDue(context.Background())
+
+	if len(mss.missedRec) != 1 {
+		t.Fatalf("missed records = %d, want 1", len(mss.missedRec))
+	}
+	mr := mss.missedRec[0]
+	if mr.reason != ReasonPastCatchupBound || mr.state != store.OccurrenceStateMissed || len(mr.instants) != 2 {
+		t.Fatalf("missed record = %+v", mr)
+	}
+	if !mr.instants[0].Equal(schedTime(t, "2026-12-09T12:00:00Z")) || !mr.instants[1].Equal(schedTime(t, "2026-12-10T12:00:00Z")) {
+		t.Errorf("missed instants = %v", mr.instants)
+	}
+	if len(mss.claimed) != 1 || !mss.claimed[0].at.Equal(now) {
+		t.Errorf("claimed = %+v, want exactly one at %v", mss.claimed, now)
+	}
+	sent := ms.getSent()
+	if len(sent) != 1 {
+		t.Errorf("sent = %d, want 1", len(sent))
+	}
+	if len(mss.advanced) != 1 || !mss.advanced[0].nextFire.Equal(now.Add(24*time.Hour)) {
+		t.Errorf("advanced = %+v", mss.advanced)
+	}
+}
+
+func TestProcessSchedulesOccurrenceExistsNoRefire(t *testing.T) {
+	// Restart re-encountered an already-claimed instant: the store's
+	// UNIQUE guard reports ErrOccurrenceExists — the scheduler must NOT
+	// re-materialize the reminder, but still advances the grid so the
+	// schedule stops re-appearing every tick.
+	now := schedTime(t, "2026-12-11T12:00:00Z")
+	sch := &store.Schedule{
+		ID: 1, OwnerUser: "julia", Timezone: "UTC",
+		Recurrence: "FREQ=DAILY;DTSTART=20261211T120000",
+		Message:    "water the plants",
+		Gateway:    "telegram",
+		ExternalID: "123",
+		NextFireAt: now,
+	}
+	ms := &mockSender{}
+	mss := &mockScheduleStore{due: []*store.Schedule{sch}, claimErr: store.ErrOccurrenceExists}
+	s := newScheduleTestScheduler(t, mss, ms, now)
+
+	s.processDue(context.Background())
+
+	if got := len(ms.getSent()); got != 0 {
+		t.Errorf("sent = %d, want 0 (no double-fire)", got)
+	}
+	if len(s.db.(*mockDB).reminders) != 0 {
+		t.Errorf("reminders materialized = %d, want 0", len(s.db.(*mockDB).reminders))
+	}
+	if len(mss.advanced) != 1 || mss.advanced[0].status != store.ScheduleStatusActive {
+		t.Errorf("advanced = %+v, want one active advance", mss.advanced)
+	}
+}
+
+func TestProcessSchedulesNilStoreNoop(t *testing.T) {
+	// Without SetRecurrenceStore the one-shot behavior is unchanged.
+	now := schedTime(t, "2026-12-11T12:00:00Z")
+	ms := &mockSender{}
+	s := newScheduleTestScheduler(t, nil, ms, now)
+	s.db.(*mockDB).reminders = append(s.db.(*mockDB).reminders, &store.Reminder{
+		ID: 7, UserName: "julia", Gateway: "telegram", ExternalID: "123",
+		Message: "one-shot still works", DueAt: now, DeliveryState: store.ReminderStatePending,
+	})
+
+	s.processDue(context.Background())
+
+	if sent := ms.getSent(); len(sent) != 1 || sent[0].text != "⏰ Reminder: one-shot still works" {
+		t.Errorf("sent = %+v", sent)
+	}
+}
+
+func TestProcessSchedulesBadConfigPauses(t *testing.T) {
+	tests := []struct {
+		name       string
+		timezone   string
+		recurrence string
+	}{
+		{name: "bad timezone", timezone: "Not/AZone", recurrence: "FREQ=DAILY;DTSTART=20261211T120000"},
+		{name: "bad rule", timezone: "UTC", recurrence: "FREQ=HOURLY;DTSTART=20261211T120000"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			now := schedTime(t, "2026-12-11T12:00:00Z")
+			sch := &store.Schedule{
+				ID: 1, OwnerUser: "julia", Timezone: tt.timezone, Recurrence: tt.recurrence,
+				Message: "m", Gateway: "telegram", ExternalID: "123", NextFireAt: now,
+			}
+			ms := &mockSender{}
+			mss := &mockScheduleStore{due: []*store.Schedule{sch}}
+			s := newScheduleTestScheduler(t, mss, ms, now)
+
+			s.processDue(context.Background())
+
+			if len(mss.paused) != 1 || mss.paused[0] != 1 {
+				t.Errorf("paused = %v, want [1]", mss.paused)
+			}
+			if len(mss.claimed) != 0 || len(ms.getSent()) != 0 {
+				t.Errorf("claimed=%d sent=%d, want 0/0", len(mss.claimed), len(ms.getSent()))
+			}
+		})
+	}
+}
+
+func TestProcessSchedulesRuleExhaustionCompletes(t *testing.T) {
+	// COUNT=1 rule whose only occurrence came due while down: it fires once
+	// (catch-up bound allows the most recent missed instant) and the
+	// schedule terminalizes as completed.
+	now := schedTime(t, "2026-12-11T12:00:00Z")
+	sch := &store.Schedule{
+		ID: 1, OwnerUser: "julia", Timezone: "UTC",
+		Recurrence: "FREQ=DAILY;COUNT=1;DTSTART=20261210T120000",
+		Message:    "last one",
+		Gateway:    "telegram",
+		ExternalID: "123",
+		NextFireAt: schedTime(t, "2026-12-10T12:00:00Z"),
+	}
+	ms := &mockSender{}
+	mss := &mockScheduleStore{due: []*store.Schedule{sch}}
+	s := newScheduleTestScheduler(t, mss, ms, now)
+
+	s.processDue(context.Background())
+
+	if len(mss.claimed) != 1 || !mss.claimed[0].at.Equal(schedTime(t, "2026-12-10T12:00:00Z")) {
+		t.Fatalf("claimed = %+v, want one at 2026-12-10T12:00:00Z", mss.claimed)
+	}
+	if len(mss.advanced) != 1 || mss.advanced[0].status != store.ScheduleStatusCompleted {
+		t.Errorf("advanced = %+v, want status=completed", mss.advanced)
+	}
+	if len(mss.missedRec) != 0 {
+		t.Errorf("missed = %+v, want none (only one occurrence existed)", mss.missedRec)
+	}
+}
+
+func TestProcessSchedulesDueQueryError(t *testing.T) {
+	now := schedTime(t, "2026-12-11T12:00:00Z")
+	ms := &mockSender{}
+	mss := &mockScheduleStore{dueErr: context.DeadlineExceeded}
+	s := newScheduleTestScheduler(t, mss, ms, now)
+
+	s.processDue(context.Background()) // must not panic
+
+	if len(mss.claimed) != 0 {
+		t.Errorf("claimed = %+v, want none", mss.claimed)
+	}
+}
+
+func TestReschedulePendingFiresDueSchedules(t *testing.T) {
+	// Startup pass: an occurrence that came due while the service was down
+	// is caught up and delivered through the same hardened pipeline.
+	now := schedTime(t, "2026-12-11T12:00:00Z")
+	sch := &store.Schedule{
+		ID: 1, OwnerUser: "julia", Timezone: "UTC",
+		Recurrence: "FREQ=DAILY;DTSTART=20261211T120000",
+		Message:    "startup catch-up",
+		Gateway:    "telegram",
+		ExternalID: "123",
+		NextFireAt: now,
+	}
+	ms := &mockSender{}
+	mss := &mockScheduleStore{due: []*store.Schedule{sch}}
+	s := newScheduleTestScheduler(t, mss, ms, now)
+
+	s.ReschedulePending(context.Background())
+
+	if sent := ms.getSent(); len(sent) != 1 || sent[0].text != "⏰ Reminder: startup catch-up" {
+		t.Errorf("sent = %+v", sent)
+	}
+	if len(mss.claimed) != 1 {
+		t.Errorf("claimed = %d, want 1", len(mss.claimed))
+	}
+}
+
+func TestElapsedOccurrences(t *testing.T) {
+	rule, err := ParseRRule("FREQ=DAILY;DTSTART=20261201T120000", time.UTC)
+	if err != nil {
+		t.Fatalf("ParseRRule: %v", err)
+	}
+	since := schedTime(t, "2026-12-05T12:00:00Z")
+	tests := []struct {
+		name string
+		upTo time.Time
+		want []time.Time
+	}{
+		{name: "nothing missed", upTo: since, want: nil},
+		{name: "upTo before since", upTo: since.Add(-time.Hour), want: nil},
+		{name: "one missed", upTo: since.Add(24 * time.Hour), want: []time.Time{since}},
+		{name: "three missed", upTo: since.Add(72 * time.Hour), want: []time.Time{since, since.Add(24 * time.Hour), since.Add(48 * time.Hour)}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := elapsedOccurrences(rule, since, tt.upTo)
+			if len(got) != len(tt.want) {
+				t.Fatalf("got %d instants %v, want %d %v", len(got), got, len(tt.want), tt.want)
+			}
+			for i := range got {
+				if !got[i].Equal(tt.want[i]) {
+					t.Errorf("instant %d = %v, want %v", i, got[i], tt.want[i])
+				}
+			}
+		})
+	}
+}

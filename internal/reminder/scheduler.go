@@ -173,6 +173,10 @@ type Scheduler struct {
 	// of doubled on the parking tick. Both passes reset the set at their
 	// end — per-pass only, never persisted.
 	justParked map[int64]bool
+	// schedules is the optional recurring-schedule store (SetRecurrenceStore).
+	// nil disables schedule processing entirely — the one-shot reminder
+	// behavior is bit-for-bit unchanged without it. See schedules.go.
+	schedules ScheduleStore
 }
 
 // NewScheduler creates a new reminder scheduler.
@@ -268,6 +272,9 @@ func (s *Scheduler) run(ctx context.Context) {
 
 func (s *Scheduler) processDue(ctx context.Context) {
 	now := s.clock()
+	// Schedules first: a due occurrence materializes its reminder, and the
+	// one-shot pass below picks it up in the SAME tick (due_at <= now).
+	s.processSchedules(ctx, now)
 	reminders, err := s.db.GetDueReminders(ctx, now)
 	if err != nil {
 		log.Printf("[reminder] error querying due reminders: %v", err)
@@ -648,6 +655,10 @@ func redactErr(err error) string {
 // persisted terminal_attempts budget keeps that recovery bounded.
 func (s *Scheduler) ReschedulePending(ctx context.Context) {
 	now := s.clock()
+	// Schedules first (same-tick delivery as in processDue): occurrences
+	// that came due while the service was down are caught up here, subject
+	// to the D5 catch-up bound in fireSchedule.
+	s.processSchedules(ctx, now)
 	reminders, err := s.db.GetPendingReminders(ctx)
 	if err != nil {
 		log.Printf("[reminder] error loading pending reminders: %v", err)
