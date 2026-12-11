@@ -2,7 +2,7 @@
 # scripts/test-update-sh.sh
 #
 # Regression tests for the two defects in scripts/update.sh found during the
-# v0.16.1 Butler update on a headless Mac over SSH:
+# v0.16.1 FamClaw update on a headless Mac over SSH:
 #
 #   Defect 1 (checksum gate): macOS's /sbin/sha256sum is the BSD variant,
 #   which does not support `-c` stdin verification (prints usage, exits 1).
@@ -17,14 +17,14 @@
 #   domain from the plist location, sudo's only the system domain, and on
 #   start failure prints an actionable hint instead of aborting silently.
 #
-# How: each case sources update.sh with FAMCLAW_UPDATE_SOURCE_ONLY=1 (an
-# explicit seam — the guard never sniffs BASH_SOURCE/$0, so the documented
-# `curl … | bash` invocation cannot be mistaken for sourcing) inside a
-# subshell with stubbed PATH tools (uname, launchctl, sudo, sha256sum/
-# shasum) and fake HOME / FAMCLAW_LAUNCHD_ROOT trees — no network, no root,
-# and no real service is ever touched. Stubs call python3/tr by absolute
-# path so isolated-PATH cases (S4, S5) work even when host tools of the
-# same name exist.
+# How: each case sources update.sh with FAMCLAW_UPDATE_SOURCE_ONLY=1 (the
+# guard fires only when that var is set AND the file is genuinely sourced —
+# BASH_SOURCE[0] != $0 — so neither the documented `curl … | bash` path nor a
+# leaked env var can ever skip the update) inside a subshell with stubbed PATH
+# tools (uname, launchctl, sudo, sha256sum/shasum) and fake HOME /
+# FAMCLAW_LAUNCHD_ROOT trees — no network, no root, and no real service is
+# ever touched. Stubs call python3/tr by absolute path so isolated-PATH cases
+# (S4, S5) work even when host tools of the same name exist.
 #
 # Requires: bash, python3. Run: ./scripts/test-update-sh.sh
 #
@@ -45,9 +45,10 @@ fi
 
 REAL_PY="$(command -v python3 || true)"
 REAL_TR="$(command -v tr || true)"
-# G1 runs update.sh the documented way (`bash` reading a script on stdin, as
-# `curl … | bash` does). The case restricts PATH to the stub dir, so resolve
-# bash's own path first or the interpreter itself would be unreachable.
+# G1/G2 run update.sh the way real invocations do (`bash` reading a script on
+# stdin, as `curl … | bash` does; and direct file execution). Both cases
+# restrict PATH to the stub dir, so resolve bash's own path first or the
+# interpreter itself would be unreachable.
 REAL_BASH="$(command -v bash || true)"
 if [ -z "$REAL_PY" ]; then
   echo "FAIL: python3 is required (stub checksum verifiers delegate to it)" >&2
@@ -392,6 +393,39 @@ rc=0
 assert_zero "D6: service_start succeeds with a slash-less seam value" "$rc"
 assert_contains "D6: bootstrap targeted the system domain" "launchctl bootstrap system $FAKE_ROOT/Library/LaunchDaemons/com.famclaw.famclaw.plist" "$LOG"
 
+# --- D7: service control addresses the Label declared INSIDE the plist -------
+echo ""
+echo "D7: legacy plist with a differing Label is addressed by that declared label"
+FAKE_HOME7="$STUB_ROOT/d7-home"
+mkdir -p "$FAKE_HOME7/Library/LaunchAgents"
+cat > "$FAKE_HOME7/Library/LaunchAgents/com.famclaw.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+  <dict>
+    <key>Label</key><string>com.famclaw</string>
+    <key>ProgramArguments</key><array><string>/usr/local/bin/famclaw</string></array>
+    <key>RunAtLoad</key><true/>
+    <key>KeepAlive</key><true/>
+  </dict>
+</plist>
+PLIST
+LOG="$STUB_ROOT/d7.log"; : > "$LOG"
+rc=0
+(
+  export PATH="$STUB_ROOT/base:$PATH"
+  export FAKE_UNAME_S=Darwin STUB_LOG="$LOG"
+  export HOME="$FAKE_HOME7" FAMCLAW_LAUNCHD_ROOT="$STUB_ROOT/empty-root/"
+  FAMCLAW_UPDATE_SOURCE_ONLY=1 . "$UPDATE_SH"
+  service_stop
+  service_start
+  service_active
+) || rc=$?
+assert_zero "D7: stop/start/active succeed for a legacy-labeled agent" "$rc"
+assert_contains "D7: bootout targeted the declared label com.famclaw" "launchctl bootout gui/$(id -u)/com.famclaw$" "$LOG"
+assert_contains "D7: the active check queried the declared label" "launchctl print gui/$(id -u)/com.famclaw$" "$LOG"
+assert_not_contains "D7: nothing addressed the hardcoded label" "com.famclaw.famclaw" "$LOG"
+
 # --- G1: stdin execution (the documented `curl … | bash` path) runs the flow --
 echo ""
 echo "G1: stdin execution reaches the update flow — never a silent no-op"
@@ -408,6 +442,34 @@ if [ "$rc" -ne 0 ]; then
   ok "G1: the flow aborts loudly at its first missing tool (none stubbed for the download step)"
 else
   bad "G1: stdin run unexpectedly exited 0 — that would be the silent-no-op failure mode"
+fi
+
+# --- G2: a leaked FAMCLAW_UPDATE_SOURCE_ONLY must not break direct execution --
+# Simulates the var being exported in an operator shell/profile (or inherited
+# through `sudo -E`) when `bash scripts/update.sh` runs for real: the update
+# must proceed, not abort on a sourced-script `return` error or skip silently.
+echo ""
+echo "G2: env var leaked into direct execution still runs the update flow"
+rc=0
+out="$(
+  {
+    export PATH="$STUB_ROOT/base"
+    export FAKE_UNAME_S=Linux FAMCLAW_BIN="$STUB_ROOT/empty-home/famclaw"
+    export FAMCLAW_UPDATE_SOURCE_ONLY=1
+    "$REAL_BASH" "$UPDATE_SH"
+  } 2>&1
+)" || rc=$?
+assert_msg_contains "G2: banner printed → main flow ran despite the leaked env var" "FamClaw updater" "$out"
+case "$out" in
+  *"from a function or sourced script"*)
+    bad "G2: direct run hit the sourced-script return error — the guard misfired" ;;
+  *)
+    ok "G2: no sourced-script return error leaked into the run" ;;
+esac
+if [ "$rc" -ne 0 ]; then
+  ok "G2: the flow aborts loudly at its first missing tool (as in G1)"
+else
+  bad "G2: direct run unexpectedly exited 0"
 fi
 
 # --- Summary ------------------------------------------------------------------

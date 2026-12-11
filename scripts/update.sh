@@ -87,6 +87,44 @@ if [ "$OS" = "darwin" ]; then
         exit 3
     fi
 
+    # launchd addresses jobs by the Label key INSIDE the plist, not by the
+    # plist filename. Legacy installs may carry a plist whose Label differs
+    # from the current one (e.g. com.famclaw), so re-derive SERVICE_LABEL
+    # from the plist we actually found — otherwise service_stop/service_active
+    # would address a label that does not exist, and a successful update
+    # would be classified as "failed to become active" and rolled back.
+    # Preference: plutil (always present on macOS), then an XML parse, then
+    # the launchd filename==Label convention as a last resort.
+    launchd_declared_label() {
+        local plist="$1" label=""
+        if command -v plutil >/dev/null 2>&1; then
+            label=$(plutil -extract Label raw "$plist" 2>/dev/null || true)
+        fi
+        if [ -z "$label" ]; then
+            label=$(awk '
+                index($0, "<key>Label</key>") {
+                    line = $0
+                    sub(/.*<key>Label<\/key>/, "", line)
+                    if (line ~ /<string>/) {
+                        sub(/.*<string>/, "", line)
+                        sub(/<\/string>.*/, "", line)
+                        if (line != "") { print line; exit }
+                    } else if ((getline line) > 0) {
+                        sub(/.*<string>/, "", line)
+                        sub(/<\/string>.*/, "", line)
+                        gsub(/^[ \t]+|[ \t]+$/, "", line)
+                        print line
+                        exit
+                    }
+                }' "$plist" 2>/dev/null || true)
+        fi
+        if [ -z "$label" ]; then
+            label=$(basename "$plist" .plist)
+        fi
+        printf '%s' "$label"
+    }
+    SERVICE_LABEL=$(launchd_declared_label "$LAUNCHD_PLIST")
+
     # Only the system domain needs root; a gui-domain job belongs to the
     # caller's own login session.
     launchd_as_root() {
@@ -148,14 +186,16 @@ sha_verify() {
 
 # ── Source guard ─────────────────────────────────────────────────────────────
 # scripts/test-update-sh.sh sources this file to exercise the service-control
-# and checksum helpers; when sourced, stop here so the update flow does not
-# run. Source-only mode is opt-in via an explicit env var rather than
-# BASH_SOURCE/$0 sniffing: the documented invocation is `curl … | bash`, and
-# stdin-script semantics are not worth betting the update flow on — a
-# mis-detected "sourced" state there would skip the entire update. Only the
-# test harness sets FAMCLAW_UPDATE_SOURCE_ONLY=1 (in its sourcing subshells);
-# every real invocation path leaves it unset and runs the flow below.
-if [ "${FAMCLAW_UPDATE_SOURCE_ONLY:-0}" = "1" ]; then
+# and checksum helpers; when sourced in source-only mode, stop here so the
+# update flow does not run. The skip fires ONLY when the env var is set AND
+# this file is genuinely being sourced (BASH_SOURCE[0] is set and differs from
+# $0). Both conditions are required: a mis-detected "sourced" state would skip
+# the entire update (the documented invocation is `curl … | bash`, whose stdin
+# scripts leave BASH_SOURCE unset), and a bare `return 0` under an inherited
+# env var would hard-error in a direct execution. Only the test harness sets
+# FAMCLAW_UPDATE_SOURCE_ONLY=1; a leaked value in a real invocation is inert.
+if [ "${FAMCLAW_UPDATE_SOURCE_ONLY:-0}" = "1" ] \
+   && [ -n "${BASH_SOURCE[0]:-}" ] && [ "${BASH_SOURCE[0]}" != "$0" ]; then
     return 0
 fi
 
