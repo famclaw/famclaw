@@ -305,6 +305,20 @@ func initMCPPool(ctx context.Context, cfg *config.Config, sandboxRoot, cfgPath s
 // mcpProbeTimeout bounds a single startup responsiveness probe.
 const mcpProbeTimeout = 5 * time.Second
 
+// mcpProbeRetryDelay is the pause before one retry pass for servers that did
+// not answer the first probe. A slow-starting server (credential exchange,
+// cold init) can miss a single probe window and become healthy moments later;
+// the retry keeps transient slowness from producing ERROR alerts, so ERROR
+// means the server failed two consecutive probe passes.
+const mcpProbeRetryDelay = 2 * time.Second
+
+// mcpProber is the pool surface checkMCPResponsivenessDelay consumes.
+// *mcp.Pool satisfies it; tests inject a fake.
+type mcpProber interface {
+	ServerStates() []mcp.ServerState
+	HealthCheck(ctx context.Context, timeout time.Duration) map[string]mcp.Liveness
+}
+
 // checkMCPResponsiveness probes every started MCP server for actual
 // responsiveness at boot. Lifecycle state says a transport is attached; this
 // says whether the server answers. Servers that are configured but not
@@ -312,6 +326,14 @@ const mcpProbeTimeout = 5 * time.Second
 // "tools work". Never fatal: a non-responding server degrades that server
 // only.
 func checkMCPResponsiveness(ctx context.Context, pool *mcp.Pool) {
+	checkMCPResponsivenessDelay(ctx, pool, mcpProbeRetryDelay)
+}
+
+func checkMCPResponsivenessDelay(ctx context.Context, pool mcpProber, retryDelay time.Duration) {
+	if ctx.Err() != nil {
+		log.Printf("[mcp-health] skipping startup responsiveness check: boot context already cancelled")
+		return
+	}
 	states := pool.ServerStates()
 	started := make(map[string]bool)
 	for _, st := range states {
@@ -323,6 +345,15 @@ func checkMCPResponsiveness(ctx context.Context, pool *mcp.Pool) {
 		return
 	}
 	liveness := pool.HealthCheck(ctx, mcpProbeTimeout)
+	if anyNonResponding(liveness) {
+		select {
+		case <-time.After(retryDelay):
+			for name, second := range pool.HealthCheck(ctx, mcpProbeTimeout) {
+				liveness[name] = second
+			}
+		case <-ctx.Done():
+		}
+	}
 	for _, name := range sortedServerNames(started) {
 		live, ok := liveness[name]
 		switch {
@@ -330,10 +361,22 @@ func checkMCPResponsiveness(ctx context.Context, pool *mcp.Pool) {
 			log.Printf("ERROR [mcp-health] server %q reports started but has no transport", name)
 		case live.Responding:
 			log.Printf("[mcp-health] server %q responding (%d tools)", name, live.Tools)
+		case ctx.Err() != nil:
+			log.Printf("[mcp-health] server %q probe interrupted by shutdown: %s", name, live.Err)
 		default:
 			log.Printf("ERROR [mcp-health] server %q is running but NOT responding: %s. Its tools remain registered and calls to them will fail until the server answers again.", name, live.Err)
 		}
 	}
+}
+
+// anyNonResponding reports whether any probed server failed to answer.
+func anyNonResponding(liveness map[string]mcp.Liveness) bool {
+	for _, l := range liveness {
+		if !l.Responding {
+			return true
+		}
+	}
+	return false
 }
 
 // sortedServerNames returns the set's members in sorted order.
