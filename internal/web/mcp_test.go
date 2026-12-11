@@ -404,9 +404,12 @@ func TestMCPAddFailsClosedWithoutScanner(t *testing.T) {
 // read while it is being written: SetMCPSkipped replaces the whole slice under
 // mcpSkippedMu and handleMCP reads it through getMCPSkipped, so concurrent
 // -race runs must see no data race and every response must carry a well-formed
-// skipped list.
+// skipped list. The seed SetMCPSkipped call guarantees a non-empty list before
+// any reader runs, so readers assert against a seeded entry instead of racing
+// the nil initial state.
 func TestMCPSkipped_ConcurrentSetAndList(t *testing.T) {
 	s, _ := newMCPSignalTestServer(t)
+	s.SetMCPSkipped([]string{"server-seed"})
 
 	const goroutines = 50
 	var wg sync.WaitGroup
