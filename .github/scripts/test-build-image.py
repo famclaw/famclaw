@@ -14,8 +14,18 @@ elif n=='xz':Path(a[-1][:-3]).write_bytes(b'image')
 elif n=='losetup' and '-f' in a:print('/dev/loop-test')
 elif n=='partprobe' and case=='partprobe':sys.exit(37)
 elif n=='parted':(root/'parted').touch()
-elif n=='blockdev':print(2048 if (root/'parted').exists() and case!='no_partition_growth' else 1024)
-elif n=='e2fsck':sys.exit(int(os.environ['FS_STATUS']))
+elif n=='blockdev':
+ if case=='fsck_retry' and (root/'vanish').exists():
+  c=int((root/'blk-fails').read_text()) if (root/'blk-fails').exists() else 0;(root/'blk-fails').write_text(str(c+1))
+  if c<2:sys.exit(1)
+ elif case=='fsck_device_lost' and (root/'lost').exists():sys.exit(1)
+ print(2048 if (root/'parted').exists() and case!='no_partition_growth' else 1024)
+elif n=='e2fsck':
+ if case=='fsck_device_lost':(root/'lost').touch();sys.exit(8)
+ if case=='fsck_retry':
+  c=int((root/'fsck-calls').read_text()) if (root/'fsck-calls').exists() else 0;(root/'fsck-calls').write_text(str(c+1))
+  if c==0:(root/'vanish').touch();sys.exit(8)
+ sys.exit(int(os.environ['FS_STATUS']))
 elif n=='dumpe2fs':print('Block count: '+('invalid' if case=='invalid_fs' and (root/'resized').exists() else ('200' if (root/'resized').exists() and case!='no_fs_growth' else '100')))
 elif n=='resize2fs':(root/'resized').touch()
 elif n=='install' and case=='after_bootmount':sys.exit(37)
@@ -31,7 +41,7 @@ class BuilderMocks(unittest.TestCase):
  def run_case(self,case='ok',fs=0):
   with tempfile.TemporaryDirectory() as t:
    root=pathlib.Path(t);bin=root/'bin';bin.mkdir();mock=bin/'mock';mock.write_text(MOCK);mock.chmod(0o755)
-   for n in ['curl','sha256sum','xz','dd','losetup','partprobe','parted','blockdev','e2fsck','dumpe2fs','resize2fs','mount','umount','install','chown','sleep']:(bin/n).symlink_to(mock)
+   for n in ['curl','sha256sum','xz','dd','losetup','partprobe','parted','blockdev','e2fsck','dumpe2fs','resize2fs','mount','umount','install','chown','sleep','udevadm','lsblk','dmesg']:(bin/n).symlink_to(mock)
    fake=root/'binary';fake.write_text('synthetic');env={'PATH':str(bin)+':/usr/bin:/bin','MOCK_ROOT':str(root),'MOCK_CASE':case,'FS_STATUS':str(fs),'TMPDIR':str(root)}
    r=subprocess.run(['bash',str(BUILDER),str(fake),'arm64',str(root/'out.img'),'v0.15.0'],env=env,capture_output=True,text=True)
    events=[json.loads(x) for x in (root/'events').read_text().splitlines()];work=pathlib.Path((root/'work').read_text());self.assertEqual(work.exists(),case=='cleanup_failure','unexpected work directory state')
@@ -58,6 +68,19 @@ class BuilderMocks(unittest.TestCase):
     r,e=self.run_case(case);self.assertNotEqual(r.returncode,0);self.assertTrue(any(x[0]=='losetup' and x[1:]==['-d','/dev/loop-test'] for x in e));self.assertFalse(any(x[0]=='mount' for x in e))
  def test_invalid_filesystem_block_count_fails_closed(self):
   r,e=self.run_case('invalid_fs');self.assertNotEqual(r.returncode,0);self.assertFalse(any(x[0]=='mount' for x in e))
+ def test_transient_device_vanish_retries(self):
+  r,e=self.run_case('fsck_retry')
+  self.assertEqual(r.returncode,0,r.stderr)
+  names=[x[0] for x in e]
+  self.assertEqual(names.count('e2fsck'),2)
+  self.assertIn('vanished during e2fsck',r.stderr)
+  self.assertTrue(any(x[0]=='mount' for x in e))
+ def test_persistent_device_vanish_fails_clearly(self):
+  r,e=self.run_case('fsck_device_lost')
+  self.assertEqual(r.returncode,1)
+  self.assertIn('did not become available',r.stderr)
+  self.assertFalse(any(x[0]=='mount' for x in e))
+  self.assertTrue(any(x[0]=='losetup' and x[1:]==['-d','/dev/loop-test'] for x in e))
  def test_partition_growth_precedes_filesystem_resize(self):
   r,e=self.run_case();self.assertEqual(r.returncode,0);names=[x[0] for x in e]
   self.assertLess(names.index('parted'),names.index('e2fsck'));self.assertLess(names.index('e2fsck'),names.index('resize2fs'));self.assertLess(names.index('resize2fs'),names.index('mount'))

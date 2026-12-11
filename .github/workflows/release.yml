@@ -93,6 +93,9 @@ jobs:
     permissions:
       contents: write
     strategy:
+      # One arch failing must not cancel the other (v0.16.1 run 48668933226
+      # lost the armhf image to a cascade after the arm64 job failed).
+      fail-fast: false
       matrix:
         include:
           - arch: arm64
