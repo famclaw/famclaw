@@ -86,7 +86,8 @@ type Server struct {
 	join           *JoinHandler // child join-code flow; shares auth's limiter
 	vaultMismatch  bool         // protected by vaultMu — true once a probe finds the on-disk vault was sealed by a different machine
 	vaultMu        sync.RWMutex
-	mcpSkipped     []string       // MCP servers skipped at boot, surfaced by /api/health
+	mcpSkipped     []string // MCP servers skipped at boot, protected by mcpSkippedMu, surfaced by /api/mcp
+	mcpSkippedMu   sync.RWMutex
 	seccheckStatus SecCheckStatus // scanner availability, surfaced by /api/health
 
 	// reasoningCache is the shared gateway reasoning auto-detect cache,
@@ -478,11 +479,23 @@ func (s *Server) SetVaultMismatch(v bool) {
 	s.vaultMu.Unlock()
 }
 
-// SetMCPSkipped records the MCP servers that were skipped at boot so /api/health
-// can surface them. Operators otherwise have no way to see a misconfigured server:
-// the skip is only written to the log at startup and then lost.
+// SetMCPSkipped records the MCP servers that were skipped at boot so /api/mcp
+// can surface them. Operators otherwise have no way to see a misconfigured
+// server: the skip is only written to the log at startup and then lost. The
+// slice is replaced whole under mcpSkippedMu so concurrent readers always
+// observe a complete, immutable snapshot (mirrors vaultMismatch/vaultMu).
 func (s *Server) SetMCPSkipped(skipped []string) {
+	s.mcpSkippedMu.Lock()
 	s.mcpSkipped = skipped
+	s.mcpSkippedMu.Unlock()
+}
+
+// getMCPSkipped returns the current skip list. The stored slice is never
+// mutated in place, so sharing it after the lock is released is safe.
+func (s *Server) getMCPSkipped() []string {
+	s.mcpSkippedMu.RLock()
+	defer s.mcpSkippedMu.RUnlock()
+	return s.mcpSkipped
 }
 
 // SetSecCheckStatus records the scanner availability determined at boot so
@@ -1037,7 +1050,14 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		result = append(result, state)
 	}
 	sort.Slice(result, func(i, j int) bool { return result[i].Name < result[j].Name })
-	jsonOK(w, map[string]any{"servers": result})
+	// The boot skip list moved here from the public /api/health endpoint:
+	// it is operator-facing detail and belongs on this session-protected
+	// surface. Serialize as [] rather than null when empty.
+	skipped := s.getMCPSkipped()
+	if skipped == nil {
+		skipped = []string{}
+	}
+	jsonOK(w, map[string]any{"servers": result, "skipped": skipped})
 }
 
 func (s *Server) handleMCPAdd(w http.ResponseWriter, r *http.Request) {
@@ -1170,17 +1190,44 @@ func (s *Server) handleMCPRemove(w http.ResponseWriter, r *http.Request) {
 	jsonOK(w, response)
 }
 
+// mcpHealthSummary is the non-sensitive MCP health projection exposed on the
+// public /api/health endpoint. Field order defines the JSON key order.
+type mcpHealthSummary struct {
+	Total   int  `json:"total"`
+	Started int  `json:"started"`
+	Failed  int  `json:"failed"`
+	Pending int  `json:"pending"`
+	Healthy bool `json:"healthy"`
+}
+
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	skipped := s.mcpSkipped
-	if skipped == nil {
-		skipped = []string{}
+	// Aggregate-only MCP view: /api/health is an always-public route, so it
+	// must never expose server names, transports, command paths, error
+	// strings, child stderr tails, or the boot skip list. Those live on the
+	// session-protected /api/mcp endpoint (see handleMCP). Provider-neutral:
+	// no calendar or MCP-specific semantics are encoded here.
+	summary := mcpHealthSummary{Healthy: true}
+	if s.pool != nil {
+		states := s.pool.Health()
+		summary.Total = len(states)
+		for _, state := range states {
+			switch state.Status {
+			case "started":
+				summary.Started++
+			case "failed":
+				summary.Failed++
+			default:
+				summary.Pending++
+			}
+		}
+		summary.Healthy = summary.Failed == 0 && summary.Pending == 0
 	}
 	jsonOK(w, map[string]any{
 		"status":      "ok",
 		"version":     "1.0.0",
 		"time":        time.Now().UTC(),
 		"needs_setup": s.NeedsSetup(),
-		"mcp_skipped": skipped,
+		"mcp":         summary,
 		"seccheck":    s.seccheckStatus,
 	})
 }

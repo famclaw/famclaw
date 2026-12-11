@@ -3,6 +3,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"log"
@@ -10,6 +11,7 @@ import (
 	"os/exec"
 	"sort"
 	"sync"
+	"unicode/utf8"
 
 	"time"
 
@@ -40,6 +42,7 @@ type Client struct {
 	// OS sandboxing when kernel support is missing. This is an explicit opt-in
 	// for platforms like macOS that lack landlock/seccomp, with a loud warning.
 	AllowUnconfined bool
+	stderrCapture   *stderrCapture    // child stderr tail for diagnosis (nil for non-stdio)
 	env             map[string]string // per-skill credential env vars
 	mu              sync.Mutex
 	// startGate is retained across stop/restart generations: replacing it could
@@ -84,7 +87,7 @@ func NewTransportClient(name string, cfg config.MCPServerConfig, sandboxRoot str
 			t = "http"
 		}
 	}
-	return &Client{
+	c := &Client{
 		name:            name,
 		transportType:   t,
 		cfg:             cfg,
@@ -92,6 +95,10 @@ func NewTransportClient(name string, cfg config.MCPServerConfig, sandboxRoot str
 		Sandbox:         sandboxEnabled,
 		AllowUnconfined: allowUnconfined,
 	}
+	if t == "stdio" {
+		c.stderrCapture = stderrWriterForServer()
+	}
+	return c
 }
 
 // Start connects to the MCP server and performs the initialize handshake.
@@ -151,6 +158,12 @@ func (c *Client) start(ctx context.Context, reopen bool) error {
 
 	switch c.transportType {
 	case "stdio":
+		// A restarted generation gets a fresh stderr ring: mcp-go's stderr
+		// mirror goroutine is not synchronously joined when the transport
+		// closes, so clearing a shared ring in place would let the dying
+		// generation's late writes mix into the new tail. Swapping in a new
+		// capture orphans the previous generation's writer instead.
+		tail := c.rotateStderrCapture()
 		// Build a minimal environment: base allowlist + skill-declared vars +
 		// per-skill credentials.  Never passes os.Environ() — a skill inherits
 		// only the variables explicitly named in its allowlist (or the base set
@@ -205,6 +218,11 @@ func (c *Client) start(ctx context.Context, reopen bool) error {
 		// skipped and the subprocess is started without landlock/seccomp
 		// (operator explicitly opted out). We do NOT add WithCommandFunc,
 		// so mcp-go falls back to its default exec path.
+		// Forward the child stderr so transport-closed-during-initialize
+		// failures are diagnosable (a silently exited child previously left only
+		// "MCP initialize" in the log). Does not alter framing: stdout remains
+		// the only protocol stream.
+		opts = append(opts, transport.WithCommandStderrWriter(tail))
 		inner, err = client.NewStdioMCPClientWithOptions(c.cfg.Command, allowlist, c.cfg.Args, opts...)
 	case "http":
 		var opts []transport.StreamableHTTPCOption
@@ -305,6 +323,28 @@ func (c *Client) completeStartup(inner client.MCPClient, generation uint64, tool
 
 var errClientStopped = fmt.Errorf("MCP client stopped")
 
+// stderrTail returns the child stderr capture for a stdio transport, or nil
+// for non-stdio transports / unstarted clients. Used by Pool.ServerStates to
+// surface child-side errors when an initialize handshake fails.
+func (c *Client) stderrTail() *stderrCapture {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.stderrCapture
+}
+
+// rotateStderrCapture installs a fresh stderr ring for a restarting stdio
+// generation and returns it for the new transport's stderr writer. The
+// previous generation's writer pointer stays valid for its in-flight drain
+// goroutine, but its ring is no longer read: clearing a shared ring in place
+// would let the dying generation's late writes mix into the new tail.
+func (c *Client) rotateStderrCapture() *stderrCapture {
+	next := &stderrCapture{}
+	c.mu.Lock()
+	c.stderrCapture = next
+	c.mu.Unlock()
+	return next
+}
+
 // started reports whether a transport is currently attached.
 func (c *Client) started() bool {
 	c.mu.Lock()
@@ -372,6 +412,107 @@ func (c *Client) closeUnready(inner client.MCPClient) {
 	if owned {
 		_ = inner.Close()
 	}
+}
+
+// stderrWriterForServer returns an io.Writer that captures a stdio MCP server's
+// stderr for diagnosis. mcp-go's stdio transport drains stderr continuously
+// (default io.Discard) so a full OS pipe can never deadlock the child; the
+// transport-closed-during-initialize failure observed in Dec 2026 can leave
+// operators with only "MCP initialize" and no child-side trace. Capturing
+// here does not change transport framing. stdout remains the only protocol
+// stream; it only makes a crashed/exited child's stderr available to Pool
+// health diagnostics. The writer is concurrency-safe.
+func stderrWriterForServer() *stderrCapture {
+	return &stderrCapture{}
+}
+
+// stderrCapture keeps the tail of a child process's stderr in a bounded ring so
+// a chatty/hung child cannot grow memory without bound. The ring is a true
+// circular buffer (head index + wrap over fixed slots), so a steady-state write
+// is O(1) and never shifts entries; the evicted oldest line is overwritten in
+// place, releasing its string.
+type stderrCapture struct {
+	mu sync.Mutex
+	// ring holds maxStderrLines fixed slots, allocated lazily on first write.
+	// nil until the first line arrives so silent children pay nothing.
+	ring []string
+	// head is the index of the oldest line (next write slot once full).
+	head int
+	// count is the number of lines stored so far, capped at maxStderrLines.
+	count int
+}
+
+const (
+	// maxStderrLines bounds the ring so a chatty child cannot grow memory
+	// without bound.
+	maxStderrLines = 256
+	// maxStderrLineLen caps a single captured line so one huge line cannot
+	// dominate the tail; longer lines are truncated at a rune boundary.
+	maxStderrLineLen = 4096
+	// truncatedMarker flags a line that exceeded maxStderrLineLen, so an
+	// operator reading the tail knows it is partial rather than verbatim.
+	truncatedMarker = "…(truncated)"
+)
+
+func (w *stderrCapture) Write(p []byte) (int, error) {
+	n := len(p)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for len(p) > 0 {
+		// Scan line by line instead of Split, so a write carrying megabytes of
+		// stderr costs one pass over the caller's buffer rather than a second
+		// full copy of every line.
+		line := p
+		if i := bytes.IndexByte(line, '\n'); i >= 0 {
+			line, p = line[:i], line[i+1:]
+		} else {
+			p = nil
+		}
+		if len(line) == 0 {
+			continue
+		}
+		if len(line) > maxStderrLineLen {
+			cut := maxStderrLineLen
+			for cut > 0 && !utf8.RuneStart(line[cut]) {
+				cut--
+			}
+			// Copy into a fresh slice: line still aliases the caller's write
+			// buffer, which must not be mutated in place.
+			line = []byte(string(line[:cut]) + truncatedMarker)
+		}
+		if w.ring == nil {
+			w.ring = make([]string, maxStderrLines)
+		}
+		// Filling: store into the next free slot. Full: overwrite ring[head]
+		// in place and advance, evicting the oldest line. Either way a write
+		// is one string assignment — O(1), never a memmove of the ring.
+		if w.count < maxStderrLines {
+			w.ring[w.count] = string(line)
+			w.count++
+		} else {
+			w.ring[w.head] = string(line)
+			w.head = (w.head + 1) % maxStderrLines
+		}
+	}
+	return n, nil
+}
+
+// snapshot returns a copy of the captured stderr tail, oldest line first.
+// Concurrency-safe.
+func (w *stderrCapture) snapshot() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.count == 0 {
+		return nil
+	}
+	out := make([]string, 0, w.count)
+	if w.count < maxStderrLines {
+		return append(out, w.ring[:w.count]...)
+	}
+	// Full ring: the oldest line sits at head; copy in rotation order so the
+	// snapshot reads chronologically.
+	out = append(out, w.ring[w.head:]...)
+	return append(out, w.ring[:w.head]...)
 }
 
 // detach atomically prevents further use of this transport; Close may block.
