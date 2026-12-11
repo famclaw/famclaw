@@ -176,7 +176,10 @@ done
 echo "→ Checking root filesystem…"
 fsck_status=8
 for round in $(seq 1 "$DEVICE_RETRIES"); do
-  wait_for_device "$ROOT_PART" "Root partition"
+  wait_for_device "$ROOT_PART" "Root partition" || {
+    echo "ERROR: $ROOT_PART unavailable for e2fsck retry (round $round/$DEVICE_RETRIES); aborting" >&2
+    exit 1
+  }
   if e2fsck -f -p "$ROOT_PART"; then
     fsck_status=0
     break
@@ -195,7 +198,10 @@ old_blocks=$(dumpe2fs -h "$ROOT_PART" 2>/dev/null | awk '/^Block count:/ {print 
 echo "→ Growing root filesystem…"
 resize_status=1
 for round in $(seq 1 "$DEVICE_RETRIES"); do
-  wait_for_device "$ROOT_PART" "Root partition"
+  wait_for_device "$ROOT_PART" "Root partition" || {
+    echo "ERROR: $ROOT_PART unavailable for resize2fs retry (round $round/$DEVICE_RETRIES); aborting" >&2
+    exit 1
+  }
   if resize2fs "$ROOT_PART"; then
     resize_status=0
     break

@@ -18,13 +18,14 @@ elif n=='blockdev':
  if case=='fsck_retry' and (root/'vanish').exists():
   c=int((root/'blk-fails').read_text()) if (root/'blk-fails').exists() else 0;(root/'blk-fails').write_text(str(c+1))
   if c<2:sys.exit(1)
- elif case=='fsck_device_lost' and (root/'lost').exists():sys.exit(1)
+ elif case in ('fsck_device_lost','resize_never') and (root/'lost').exists():sys.exit(1)
  elif case=='baseline_lost':
   c=int((root/'blk-calls').read_text()) if (root/'blk-calls').exists() else 0;(root/'blk-calls').write_text(str(c+1))
   if c>=1:sys.exit(1)
  print(2048 if (root/'parted').exists() and case!='no_partition_growth' else 1024)
 elif n=='e2fsck':
  if case=='fsck_device_lost':(root/'lost').touch();sys.exit(8)
+ if case=='resize_never':(root/'lost').touch()
  if case=='fsck_retry':
   c=int((root/'fsck-calls').read_text()) if (root/'fsck-calls').exists() else 0;(root/'fsck-calls').write_text(str(c+1))
   if c==0:(root/'vanish').touch();sys.exit(8)
@@ -103,6 +104,13 @@ class BuilderMocks(unittest.TestCase):
   r,e=self.run_case('fsck_device_lost')
   self.assertEqual(r.returncode,1)
   self.assertIn('did not become available',r.stderr)
+  self.assertIn('unavailable for e2fsck retry',r.stderr)
+  self.assertFalse(any(x[0]=='mount' for x in e))
+  self.assertTrue(any(x[0]=='losetup' and x[1:]==['-d','/dev/loop-test'] for x in e))
+ def test_resize_wait_failure_is_explicit(self):
+  r,e=self.run_case('resize_never')
+  self.assertEqual(r.returncode,1)
+  self.assertIn('unavailable for resize2fs retry',r.stderr)
   self.assertFalse(any(x[0]=='mount' for x in e))
   self.assertTrue(any(x[0]=='losetup' and x[1:]==['-d','/dev/loop-test'] for x in e))
  def test_baseline_size_read_fails_closed(self):
