@@ -69,7 +69,7 @@ func TestRequestApprovalDeliveryStatus(t *testing.T) {
 
 			lifetime, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			s := NewServer(lifetime, cfg, "", db, nil, nil, ids, nil, nil, notifier, nil, nil, nil)
+			s := NewServer(lifetime, cfg, "", db, nil, nil, ids, nil, nil, notifier, nil, nil)
 
 			user := &cfg.Users[1]
 			ctx := context.Background()
@@ -161,7 +161,7 @@ func TestRequestApprovalRepeatRecoversMissedNotification(t *testing.T) {
 
 	lifetime, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	s := NewServer(lifetime, cfg, "", db, nil, nil, ids, nil, nil, notifier, nil, nil, nil)
+	s := NewServer(lifetime, cfg, "", db, nil, nil, ids, nil, nil, notifier, nil, nil)
 	user := &cfg.Users[1]
 	ctx := context.Background()
 
@@ -232,7 +232,7 @@ func TestRequestApprovalStorageFailure(t *testing.T) {
 
 	lifetime, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	s := NewServer(lifetime, cfg, "", db, nil, nil, ids, nil, nil, notifier, nil, nil, nil)
+	s := NewServer(lifetime, cfg, "", db, nil, nil, ids, nil, nil, notifier, nil, nil)
 
 	user := &cfg.Users[1]
 	// Use a cancelled context to force the DB upsert to fail.

@@ -63,20 +63,23 @@ type Response struct {
 
 // Agent handles a single user's conversation with policy enforcement.
 type Agent struct {
-	user         *config.UserConfig
-	cfg          *config.Config
-	llmClient    llm.Chatter
-	evaluator    *policy.Evaluator
-	classifier   *classifier.Classifier
-	db           *store.DB
-	pool         *mcp.Pool
-	skills       []*skillbridge.Skill
-	quarantine   *skillbridge.Quarantine
-	scanner      skillbridge.Scanner
-	scheduler    *subagent.Scheduler
-	builtinTools []agentcore.Tool // tools to inject onto every Turn
-	convID       string
-	auditGateway string // construction-time gateway for audit-log context; the per-message authority for SaveMessage is msgContext.Gateway (see gatewayForSave)
+	user       *config.UserConfig
+	cfg        *config.Config
+	llmClient  llm.Chatter
+	evaluator  *policy.Evaluator
+	classifier *classifier.Classifier
+	db         *store.DB
+	pool       *mcp.Pool
+	// skillResolver re-reads the skill inventory per message so runtime
+	// mutations (install/enable/disable) are never served from a stale
+	// startup snapshot. Nil means no skills.
+	skillResolver func() []*skillbridge.Skill
+	quarantine    *skillbridge.Quarantine
+	scanner       skillbridge.Scanner
+	scheduler     *subagent.Scheduler
+	builtinTools  []agentcore.Tool // tools to inject onto every Turn
+	convID        string
+	auditGateway  string // construction-time gateway for audit-log context; the per-message authority for SaveMessage is msgContext.Gateway (see gatewayForSave)
 
 	// familyState is the always-injected family-state store used at
 	// prompt-build time. Phase 3.3 — nil disables family-state injection
@@ -186,8 +189,11 @@ const voiceUnavailableMsg = gateway.VoiceUnavailableMsg
 // safe to leave nil — the Agent degrades gracefully (no MCP tools,
 // no skills, no scanning, no subagents).
 type AgentDeps struct {
-	Pool               *mcp.Pool
-	Skills             []*skillbridge.Skill
+	Pool *mcp.Pool
+	// Skills is a resolver re-invoked per message: it re-reads the skill
+	// inventory from disk so runtime mutations (install/enable/disable) are
+	// reflected without a restart. Nil means no skills.
+	Skills             func() []*skillbridge.Skill
 	Quarantine         *skillbridge.Quarantine
 	Scanner            skillbridge.Scanner
 	Scheduler          *subagent.Scheduler
@@ -305,7 +311,7 @@ func NewAgent(user *config.UserConfig, cfg *config.Config, llmClient llm.Chatter
 		classifier:              clf,
 		db:                      db,
 		pool:                    deps.Pool,
-		skills:                  deps.Skills,
+		skillResolver:           deps.Skills,
 		quarantine:              deps.Quarantine,
 		scanner:                 deps.Scanner,
 		scheduler:               deps.Scheduler,
@@ -2356,6 +2362,15 @@ func (a *Agent) buildMessages(ctx context.Context, history []*store.Message, cur
 		allBuiltinNames = append(allBuiltinNames, strings.TrimPrefix(t.Name, "builtin__"))
 	}
 
+	// Resolve the skill inventory fresh for THIS message: runtime
+	// `skill install|enable|disable` mutations only touch disk, so a
+	// construction-time snapshot would advertise a stale inventory until
+	// restart (FAC-42).
+	var skills []*skillbridge.Skill
+	if a.skillResolver != nil {
+		skills = a.skillResolver()
+	}
+
 	var systemPrompt string
 	if a.cfg.LLM.SystemPrompt != "" {
 		// Operator override — start from the custom prompt, then always
@@ -2380,10 +2395,10 @@ func (a *Agent) buildMessages(ctx context.Context, history []*store.Message, cur
 		} else {
 			systemPrompt += "\n\n" + prompt.BehavioralRules()
 		}
-		if len(a.skills) > 0 {
+		if len(skills) > 0 {
 			// When evaluator is available, use the policy-checked version
 			if a.evaluator != nil {
-				sp, err := skillbridge.LoadForPromptChecked(ctx, a.skills,
+				sp, err := skillbridge.LoadForPromptChecked(ctx, skills,
 					&skillPromptAdapter{eval: a.evaluator}, a.user.Role)
 				if err != nil {
 					// Treat evaluator failure as empty skills (fail open on loader error to avoid
@@ -2394,7 +2409,7 @@ func (a *Agent) buildMessages(ctx context.Context, history []*store.Message, cur
 					systemPrompt += "\n\n" + sp
 				}
 			} else {
-				if sp := skillbridge.LoadForPrompt(a.skills); sp != "" {
+				if sp := skillbridge.LoadForPrompt(skills); sp != "" {
 					systemPrompt += "\n\n" + sp
 				}
 			}
@@ -2410,8 +2425,8 @@ func (a *Agent) buildMessages(ctx context.Context, history []*store.Message, cur
 		}
 	} else {
 		// Default — use the structured PromptBuilder.
-		skillNames := make([]string, 0, len(a.skills))
-		for _, sk := range a.skills {
+		skillNames := make([]string, 0, len(skills))
+		for _, sk := range skills {
 			if sk != nil {
 				skillNames = append(skillNames, sk.Name)
 			}
