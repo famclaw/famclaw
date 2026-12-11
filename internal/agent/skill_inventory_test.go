@@ -58,16 +58,15 @@ func inventoryTestAgent(t *testing.T, db *store.DB, user *config.UserConfig, moc
 	return a
 }
 
-// TestSkillInventoryReflectsRuntimeMutations is the offline FAC-42 repro: the
-// 2026-11-29 butler incident answered "what skills do you have?" from an
-// inventory frozen before the runtime installs existed. Production wiring
-// snapshotted the enabled list ONCE at startup and froze it into the chat
-// closure / web agent; runtime `skill install|enable|disable` mutations only
-// touch disk, so the prompt inventory diverged from the registry until
-// restart. The invariant pinned here: the skill inventory presented in the
-// system prompt is resolved fresh from the registry per message, so a skill
-// installed, disabled, or re-enabled at runtime is reflected on the very next
-// turn.
+// TestSkillInventoryReflectsRuntimeMutations is the offline FAC-42 repro:
+// answering "what skills do you have?" from an inventory frozen before the
+// runtime installs existed. Production wiring snapshotted the enabled list
+// ONCE at startup and froze it into the chat closure / web agent; runtime
+// `skill install|enable|disable` mutations only touch disk, so the prompt
+// inventory diverged from the registry until restart. The invariant pinned
+// here: the skill inventory presented in the system prompt is resolved fresh
+// from the registry per message, so a skill installed, disabled, or
+// re-enabled at runtime is reflected on the very next turn.
 func TestSkillInventoryReflectsRuntimeMutations(t *testing.T) {
 	tests := []struct {
 		name          string
