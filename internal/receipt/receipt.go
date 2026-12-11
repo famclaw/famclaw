@@ -127,10 +127,12 @@ func HasReceipt(ctx context.Context, store Store, userName, convID, toolName str
 }
 
 // UnverifiedResultNote is the language-neutral provenance disclosure used by
-// the outbound claim gate. It is prepended to a final answer when the turn
+// the outbound claim gate. Both consumers prepend it ahead of the final
+// answer (the parent tool loop and the subagent narration), so it points at
+// the unverified result described BELOW the note. It is applied when the turn
 // requested at least one tool interaction but none completed with a real
 // tool_ok receipt, so a result-bearing claim cannot pass unflagged.
-const UnverifiedResultNote = "No tool call completed successfully this turn, so any result described above was not actually obtained and is unverified."
+const UnverifiedResultNote = "No tool call completed successfully this turn, so any result described below was not actually obtained and is unverified."
 
 // ClaimLedger tracks, within a single turn, which tool interactions actually
 // completed with a real tool_ok receipt. It backs the outbound provenance

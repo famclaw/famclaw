@@ -375,3 +375,62 @@ func TestHostDeniedError_SuspiciousAndPolicyReasons(t *testing.T) {
 		t.Errorf("legacy (empty reason) message must keep the allowlist wording: %q", legacy.Error())
 	}
 }
+
+// TestHostNotAllowedError_ReasonClassesDistinguishable pins the acceptance
+// requirement that each denial reason class is distinguishable from the
+// user-visible message: the baseline block must not read
+// identically to the parent-denylist block, and neither may leak list
+// contents or config paths (design §3.3).
+func TestHostNotAllowedError_ReasonClassesDistinguishable(t *testing.T) {
+	const host = "alibaba.com"
+	for _, tc := range []struct {
+		name   string
+		reason string
+		want   []string
+		forbid []string
+	}{
+		{
+			name:   "allowlist class names itself",
+			reason: "",
+			want:   []string{host, "url_allowlist", "configuration", "not by a network failure", "parent"},
+			forbid: []string{"kid-safe baseline", "url_denylist"},
+		},
+		{
+			name:   "denylist class is parent-policy wording",
+			reason: "denylist",
+			want:   []string{host, "not available", "web policy", "not by a network failure", "parent"},
+			forbid: []string{"url_denylist", "block list", "url_allowlist", "kid-safe baseline"},
+		},
+		{
+			name:   "baseline class names the built-in baseline",
+			reason: "baseline",
+			want:   []string{host, "not available", "kid-safe baseline", "web policy", "not by a network failure", "parent"},
+			forbid: []string{"url_denylist", "block list", "url_allowlist"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := NewHostDeniedError(host, tc.reason)
+			msg := err.Error()
+			for _, w := range tc.want {
+				if !strings.Contains(msg, w) {
+					t.Errorf("message missing %q: %q", w, msg)
+				}
+			}
+			for _, leak := range tc.forbid {
+				if strings.Contains(msg, leak) {
+					t.Errorf("message leaks %q: %q", leak, msg)
+				}
+			}
+		})
+	}
+
+	// Pairwise distinct: the three config-block classes must never read
+	// identically, or a family member cannot tell which mechanism blocked.
+	msgs := map[string]string{}
+	for _, reason := range []string{"", "denylist", "baseline"} {
+		msgs[reason] = NewHostDeniedError(host, reason).Error()
+	}
+	if msgs[""] == msgs["denylist"] || msgs["denylist"] == msgs["baseline"] || msgs[""] == msgs["baseline"] {
+		t.Errorf("config-block reason classes must be pairwise distinguishable: %v", msgs)
+	}
+}

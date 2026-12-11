@@ -62,11 +62,19 @@ type gatewaySettingsView struct {
 // webFetchSettingsView carries the web_fetch URL policy, allowlist, and
 // denylist. The denylist + bundled baseline are the kid-safe default (W2);
 // the allowlist is the back-compat parent-maintained mode.
+//
+// URLPolicyResolved is the EFFECTIVE mode after the legacy derivation
+// (config.WebFetchConfig.ResolvedURLPolicy): an unset url_policy with a
+// non-empty url_allowlist resolves to "allowlist". Exposing it keeps the
+// invisible derivation visible — an empty url_policy alone reads as "no
+// policy / everything allowed", which fueled the alibaba.com false-block
+// report (task b60e89dd: incident-time config was derived allowlist mode).
 type webFetchSettingsView struct {
-	Enabled      bool     `json:"enabled"`
-	URLPolicy    string   `json:"url_policy,omitempty"`
-	URLAllowlist []string `json:"url_allowlist"`
-	URLDenylist  []string `json:"url_denylist"`
+	Enabled           bool     `json:"enabled"`
+	URLPolicy         string   `json:"url_policy,omitempty"`
+	URLPolicyResolved string   `json:"url_policy_resolved"`
+	URLAllowlist      []string `json:"url_allowlist"`
+	URLDenylist       []string `json:"url_denylist"`
 }
 
 // handleSettings handles GET (read config) and POST (update config).
@@ -142,6 +150,8 @@ func (s *Server) handleSettingsGet(w http.ResponseWriter, r *http.Request) {
 	// WebFetch settings
 	view.WebFetch.Enabled = s.cfg.Tools.WebFetch.Enabled
 	view.WebFetch.URLPolicy = s.cfg.Tools.WebFetch.URLPolicy
+	// The effective mode (after the legacy derivation) — see the field doc.
+	view.WebFetch.URLPolicyResolved = s.cfg.Tools.WebFetch.ResolvedURLPolicy()
 	// Copy the allowlist so the view is stable against concurrent writes
 	view.WebFetch.URLAllowlist = make([]string, len(s.cfg.Tools.WebFetch.URLAllowlist))
 	copy(view.WebFetch.URLAllowlist, s.cfg.Tools.WebFetch.URLAllowlist)
