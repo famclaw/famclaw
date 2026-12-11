@@ -218,6 +218,48 @@ func TestWebChatConversationIDStability(t *testing.T) {
 	}
 }
 
+// TestWebChatIdleGapOnOpenSocket verifies the idle-gap rule applies WITHIN
+// one long-lived socket, exactly as the gateway router applies it per
+// inbound message: a tab left open across ConversationIdleTimeout must not
+// keep appending to the conversation minted at connect time.
+func TestWebChatIdleGapOnOpenSocket(t *testing.T) {
+	ts, deps := newJoinSecurityServer(t, "")
+	ctx := context.Background()
+
+	conn := wsChatConnect(t, ts, deps, "emma")
+	defer conn.Close()
+
+	wsChatSend(t, conn, "before the idle boundary")
+	convID1 := waitForUserMessage(t, deps, "emma", "before the idle boundary")
+	if convID1 == "" {
+		t.Fatal("first message produced no conversation ID")
+	}
+
+	// Cross a second boundary AND push the stored message past the 6h idle
+	// window, then send again on the SAME socket.
+	time.Sleep(1100 * time.Millisecond)
+	if _, err := deps.db.SQL().ExecContext(ctx,
+		`UPDATE messages SET created_at = datetime('now', '-7 hours') WHERE role = 'user'`); err != nil {
+		t.Fatalf("backdate: %v", err)
+	}
+
+	wsChatSend(t, conn, "after the idle boundary")
+	convID2 := waitForUserMessage(t, deps, "emma", "after the idle boundary")
+
+	if convID2 == convID1 {
+		t.Fatalf("open socket appended to the stale conversation %q across the idle boundary — the idle-gap rule must be recomputed per inbound frame", convID1)
+	}
+	hist, err := deps.db.GetConversationHistory(convID1, 20)
+	if err != nil {
+		t.Fatalf("GetConversationHistory: %v", err)
+	}
+	for _, m := range hist {
+		if m.Role == "user" && m.Content == "after the idle boundary" {
+			t.Fatalf("post-gap message leaked into the stale conversation %q", convID1)
+		}
+	}
+}
+
 // TestWebChatConversationPerUserIsolation verifies that two web users'
 // chat conversations stay separate: olivia's messages must not land in
 // emma's conversation (and vice versa).

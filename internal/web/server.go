@@ -574,20 +574,25 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 
 	log.Printf("[ws] %s connected", userCfg.DisplayName)
 
-	// Compute the conversation ID once per WebSocket connection using the
-	// same idle-gap rule the gateway router applies (reuse the stored ID
-	// while the gap since the user's last message is under
-	// ConversationIdleTimeout; otherwise mint a fresh one). Without this,
-	// every reconnect (page refresh, new tab, dropped socket) would fork a
-	// new conversation: the model would lose its history and any
-	// cross-turn mutation receipts keyed on the conversation would stop
-	// matching, allowing a replayed mutation. A DB error must not block
-	// the user: log it and treat as a cold start, exactly like the router.
-	lastConvID, lastMsg, hasLast, convErr := s.db.LastMessage(r.Context(), adjustedUser.Name)
-	if convErr != nil {
-		log.Printf("[ws] %s: LastMessage error: %v — treating as cold start", adjustedUser.Name, convErr)
+	// Compute the conversation ID with the same idle-gap rule the gateway
+	// router applies per inbound message (reuse the stored ID while the
+	// gap since the user's last message is under ConversationIdleTimeout;
+	// otherwise mint a fresh one). Without this, every reconnect (page
+	// refresh, new tab, dropped socket) would fork a new conversation:
+	// the model would lose its history and any cross-turn mutation
+	// receipts keyed on the conversation would stop matching, allowing a
+	// replayed mutation. A DB error must not block the user: log it and
+	// treat as a cold start, exactly like the router. Recomputed per
+	// inbound frame so a long-lived socket that crosses the idle boundary
+	// starts a new conversation instead of appending to a stale one.
+	conversationIDFor := func(name string) string {
+		lastConvID, lastMsg, hasLast, err := s.db.LastMessage(r.Context(), name)
+		if err != nil {
+			log.Printf("[ws] %s: LastMessage error: %v — treating as cold start", name, err)
+		}
+		return store.ConversationID(name, lastMsg, hasLast, lastConvID, time.Now().UTC())
 	}
-	convID := store.ConversationID(adjustedUser.Name, lastMsg, hasLast, lastConvID, time.Now().UTC())
+	convID := conversationIDFor(adjustedUser.Name)
 
 	var llmClient llm.Chatter
 	switch s.cfg.LLM.Provider {
@@ -637,14 +642,20 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		currentRole, currentAgeGroup := current.Role, current.AgeGroup
-		if currentRole != lastRole || currentAgeGroup != lastAgeGroup {
-			// Recreate agent with the new effective role/ageGroup.
-			// `current` is the fully resolved config (resolveUserRole is the
-			// single source of truth), so all fields are preserved.
+		// Recompute the conversation ID per inbound frame, matching the
+		// gateway router's per-message semantics: a socket left open
+		// across the idle boundary must start a new conversation, not
+		// append to the one minted at connect time.
+		nextConvID := conversationIDFor(current.Name)
+		if currentRole != lastRole || currentAgeGroup != lastAgeGroup || nextConvID != convID {
+			// Recreate agent with the new effective role/ageGroup and
+			// conversation. `current` is the fully resolved config
+			// (resolveUserRole is the single source of truth), so all
+			// fields are preserved.
 			a, err = agent.NewAgent(current, s.cfg, llmClient, s.evaluator, s.clf, s.db, agent.AgentDeps{
 				Skills:                  s.skillRegistry.VisibleForRole(current.Role, s.skills),
 				Pool:                    s.pool,
-				MsgContext:              gateway.MsgContext{Gateway: "web", ExternalID: current.Name, ConvID: convID},
+				MsgContext:              gateway.MsgContext{Gateway: "web", ExternalID: current.Name, ConvID: nextConvID},
 				ReasoningCache:          s.reasoningCache,
 				OnNewSuspiciousApproval: s.notifySuspiciousApproval,
 				LifetimeCtx:             s.lifetimeCtx,
@@ -656,6 +667,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			lastAgeGroup = currentAgeGroup
+			convID = nextConvID
 		}
 
 		switch msg.Type {
