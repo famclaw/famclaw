@@ -291,10 +291,111 @@ func initMCPPool(ctx context.Context, cfg *config.Config, sandboxRoot, cfgPath s
 		tools := pool.ListTools()
 		log.Printf("MCP: %d servers configured, %d tools available", len(cfg.Skills.MCPServers), len(tools))
 
+		// Startup health check: a started process is not proof of a
+		// responding server. Probe each started server with a protocol
+		// round trip and log, per server, whether it is actually answering.
+		checkMCPResponsiveness(ctx, pool)
+
 		// Tool-count regression alert: compare failed-server set to last boot.
 		checkMCPBootRegression(pool, cfg, cfgPath)
 	}
 	return pool, skippedMCPs, nil
+}
+
+// mcpProbeTimeout bounds a single startup responsiveness probe.
+const mcpProbeTimeout = 5 * time.Second
+
+// mcpProbeRetryDelay is the pause before one retry pass for servers that did
+// not answer the first probe. A slow-starting server (credential exchange,
+// cold init) can miss a single probe window and become healthy moments later;
+// the retry keeps transient slowness from producing ERROR alerts, so ERROR
+// means the server failed two consecutive probe passes.
+const mcpProbeRetryDelay = 2 * time.Second
+
+// mcpProber is the pool surface checkMCPResponsivenessDelay consumes.
+// *mcp.Pool satisfies it; tests inject a fake.
+type mcpProber interface {
+	ServerStates() []mcp.ServerState
+	HealthCheck(ctx context.Context, timeout time.Duration) map[string]mcp.Liveness
+}
+
+// checkMCPResponsiveness probes every started MCP server for actual
+// responsiveness at boot. Lifecycle state says a transport is attached; this
+// says whether the server answers. Servers that are configured but not
+// answering are logged as ERROR so an operator does not read "started" as
+// "tools work". Never fatal: a non-responding server degrades that server
+// only.
+func checkMCPResponsiveness(ctx context.Context, pool *mcp.Pool) {
+	checkMCPResponsivenessDelay(ctx, pool, mcpProbeRetryDelay)
+}
+
+func checkMCPResponsivenessDelay(ctx context.Context, pool mcpProber, retryDelay time.Duration) {
+	if ctx.Err() != nil {
+		log.Printf("[mcp-health] skipping startup responsiveness check: boot context already cancelled")
+		return
+	}
+	states := pool.ServerStates()
+	started := make(map[string]bool)
+	for _, st := range states {
+		if st.Status == mcp.StatusStarted {
+			started[st.Name] = true
+		}
+	}
+	if len(started) == 0 {
+		return
+	}
+	liveness := pool.HealthCheck(ctx, mcpProbeTimeout)
+	if anyNonResponding(liveness) {
+		select {
+		case <-time.After(retryDelay):
+			second := pool.HealthCheck(ctx, mcpProbeTimeout)
+			// Merge only first-pass failures: a retry must never downgrade a
+			// truthful success into an ERROR, and a server omitted from the
+			// second pass keeps its first-pass result.
+			for name, first := range liveness {
+				if first.Responding {
+					continue
+				}
+				if s, ok := second[name]; ok {
+					liveness[name] = s
+				}
+			}
+		case <-ctx.Done():
+		}
+	}
+	for _, name := range sortedServerNames(started) {
+		live, ok := liveness[name]
+		switch {
+		case !ok:
+			log.Printf("ERROR [mcp-health] server %q reports started but has no transport", name)
+		case live.Responding:
+			log.Printf("[mcp-health] server %q responding (%d tools)", name, live.Tools)
+		case ctx.Err() != nil:
+			log.Printf("[mcp-health] server %q probe interrupted by shutdown: %s", name, live.Err)
+		default:
+			log.Printf("ERROR [mcp-health] server %q is running but NOT responding: %s. Its tools remain registered and calls to them will fail until the server answers again.", name, live.Err)
+		}
+	}
+}
+
+// anyNonResponding reports whether any probed server failed to answer.
+func anyNonResponding(liveness map[string]mcp.Liveness) bool {
+	for _, l := range liveness {
+		if !l.Responding {
+			return true
+		}
+	}
+	return false
+}
+
+// sortedServerNames returns the set's members in sorted order.
+func sortedServerNames(set map[string]bool) []string {
+	names := make([]string, 0, len(set))
+	for name := range set {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
 }
 
 // mcpBootState is the persisted "last good" MCP boot state used for
@@ -313,11 +414,19 @@ func mcpBootStatePath(cfgPath string) string {
 // checkMCPBootRegression compares the current set of failed MCP servers
 // against the last persisted boot state. If the failure count increased,
 // it logs an ERROR with a clear operator-facing message.
+//
+// The persisted set tracks transport-lifecycle failures only: servers whose
+// process or transport could not start. Servers that start but do not answer
+// are reported per boot by checkMCPResponsiveness and are deliberately not
+// persisted here. Responsiveness is a point-in-time observation; folding it
+// into the cross-boot baseline would conflate two failure modes and make the
+// regression alert (which points at commands, PATH, and env declarations)
+// misleading for a hung server.
 func checkMCPBootRegression(pool *mcp.Pool, cfg *config.Config, cfgPath string) {
 	states := pool.ServerStates()
 	failed := make([]string, 0, len(states))
 	for _, s := range states {
-		if s.Status == "failed" {
+		if s.Status == mcp.StatusFailed {
 			failed = append(failed, s.Name)
 		}
 	}

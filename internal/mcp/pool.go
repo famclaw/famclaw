@@ -489,6 +489,14 @@ func (p *Pool) refreshToolAliases() {
 	}
 }
 
+// Server lifecycle status values reported by ServerStates. Consumers compare
+// against these constants so status strings cannot drift between packages.
+const (
+	StatusPending = "pending"
+	StatusStarted = "started"
+	StatusFailed  = "failed"
+)
+
 // ServerState describes the connection state for a configured server.
 type ServerState struct {
 	Name      string   `json:"name"`
@@ -537,18 +545,18 @@ func (p *Pool) serverStates(withStderr bool) []ServerState {
 			continue
 		}
 		c := mc.snapshotClient()
-		state := ServerState{Name: name, Transport: c.transportType, Status: "pending", Tools: len(c.Tools())}
+		state := ServerState{Name: name, Transport: c.transportType, Status: StatusPending, Tools: len(c.Tools())}
 		if withStderr {
 			if cap := c.stderrTail(); cap != nil {
 				state.Stderr = cap.snapshot()
 			}
 		}
 		if c.started() {
-			state.Status = "started"
+			state.Status = StatusStarted
 		} else {
 			mc.stateMu.Lock()
 			if mc.lastError != nil {
-				state.Status = "failed"
+				state.Status = StatusFailed
 				if withStderr {
 					state.Error = mc.lastError.Error()
 				}
@@ -559,6 +567,108 @@ func (p *Pool) serverStates(withStderr bool) []ServerState {
 	}
 	sort.Slice(states, func(i, j int) bool { return states[i].Name < states[j].Name })
 	return states
+}
+
+// HealthCheck probes every started MCP server for ACTUAL responsiveness and
+// returns the results keyed by server name. "Started" only means a transport
+// is attached; a server can be running and still not answer a protocol
+// round trip (misconfigured credentials, dead upstream, hung child). This
+// probe answers the question that matters for truthful tool-access claims:
+// is the server answering right now?
+//
+// timeout bounds each probe; a non-positive timeout uses the default of 5s.
+// Probes run concurrently, so a hung server costs one timeout, not one per
+// server. HealthCheck additionally caps its own wall-clock time at timeout
+// plus a small grace margin, so a transport whose Ping ignores context
+// cancellation cannot hang boot indefinitely; servers unfinished when the cap
+// fires get a clear timeout status. Probe results never mutate cached tools
+// or retire a transport.
+//
+// A transport that ignores cancellation leaves its probe goroutine blocked in
+// Probe until that call returns or the process exits; this is an accepted
+// tradeoff of keeping HealthCheck non-destructive, and callers must treat
+// HealthCheck as a single boot-time check, not a repeatedly invoked probe.
+func (p *Pool) HealthCheck(ctx context.Context, timeout time.Duration) map[string]Liveness {
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	p.mu.RLock()
+	clients := make([]*Client, 0, len(p.clients))
+	for name, mc := range p.clients {
+		if mc == nil || mc.name != name {
+			continue
+		}
+		c := mc.snapshotClient()
+		if !c.started() {
+			continue
+		}
+		clients = append(clients, c)
+	}
+	p.mu.RUnlock()
+
+	out := make(map[string]Liveness, len(clients))
+	if len(clients) == 0 {
+		return out
+	}
+
+	type probeResult struct {
+		idx int
+		l   Liveness
+	}
+	// Buffered so a probe that ignores ctx cancellation can never block the
+	// fan-out goroutine or race a later read of the results.
+	results := make(chan probeResult, len(clients))
+	done := make(chan struct{})
+	go func() {
+		var wg sync.WaitGroup
+		for i, c := range clients {
+			wg.Add(1)
+			go func(i int, c *Client) {
+				defer wg.Done()
+				results <- probeResult{idx: i, l: c.Probe(ctx, timeout)}
+			}(i, c)
+		}
+		wg.Wait()
+		close(done)
+	}()
+
+	grace := timeout / 10
+	if grace < 50*time.Millisecond {
+		grace = 50 * time.Millisecond
+	}
+	reason := "done"
+	select {
+	case <-done:
+	case <-ctx.Done():
+		reason = "cancelled"
+	case <-time.After(timeout + grace):
+		reason = "deadline"
+	}
+
+collect:
+	for {
+		select {
+		case r := <-results:
+			out[clients[r.idx].name] = r.l
+		default:
+			break collect
+		}
+	}
+	if reason == "done" {
+		return out
+	}
+	for _, c := range clients {
+		if _, ok := out[c.name]; ok {
+			continue
+		}
+		switch reason {
+		case "cancelled":
+			out[c.name] = Liveness{Tools: len(c.Tools()), Err: fmt.Sprintf("probe cancelled: %v", ctx.Err())}
+		case "deadline":
+			out[c.name] = Liveness{Tools: len(c.Tools()), Err: fmt.Sprintf("probe timed out after %s: transport ignored context cancellation", timeout)}
+		}
+	}
+	return out
 }
 
 // sliceEqual compares two slices for equality.
