@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/famclaw/famclaw/internal/gateway"
 	"github.com/famclaw/famclaw/internal/store"
 )
 
@@ -69,6 +70,13 @@ func (m *mockScheduleStore) ClaimAndFireOccurrence(ctx context.Context, s *store
 	if m.claimErr != nil {
 		return m.claimErr
 	}
+	// Mirror the real store's UNIQUE(schedule_id, occurrence_at) guard: a
+	// repeated claim of the same instant reports ErrOccurrenceExists.
+	for _, c := range m.claimed {
+		if c.scheduleID == s.ID && c.at.Equal(occurrenceAt) {
+			return store.ErrOccurrenceExists
+		}
+	}
 	m.claimed = append(m.claimed, claimedOccurrence{scheduleID: s.ID, at: occurrenceAt})
 	if m.db != nil {
 		// Mirror the real store: the reminder row's delivery target comes
@@ -122,11 +130,11 @@ func schedTime(t *testing.T, s string) time.Time {
 	return ts
 }
 
-func newScheduleTestScheduler(t *testing.T, mss *mockScheduleStore, ms *mockSender, now time.Time) *Scheduler {
+func newScheduleTestScheduler(t *testing.T, mss *mockScheduleStore, sender gateway.Sender, now time.Time) *Scheduler {
 	t.Helper()
 	db := newMockDB()
 	dispatcher := NewDispatcher()
-	dispatcher.RegisterSender("telegram", ms)
+	dispatcher.RegisterSender("telegram", sender)
 	s := NewScheduler(db, dispatcher, time.Hour)
 	s.SetClock(func() time.Time { return now })
 	if mss != nil {
@@ -389,5 +397,56 @@ func TestElapsedOccurrences(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestProcessSchedulesFailedDeliveryRecordsUndelivered is the P1-E honest-
+// reporting guarantee: a fired occurrence whose delivery fails permanently is
+// never silently dropped — the SAME hardened one-shot path records the
+// content in the undelivered store after the bounded retry budget, so the
+// ledger never claims more than actually happened.
+func TestProcessSchedulesFailedDeliveryRecordsUndelivered(t *testing.T) {
+	now := schedTime(t, "2026-12-11T12:00:00Z")
+	sch := &store.Schedule{
+		ID: 1, OwnerUser: "julia", Timezone: "UTC",
+		Recurrence: "FREQ=DAILY;DTSTART=20261211T120000",
+		Message:    "water the plants",
+		Gateway:    "telegram",
+		ExternalID: "dead-chat",
+		NextFireAt: now,
+	}
+	fl := &failSender{}
+	mss := &mockScheduleStore{due: []*store.Schedule{sch}}
+	s := newScheduleTestScheduler(t, mss, fl, now)
+	us := &mockUndelivered{}
+	s.SetUndeliveredStore(us)
+
+	ctx := context.Background()
+	// Drive ticks as the 30s ticker would until the bounded retry budget
+	// gives up (or a sane bound elapses — never loop forever).
+	rounds := 0
+	for len(us.get()) == 0 && rounds < MaxDeliveryAttempts+2 {
+		s.processDue(ctx)
+		rounds++
+	}
+
+	recs := us.get()
+	if len(recs) != 1 {
+		t.Fatalf("undelivered records = %d, want 1 (rounds=%d)", len(recs), rounds)
+	}
+	if recs[0].Message != "water the plants" || recs[0].UserName != "julia" ||
+		recs[0].Gateway != "telegram" || recs[0].ChatID != "dead-chat" ||
+		recs[0].Reason != ReasonRetriesExhausted {
+		t.Errorf("record = %+v, want the original content with reason %q", recs[0], ReasonRetriesExhausted)
+	}
+	// The occurrence fired exactly once despite the repeated delivery
+	// failures — the UNIQUE guard, not the retry loop, bounds materialization.
+	if len(mss.claimed) != 1 {
+		t.Errorf("claimed = %d, want 1 (no re-fire on delivery failure)", len(mss.claimed))
+	}
+	// The reminder left the pending set: the undelivered record is the
+	// durable truth, not a live retry queue.
+	if pending, _ := s.db.(*mockDB).GetPendingReminders(ctx); len(pending) != 0 {
+		t.Errorf("pending reminders = %d, want 0 after give-up", len(pending))
 	}
 }
