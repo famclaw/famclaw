@@ -28,9 +28,16 @@ elif n=='e2fsck':
  if case=='fsck_retry':
   c=int((root/'fsck-calls').read_text()) if (root/'fsck-calls').exists() else 0;(root/'fsck-calls').write_text(str(c+1))
   if c==0:(root/'vanish').touch();sys.exit(8)
+ if case=='fsck_recreate':
+  c=int((root/'fsck-calls').read_text()) if (root/'fsck-calls').exists() else 0;(root/'fsck-calls').write_text(str(c+1))
+  if c==0:sys.exit(8)
  sys.exit(int(os.environ['FS_STATUS']))
 elif n=='dumpe2fs':print('Block count: '+('invalid' if case=='invalid_fs' and (root/'resized').exists() else ('200' if (root/'resized').exists() and case!='no_fs_growth' else '100')))
-elif n=='resize2fs':(root/'resized').touch()
+elif n=='resize2fs':
+ if case=='resize_retry':
+  c=int((root/'rsz-calls').read_text()) if (root/'rsz-calls').exists() else 0;(root/'rsz-calls').write_text(str(c+1))
+  if c==0:sys.exit(1)
+ (root/'resized').touch()
 elif n=='install' and case=='after_bootmount':sys.exit(37)
 elif n=='umount' and case=='cleanup_failure':sys.exit(37)
 elif n=='mount':
@@ -76,7 +83,21 @@ class BuilderMocks(unittest.TestCase):
   self.assertEqual(r.returncode,0,r.stderr)
   names=[x[0] for x in e]
   self.assertEqual(names.count('e2fsck'),2)
-  self.assertIn('vanished during e2fsck',r.stderr)
+  self.assertIn('operational error status 8',r.stderr)
+  self.assertTrue(any(x[0]=='mount' for x in e))
+ def test_transient_vanish_retried_when_node_returns(self):
+  r,e=self.run_case('fsck_recreate')
+  self.assertEqual(r.returncode,0,r.stderr)
+  names=[x[0] for x in e]
+  self.assertEqual(names.count('e2fsck'),2)
+  self.assertIn('operational error status 8',r.stderr)
+  self.assertTrue(any(x[0]=='mount' for x in e))
+ def test_resize_retries_transient_failure(self):
+  r,e=self.run_case('resize_retry')
+  self.assertEqual(r.returncode,0,r.stderr)
+  names=[x[0] for x in e]
+  self.assertEqual(names.count('resize2fs'),2)
+  self.assertIn('retrying in case of transient device vanish',r.stderr)
   self.assertTrue(any(x[0]=='mount' for x in e))
  def test_persistent_device_vanish_fails_clearly(self):
   r,e=self.run_case('fsck_device_lost')

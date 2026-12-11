@@ -168,8 +168,11 @@ while :; do
 done
 
 # e2fsck permits 0 (clean) or 1 (errors corrected); all other statuses fail.
-# A vanished device node (transient udev race) is retried; a persistent
-# error on a present device fails closed.
+# Status 8 (operational error, e.g. the device node vanished mid-run during a
+# udev recreation race) is retried up to DEVICE_RETRIES regardless of whether
+# the node is present again — by the time a presence check runs, udev has
+# usually already re-created it, so gating retry on absence would break the
+# loop and fail the build on a transient error. Other statuses fail closed.
 echo "→ Checking root filesystem…"
 fsck_status=8
 for round in $(seq 1 "$DEVICE_RETRIES"); do
@@ -180,8 +183,8 @@ for round in $(seq 1 "$DEVICE_RETRIES"); do
   else
     fsck_status=$?
   fi
-  if (( fsck_status == 1 )) || device_present "$ROOT_PART"; then break; fi
-  echo "WARN: $ROOT_PART vanished during e2fsck (round $round/$DEVICE_RETRIES); retrying" >&2
+  if (( fsck_status != 8 )); then break; fi
+  echo "WARN: e2fsck operational error status 8 (round $round/$DEVICE_RETRIES); retrying in case of transient device vanish" >&2
 done
 if (( fsck_status != 0 && fsck_status != 1 )); then
   echo "ERROR: root filesystem check failed (e2fsck status $fsck_status)" >&2
@@ -199,8 +202,8 @@ for round in $(seq 1 "$DEVICE_RETRIES"); do
   else
     resize_status=$?
   fi
-  if device_present "$ROOT_PART"; then break; fi
-  echo "WARN: $ROOT_PART vanished during resize2fs (round $round/$DEVICE_RETRIES); retrying" >&2
+  if (( round == DEVICE_RETRIES )); then break; fi
+  echo "WARN: resize2fs failed status $resize_status (round $round/$DEVICE_RETRIES); retrying in case of transient device vanish" >&2
 done
 if (( resize_status != 0 )); then
   echo "ERROR: root filesystem resize failed (resize2fs status $resize_status)" >&2
