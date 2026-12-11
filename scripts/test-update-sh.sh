@@ -371,6 +371,21 @@ err="$(
 assert_eq "D5: sourcing exits 3 when no plist exists" "3" "$rc"
 assert_msg_contains "D5: error names the missing plist" "plist for com.famclaw.famclaw not found" "$err"
 
+# --- D6: FAMCLAW_LAUNCHD_ROOT without trailing slash is normalized -----------
+echo ""
+echo "D6: slash-less FAMCLAW_LAUNCHD_ROOT still detects the system daemon"
+LOG="$STUB_ROOT/d6.log"; : > "$LOG"
+rc=0
+(
+  export PATH="$STUB_ROOT/base:$PATH"
+  export FAKE_UNAME_S=Darwin STUB_LOG="$LOG"
+  export HOME="$STUB_ROOT/empty-home" FAMCLAW_LAUNCHD_ROOT="$FAKE_ROOT"
+  . "$UPDATE_SH"
+  service_start
+) || rc=$?
+assert_zero "D6: service_start succeeds with a slash-less seam value" "$rc"
+assert_contains "D6: bootstrap targeted the system domain" "launchctl bootstrap system $FAKE_ROOT/Library/LaunchDaemons/com.famclaw.famclaw.plist" "$LOG"
+
 # --- Summary ------------------------------------------------------------------
 echo ""
 echo "────────────────────────────────────────────────────"

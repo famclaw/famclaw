@@ -55,8 +55,12 @@ if [ "$OS" = "darwin" ]; then
     # older installs have.
     #
     # FAMCLAW_LAUNCHD_ROOT is a test seam used by scripts/test-update-sh.sh
-    # to simulate the system domain without root; it defaults to "/".
+    # to simulate the system domain without root; it defaults to "/". The
+    # value is normalized to end with exactly one slash, so a seam set
+    # without one (e.g. /opt/famclaw) cannot concatenate into a bogus
+    # "/opt/famclawLibrary/..." path and silently miss an existing plist.
     LAUNCHD_ROOT="${FAMCLAW_LAUNCHD_ROOT:-/}"
+    LAUNCHD_ROOT="${LAUNCHD_ROOT%/}/"
     LAUNCHD_PLIST=""
     LAUNCHD_DOMAIN=""
     for _plist in \
