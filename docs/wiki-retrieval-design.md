@@ -2,7 +2,7 @@
 
 Status: **design-only proposal**. No implementation, no retrieval-path code, no live inference, no service/model/routing changes are part of this document. Every decision that requires the captain is listed explicitly in §10.
 
-Author context: Kandev task `29412292` (design-only), 2026-12-11. Grounded in the wiki pages listed in §11 and in source at main `53b764c` (post-v0.16.1).
+Author context: Kandev task `29412292` (design-only), 2026-12-11. Grounded in the wiki pages listed in §12 and in source at main `53b764c` (post-v0.16.1).
 
 ## 1. Problem
 
@@ -106,7 +106,7 @@ Cons: summaries would enter every prompt including children's — private summar
 **6.2 Never retrievable (hard deny for every role, enforced in the handler *in addition* to OPA — defense in depth, handler-side so it cannot be config-loosened):**
 
 - Credential material of any kind: `credstore` vault contents, `vault_secrets` rows, anything matching the wiki contract's no-credentials rule (the wiki already forbids storing them; the guard makes retrieval robust to a future violation).
-- Private evidence/operational paths and records: pages whose content or frontmark references `.trials/` receipts, host inventories, service-account details, or carry `audience: parents` — v1 default-deny covers these wholesale.
+- Private evidence/operational paths and records: pages whose content or frontmatter references `.trials/` receipts, host inventories, service-account details, or carry `audience: parents` — v1 default-deny covers these wholesale.
 - Per-user memory stores (`usermemory` rows of *other* users) and cross-user family facts are not wiki pages and are untouched by this design; conversely, wiki content must not be copied into `familystate` (globally visible) without the provenance note in §6.3.
 - Anything outside `wiki.dir` (path containment).
 
@@ -116,7 +116,7 @@ Cons: summaries would enter every prompt including children's — private summar
 
 Add to `internal/policy/policies/family/tool_policy.rego` (default-deny file, tested by `tool_policy_test.rego`):
 
-- `wiki_search` / `wiki_read`: `allow` for `role == "parent"`; for `role == "child"`: `request_approval` when the requested slug/page is not in the family subset, or `block` — captain's choice (§10 D7; slice 1 recommendation: `block` for private pages, no approval UX needed initially).
+- `wiki_search` / `wiki_read`: `allow` for `role == "parent"`; for `role == "child"`: `request_approval` when the requested slug/page is not in the family subset, or `block` — captain's choice (§10 D3; slice 1 recommendation: `block` for private pages, no approval UX needed initially).
 - Audience filtering itself stays in the Go handler (it needs frontmatter/file access OPA does not have); OPA carries the role-level verdict and the reason string ("This wiki page is restricted to parents"). This mirrors how `file_write` executable-content approval is decided in rego from `input.args` while containment stays in Go.
 - Policy tests (rego, table-driven, in the existing 123-test suite style): parent allow; child block/approval per chosen mode; unknown-role deny; missing-age-group treated as `under_8` (most restrictive).
 
@@ -136,7 +136,7 @@ Known residual gap (documented, not fixable in core): confident *cross-turn* re-
 
 ## 9. Acceptance tests (all table-driven, RED→GREEN protocol)
 
-1. `tool_policy_test.rego`: parent allow; child deny/approval per D7; unknown role deny; empty age_group → restrictive bucket. (Runs in existing `opa test` suite.)
+1. `tool_policy_test.rego`: parent allow; child deny/approval per D3; unknown role deny; empty age_group → restrictive bucket. (Runs in existing `opa test` suite.)
 2. Catalog filtering: child query returns only `audience: family` slugs; private slugs absent from results *and* from any "did you mean" hints; parent sees all.
 3. `wiki_read` containment: `../`, absolute paths, symlink escapes rejected (mirror `sandboxpath` test table).
 4. Never-retrievable guard: page containing credential-shaped material or `.trials/` references is denied for every role (fixture pages in testdata).
