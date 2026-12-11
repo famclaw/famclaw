@@ -15,7 +15,7 @@ import (
 )
 
 // TestSettingsGET_ResolvedURLPolicy pins the additive url_policy_resolved
-// field on GET /api/settings (task b60e89dd): the effective mode after the
+// field on GET /api/settings: the effective mode after the
 // legacy derivation must be visible, because "unset url_policy + non-empty
 // url_allowlist" silently means allowlist mode — the invisible derivation
 // behind the alibaba.com false-block report.
@@ -86,6 +86,11 @@ func TestSettingsPOST_RejectsUnknownPolicy(t *testing.T) {
 	s.handleSettingsPost(rec, httptest.NewRequest(http.MethodPost, "/api/settings", bytes.NewBufferString(body)))
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("status=%d want=400 body=%s", rec.Code, rec.Body.String())
+	}
+	// Pin the intended contract, not just any 400: the rejection must name
+	// the offending field (PR-Agent finding fc9a96354a2f).
+	if !bytes.Contains(rec.Body.Bytes(), []byte("url_policy")) {
+		t.Errorf("rejection must name the offending url_policy field: %s", rec.Body.String())
 	}
 	if cfg.Tools.WebFetch.URLPolicy != "denylist" {
 		t.Errorf("memory policy changed to %q", cfg.Tools.WebFetch.URLPolicy)

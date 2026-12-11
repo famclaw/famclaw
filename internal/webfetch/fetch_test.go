@@ -378,7 +378,7 @@ func TestHostDeniedError_SuspiciousAndPolicyReasons(t *testing.T) {
 
 // TestHostNotAllowedError_ReasonClassesDistinguishable pins the acceptance
 // requirement that each denial reason class is distinguishable from the
-// user-visible message (task b60e89dd): the baseline block must not read
+// user-visible message: the baseline block must not read
 // identically to the parent-denylist block, and neither may leak list
 // contents or config paths (design §3.3).
 func TestHostNotAllowedError_ReasonClassesDistinguishable(t *testing.T) {

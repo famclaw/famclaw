@@ -10,7 +10,7 @@ import (
 )
 
 // TestWebFetchIncidentScenario_RejectionMessages pins the exact false-block
-// scenario from the alibaba.com report (task b60e89dd) end-to-end through the
+// scenario from the alibaba.com report end-to-end through the
 // real gate: the incident-time config shape (web_fetch enabled + non-empty
 // url_allowlist, NO url_policy) derives allowlist mode and blocks unlisted
 // hosts, while the post-incident live shape (explicit denylist + stale
