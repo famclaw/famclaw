@@ -19,6 +19,9 @@ elif n=='blockdev':
   c=int((root/'blk-fails').read_text()) if (root/'blk-fails').exists() else 0;(root/'blk-fails').write_text(str(c+1))
   if c<2:sys.exit(1)
  elif case=='fsck_device_lost' and (root/'lost').exists():sys.exit(1)
+ elif case=='baseline_lost':
+  c=int((root/'blk-calls').read_text()) if (root/'blk-calls').exists() else 0;(root/'blk-calls').write_text(str(c+1))
+  if c>=1:sys.exit(1)
  print(2048 if (root/'parted').exists() and case!='no_partition_growth' else 1024)
 elif n=='e2fsck':
  if case=='fsck_device_lost':(root/'lost').touch();sys.exit(8)
@@ -80,6 +83,13 @@ class BuilderMocks(unittest.TestCase):
   self.assertEqual(r.returncode,1)
   self.assertIn('did not become available',r.stderr)
   self.assertFalse(any(x[0]=='mount' for x in e))
+  self.assertTrue(any(x[0]=='losetup' and x[1:]==['-d','/dev/loop-test'] for x in e))
+ def test_baseline_size_read_fails_closed(self):
+  r,e=self.run_case('baseline_lost')
+  self.assertEqual(r.returncode,1)
+  self.assertIn('could not read root partition size',r.stderr)
+  self.assertFalse(any(x[0]=='mount' for x in e))
+  self.assertFalse(any(x[0]=='parted' for x in e))
   self.assertTrue(any(x[0]=='losetup' and x[1:]==['-d','/dev/loop-test'] for x in e))
  def test_partition_growth_precedes_filesystem_resize(self):
   r,e=self.run_case();self.assertEqual(r.returncode,0);names=[x[0] for x in e]

@@ -87,10 +87,13 @@ dump_block_diagnostics() {
   echo "─────────────────────────────────────" >&2
 }
 
-# Poll until the block-device node exists and is readable. On timeout,
-# dump loop diagnostics and fail with an actionable message.
+# Poll until the block-device node exists and is readable. The budget
+# counts wall-clock seconds actually spent polling — including time
+# blocked in `udevadm settle` (up to 5s per call when the udev queue is
+# backed up) — so one call cannot silently stretch to minutes. On
+# timeout, dump loop diagnostics and fail with an actionable message.
 wait_for_device() {
-  local dev="$1" desc="$2" waited=0
+  local dev="$1" desc="$2" waited=0 t0 elapsed
   settle_udev
   while ! device_present "$dev"; do
     if (( waited >= DEVICE_WAIT_TIMEOUT )); then
@@ -98,10 +101,34 @@ wait_for_device() {
       echo "ERROR: $desc ($dev) did not become available within ${DEVICE_WAIT_TIMEOUT}s" >&2
       return 1
     fi
+    t0=$SECONDS
     sleep 1
-    waited=$((waited + 1))
     settle_udev
+    elapsed=$(( SECONDS - t0 ))
+    if (( elapsed < 1 )); then elapsed=1; fi
+    waited=$(( waited + elapsed ))
   done
+}
+
+# Bounded, fail-closed read of a block device's size. Defaulting to 0 on a
+# transient blockdev failure would make the growth comparison see any
+# unchanged size as growth and mask a no-op resizepart, so retry within
+# DEVICE_WAIT_TIMEOUT wall-seconds and fail (return 1) if unreadable.
+read_device_size() {
+  local dev="$1" size waited=0 t0 elapsed
+  while (( waited < DEVICE_WAIT_TIMEOUT )); do
+    if size=$(blockdev --getsize64 "$dev" 2>/dev/null) && [[ "$size" =~ ^[0-9]+$ ]] && (( size > 0 )); then
+      printf '%s' "$size"
+      return 0
+    fi
+    t0=$SECONDS
+    sleep 1
+    settle_udev
+    elapsed=$(( SECONDS - t0 ))
+    if (( elapsed < 1 )); then elapsed=1; fi
+    waited=$(( waited + elapsed ))
+  done
+  return 1
 }
 
 # Attach and expand the root partition to use the space appended above.
@@ -113,20 +140,31 @@ settle_udev
 BOOT_PART="${LOOP}p1"
 ROOT_PART="${LOOP}p2"
 wait_for_device "$ROOT_PART" "Root partition"
-old_partition_bytes=$(blockdev --getsize64 "$ROOT_PART" 2>/dev/null || echo 0)
+if ! old_partition_bytes=$(read_device_size "$ROOT_PART"); then
+  dump_block_diagnostics
+  echo "ERROR: could not read root partition size before resizepart" >&2
+  exit 1
+fi
 parted -s "$LOOP" resizepart 2 100%
 partprobe "$LOOP"
 settle_udev
-for attempt in $(seq 1 "$DEVICE_WAIT_TIMEOUT"); do
+growth_waited=0
+growth_t0=0
+growth_elapsed=0
+while :; do
   new_partition_bytes=$(blockdev --getsize64 "$ROOT_PART" 2>/dev/null || echo 0)
   if (( new_partition_bytes > old_partition_bytes )); then break; fi
-  if (( attempt == DEVICE_WAIT_TIMEOUT )); then
+  if (( growth_waited >= DEVICE_WAIT_TIMEOUT )); then
     dump_block_diagnostics
     echo "ERROR: root partition did not grow after resizepart (still $new_partition_bytes bytes, was $old_partition_bytes)" >&2
     exit 1
   fi
+  growth_t0=$SECONDS
   sleep 1
   settle_udev
+  growth_elapsed=$(( SECONDS - growth_t0 ))
+  if (( growth_elapsed < 1 )); then growth_elapsed=1; fi
+  growth_waited=$(( growth_waited + growth_elapsed ))
 done
 
 # e2fsck permits 0 (clean) or 1 (errors corrected); all other statuses fail.
