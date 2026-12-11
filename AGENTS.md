@@ -32,6 +32,7 @@ The process starts with `cmd/famclaw/main.go`, which loads configuration from th
 | usermemory | Per-user memories with searchable recall (remember/recall/forget) | `Store`, `Snapshot`, `SearchMemories` | agentcore, store |
 | honeybadger | Security scanning and runtime quarantine | `Scanner`, `Quarantine`, `Scan` | - |
 | reminder | Recurring family reminders tied to family-state dates | `ReminderStore`, `Scheduler` | agentcore, config, gateway, store |
+| sandboxpath | Shared per-conversation sandbox-root resolution (single source of truth for file_* confinement and inbound file attachments) | `SanitizeDirName`, `ConversationRoot`, `EffectiveRoot` | gateway |
 | skillbridge | Skill loading and registration | `Registry`, `List`, `Install` | - |
 | skilladapt | Multi-format skill adapters (SKILL.md / SOUL.md) | `Skill` | - |
 | toolreg | Unified tool registry and token-budget selection | `Tool`, `Registry`, `SelectOptions` | mcp |
@@ -152,7 +153,7 @@ The process starts with `cmd/famclaw/main.go`, which loads configuration from th
 - The `web` server has a `handleHealth` function for health checks.
 - The `web` server has a `handleRoot` function for root redirection.
 - The `web` server has a `handleSetupDetect`, `handleSetupPIN`, and `handleSetupUnlock` functions for setup.
-- `file_*` tools are confined per-conversation (`conversations/<gateway>/<identity>`), not per-user. The `conversationSandboxRoot` function in `internal/agent/agent.go` sanitizes gateway/external-ID/group-ID with a strict `[A-Za-z0-9._-]` allowlist and asserts containment. Family facts and user memories are global — partitioning only affects `file_*` tools. Legacy per-user/per-group directories are migrated to `conversations/_legacy/` by `MigrateSandbox` at startup (`cmd/famclaw/main.go`).
+- `file_*` tools are confined per-conversation (`conversations/<gateway>/<identity>`), not per-user. The layout lives in `internal/sandboxpath/sandboxpath.go` (`ConversationRoot`, `EffectiveRoot`): gateway/external-ID/group-ID are sanitized with a strict `[A-Za-z0-9._-]` allowlist and containment is asserted. Both the agent's file_* confinement (`computeEffectiveSandboxRoot` in `internal/agent/agent.go`) and inbound file attachments written by the Discord bot (`internal/gateway/discord/bot.go`) resolve through this package, so a "Saved attachment: X" note always points at a path the model can read. Family facts and user memories are global — partitioning only affects `file_*` tools. Legacy per-user/per-group directories are migrated to `conversations/_legacy/` by `MigrateSandbox` at startup (`cmd/famclaw/main.go`).
 
 ---
 

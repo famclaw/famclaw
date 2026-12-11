@@ -40,6 +40,7 @@ import (
 	"github.com/famclaw/famclaw/internal/policy"
 	"github.com/famclaw/famclaw/internal/prompt"
 	"github.com/famclaw/famclaw/internal/reminder"
+	"github.com/famclaw/famclaw/internal/sandboxpath"
 	"github.com/famclaw/famclaw/internal/sendmsg"
 	"github.com/famclaw/famclaw/internal/skillbridge"
 	"github.com/famclaw/famclaw/internal/store"
@@ -226,106 +227,18 @@ type AgentDeps struct {
 	LifetimeCtx context.Context
 }
 
+// computeEffectiveSandboxRoot returns the sandbox root to use for the given
+// message context, based on the configured base sandbox root and sandbox scope.
+// The layout itself lives in internal/sandboxpath so the gateway bots that
+// write inbound file attachments compute the exact same root the file_* tools
+// are confined to.
+func computeEffectiveSandboxRoot(cfg *config.Config, msgCtx gateway.MsgContext) (string, error) {
+	return sandboxpath.EffectiveRoot(cfg.Tools.SandboxRoot, cfg.Tools.SandboxScope, msgCtx)
+}
+
 // NewAgent creates an Agent for the given user. Optional dependencies
 // (MCP pool, skills, scanner, scheduler, etc.) are passed in deps —
 // any field left as zero value disables that capability for this Agent.
-// sanitizeDirName returns a string safe to use as a directory name component.
-// It uses a strict allowlist approach: only [A-Za-z0-9._-] characters are permitted.
-func sanitizeDirName(s string) (string, error) {
-	if s == "" {
-		return "", fmt.Errorf("identity cannot be empty")
-	}
-
-	// Strict allowlist: only [A-Za-z0-9._-] characters are permitted
-	for _, r := range s {
-		if !(r >= 'A' && r <= 'Z') && !(r >= 'a' && r <= 'z') && !(r >= '0' && r <= '9') && r != '.' && r != '_' && r != '-' {
-			return "", fmt.Errorf("identity %q contains disallowed characters", s)
-		}
-	}
-
-	// Disallow . and .. after replacement.
-	if s == "." || s == ".." {
-		return "", fmt.Errorf("identity %q is reserved after sanitization", s)
-	}
-	if len(s) > 255 {
-		return "", fmt.Errorf("identity %q exceeds 255 characters", s)
-	}
-	return s, nil
-}
-
-// computeEffectiveSandboxRoot returns the sandbox root to use for the given
-// message context, based on the configured base sandbox root and sandbox scope.
-func computeEffectiveSandboxRoot(cfg *config.Config, msgCtx gateway.MsgContext) (string, error) {
-	base := cfg.Tools.SandboxRoot
-	if base == "" {
-		return "", fmt.Errorf("sandbox root not configured")
-	}
-	scope := cfg.Tools.SandboxScope
-	if scope == "" {
-		scope = "conversation" // default to per-conversation isolation
-	}
-	switch scope {
-	case "global":
-		return base, nil
-	case "conversation":
-		return conversationSandboxRoot(base, msgCtx)
-	default:
-		return "", fmt.Errorf("invalid sandbox scope %q", scope)
-	}
-}
-
-// conversationSandboxRoot computes the per-conversation sandbox root from the
-// message context. Each DM maps to conversations/<gateway>/<externalID> and
-// each group/channel maps to conversations/<gateway>/<groupID>. The gateway
-// name, external ID, and group ID are all passed through sanitizeDirName
-// (strict [A-Za-z0-9._-] allowlist) so a crafted identity cannot traverse
-// out of the sandbox tree. This is the per-conversation partitioning that
-// replaces the shelved per-user scope from issue #221: keying includes the
-// gateway so the same user on different platforms (e.g. Alice on Telegram
-// vs. Alice on Discord) gets separate subtrees, and groups are keyed by
-// their group ID rather than by individual members.
-func conversationSandboxRoot(base string, msgCtx gateway.MsgContext) (string, error) {
-	if msgCtx.Gateway == "" {
-		return "", fmt.Errorf("gateway is empty for conversation scope")
-	}
-	gw, err := sanitizeDirName(msgCtx.Gateway)
-	if err != nil {
-		return "", fmt.Errorf("sanitizing gateway name: %w", err)
-	}
-	var id string
-	if msgCtx.IsGroup {
-		if msgCtx.GroupID == "" {
-			return "", fmt.Errorf("group ID is empty for group conversation scope")
-		}
-		id, err = sanitizeDirName(msgCtx.GroupID)
-		if err != nil {
-			return "", fmt.Errorf("sanitizing group ID: %w", err)
-		}
-	} else {
-		if msgCtx.ExternalID == "" {
-			return "", fmt.Errorf("external ID is empty for DM conversation scope")
-		}
-		id, err = sanitizeDirName(msgCtx.ExternalID)
-		if err != nil {
-			return "", fmt.Errorf("sanitizing external ID: %w", err)
-		}
-	}
-	root := filepath.Join(base, "conversations", gw, id)
-	// Defense-in-depth: ensure the computed root stays within base even
-	// though sanitizeDirName already rejects separators. This is the
-	// Go-level containment assertion — no kernel sandbox backs this up
-	// (Landlock only covers MCP subprocesses, not the file_* handlers in
-	// the main process).
-	cleaned := filepath.Clean(root)
-	baseClean := filepath.Clean(base)
-	if cleaned == baseClean {
-		return "", fmt.Errorf("computed sandbox root escaped base: %q", root)
-	}
-	if !strings.HasPrefix(cleaned, baseClean+string(os.PathSeparator)) {
-		return "", fmt.Errorf("computed sandbox root escaped base: %q", root)
-	}
-	return root, nil
-}
 func NewAgent(user *config.UserConfig, cfg *config.Config, llmClient llm.Chatter,
 	evaluator *policy.Evaluator, clf *classifier.Classifier, db *store.DB,
 	deps AgentDeps) (*Agent, error) {
