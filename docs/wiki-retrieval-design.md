@@ -6,7 +6,7 @@ Author context: Kandev task `29412292` (design-only), 2026-12-11. Grounded in th
 
 ## 1. Problem
 
-The household wiki (`/home/dep/Workspace/knowledge/llm-wiki/`) is the mandated shared memory for authorized agent work (`wiki/agent-memory-contract.md`), but Butler has no retrieval path into it:
+The household wiki (canonical root at `~/Workspace/knowledge/llm-wiki/` on the maintainer host) is the mandated shared memory for authorized agent work (`wiki/agent-memory-contract.md`), but Butler has no retrieval path into it:
 
 - `wiki/infrastructure-project-inventory.md`: "Butler automatic wiki retrieval is not implemented/proven."
 - `wiki/butler-observed-empty-answers.md`: "Wiki instructions do not give Butler retrieval automatically." The wiki app at `127.0.0.1:3737` serves explicit coder-route queries; running applications do not gain retrieval merely because a model endpoint serves requests.
@@ -17,7 +17,7 @@ Observed consequence class: Butler answers household/operational questions from 
 
 - The wiki contains **private household/operational records**: 56 of 77 pages carry `tags: ["private", ...]` frontmatter; pages embed `.trials/` evidence paths, hostnames, service names, incident timelines, and token *names* (never credential values — the memory contract forbids storing them).
 - Butler serves the **whole family including children** (roles `parent`/`child` resolved from `gateway_accounts`/identity store; e.g. Julia=parent, Teo=child on the Mac Butler config).
-- A **curated public subset already exists**: `export.py` writes exactly the pages allowlisted in `index.json` to a read-only site (currently 5 research pages at `192.168.1.223:8787/wiki/`). Private pages are excluded by construction there.
+- A **curated public subset already exists**: `export.py` writes exactly the pages allowlisted in `index.json` to a read-only LAN site (currently 5 research pages). Private pages are excluded by construction there.
 - Butler runs on the Mac (port 8085, LaunchDaemon-managed, v0.16.1 since 2026-12-10 23:34 UTC), so the canonical wiki directory is on the same host and reachable by filesystem.
 - Repo rules that bind any future implementation: OPA is the gate (fail-closed, `internal/policy/evaluator.go`), per-user scoping is enforced server-side in handlers (precedent: `search_conversations`/convmem, `internal/usermemory`), no brittle string matching for logic decisions, table-driven tests, `CGO_ENABLED=0`, DI via constructors, errors wrapped with `%w`.
 
@@ -168,13 +168,13 @@ Deployment and live verification are captain-gated and estimated separately (rol
 
 ## 12. Pages read + findings (memory-contract report)
 
-Pages read (canonical wiki, `/home/dep/Workspace/knowledge/llm-wiki/`):
+Pages read (canonical wiki, `~/Workspace/knowledge/llm-wiki/` on the maintainer host):
 
 - `wiki/agent-memory-contract.md` — retrieval mandate; explicitly states Butler gains no retrieval from the model endpoint; application-side integration is a separate unimplemented item.
 - `wiki/llm-wiki-pattern.md` — pattern provenance (Karpathy gist); no deployment reliability claims.
 - `wiki/butler-observed-empty-answers.md` — full incident history (Nov 18 OAuth fabrication, Dec 8 failed-tool, Dec 10 Trello false-zeros), #462/#463/#464 semantics, v0.16.1 live on Butler since 2026-12-10 23:34 UTC, "wiki instructions do not give Butler retrieval automatically."
 - `wiki/mcp-integration-boundaries.md` — provider-neutral recovery, no-replay after recorded outcomes, PR-Agent review discipline; relevant to Option B and to keeping routing semantics out of core.
-- `infrastructure-project-inventory.md`, `all-project-status.md` (Butler/wiki lines) — "Butler automatic wiki retrieval is not implemented/proven"; wiki app on `127.0.0.1:3737`; public export at `192.168.1.223:8787`.
+- `infrastructure-project-inventory.md`, `all-project-status.md` (Butler/wiki lines) — "Butler automatic wiki retrieval is not implemented/proven"; wiki app on the host loopback (`127.0.0.1:3737`); public export on a separate LAN port (5 pages).
 - `HOW-TO-USE.md` / `INDEX.md` (wiki repo root) — export allowlist mechanics, app topology, no-credentials rule.
 
 Source grounding: `cmd/famclaw/main.go` (builtin tool registration, web_search config pattern), `internal/policy/evaluator.go` + `policies/family/tool_policy.rego` (tool gate, default-deny, effective_age_group), `internal/policy/types.go` (ToolCallInput), `internal/receipt/receipt.go` (#463 note/ledger), `internal/prompt/components.go` (#462 unavailable-manifest wording), `internal/usermemory/tools.go` + convmem (per-user scoping precedent), `internal/sandboxpath` (containment precedent), `docs/ANSWER_RELIABILITY.md` (product requirement this design serves).
