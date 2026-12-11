@@ -131,6 +131,65 @@ read_device_size() {
   return 1
 }
 
+# Bounded, fail-closed read of a filesystem's block count. The dumpe2fs read
+# touches the loop partition node directly; if udev removes it mid-read the
+# output is empty and a bare regex guard would abort under set -e with no
+# ERROR line. Retry wait+read within DEVICE_WAIT_TIMEOUT wall-seconds and
+# fail explicitly (diagnostics + ERROR) if the count stays unreadable.
+read_block_count() {
+  local dev="$1" desc="$2" blocks waited=0 t0 elapsed
+  while :; do
+    t0=$SECONDS
+    if wait_for_device "$dev" "$desc" &&
+      blocks=$(dumpe2fs -h "$dev" 2>/dev/null | awk '/^Block count:/ {print $3}') &&
+      [[ "$blocks" =~ ^[0-9]+$ ]]; then
+      printf '%s' "$blocks"
+      return 0
+    fi
+    elapsed=$(( SECONDS - t0 ))
+    if (( elapsed < 1 )); then elapsed=1; fi
+    waited=$(( waited + elapsed ))
+    if (( waited >= DEVICE_WAIT_TIMEOUT )); then
+      dump_block_diagnostics
+      echo "ERROR: could not read block count of $desc ($dev) within ${DEVICE_WAIT_TIMEOUT}s" >&2
+      return 1
+    fi
+    sleep 1
+    settle_udev
+  done
+}
+
+# Bounded, fail-closed mount. wait_for_device only proves the node exists at
+# one instant; udev can remove it again before mount runs, so retry the
+# wait+mount pair within DEVICE_WAIT_TIMEOUT wall-seconds. Returns mount's
+# last failure status (or 1 when the device never became available) so the
+# caller's exit code stays meaningful.
+mount_device() {
+  local dev="$1" target="$2" desc="$3" status t0 elapsed waited=0
+  while :; do
+    t0=$SECONDS
+    if wait_for_device "$dev" "$desc"; then
+      if mount "$dev" "$target"; then
+        return 0
+      else
+        status=$?
+      fi
+    else
+      status=1
+    fi
+    elapsed=$(( SECONDS - t0 ))
+    if (( elapsed < 1 )); then elapsed=1; fi
+    waited=$(( waited + elapsed ))
+    if (( waited >= DEVICE_WAIT_TIMEOUT )); then
+      dump_block_diagnostics
+      echo "ERROR: could not mount $desc ($dev) on $target within ${DEVICE_WAIT_TIMEOUT}s (last status $status)" >&2
+      return "$status"
+    fi
+    sleep 1
+    settle_udev
+  done
+}
+
 # Attach and expand the root partition to use the space appended above.
 echo "→ Expanding root partition…"
 LOOP=$(losetup -f --show -P "$OUTPUT")
@@ -193,8 +252,7 @@ if (( fsck_status != 0 && fsck_status != 1 )); then
   echo "ERROR: root filesystem check failed (e2fsck status $fsck_status)" >&2
   exit "$fsck_status"
 fi
-old_blocks=$(dumpe2fs -h "$ROOT_PART" 2>/dev/null | awk '/^Block count:/ {print $3}')
-[[ "$old_blocks" =~ ^[0-9]+$ ]]
+old_blocks=$(read_block_count "$ROOT_PART" "Root partition") || exit 1
 echo "→ Growing root filesystem…"
 resize_status=1
 for round in $(seq 1 "$DEVICE_RETRIES"); do
@@ -215,8 +273,7 @@ if (( resize_status != 0 )); then
   echo "ERROR: root filesystem resize failed (resize2fs status $resize_status)" >&2
   exit "$resize_status"
 fi
-new_blocks=$(dumpe2fs -h "$ROOT_PART" 2>/dev/null | awk '/^Block count:/ {print $3}')
-[[ "$new_blocks" =~ ^[0-9]+$ ]]
+new_blocks=$(read_block_count "$ROOT_PART" "Root partition") || exit 1
 if (( new_blocks <= old_blocks )); then
   echo "ERROR: filesystem did not grow ($old_blocks → $new_blocks blocks)" >&2
   exit 1
@@ -225,11 +282,9 @@ fi
 MOUNT_ROOT="$WORK_DIR/root"
 MOUNT_BOOT="$WORK_DIR/boot"
 mkdir -p "$MOUNT_ROOT" "$MOUNT_BOOT"
-wait_for_device "$ROOT_PART" "Root partition"
-wait_for_device "$BOOT_PART" "Boot partition"
-mount "$ROOT_PART" "$MOUNT_ROOT"
+mount_device "$ROOT_PART" "$MOUNT_ROOT" "Root partition" || exit $?
 ROOT_MOUNTED=1
-mount "$BOOT_PART" "$MOUNT_BOOT"
+mount_device "$BOOT_PART" "$MOUNT_BOOT" "Boot partition" || exit $?
 BOOT_MOUNTED=1
 
 # Enable SSH by default

@@ -25,7 +25,6 @@ elif n=='blockdev':
  print(2048 if (root/'parted').exists() and case!='no_partition_growth' else 1024)
 elif n=='e2fsck':
  if case=='fsck_device_lost':(root/'lost').touch();sys.exit(8)
- if case=='resize_never':(root/'lost').touch()
  if case=='fsck_retry':
   c=int((root/'fsck-calls').read_text()) if (root/'fsck-calls').exists() else 0;(root/'fsck-calls').write_text(str(c+1))
   if c==0:(root/'vanish').touch();sys.exit(8)
@@ -33,7 +32,13 @@ elif n=='e2fsck':
   c=int((root/'fsck-calls').read_text()) if (root/'fsck-calls').exists() else 0;(root/'fsck-calls').write_text(str(c+1))
   if c==0:sys.exit(8)
  sys.exit(int(os.environ['FS_STATUS']))
-elif n=='dumpe2fs':print('Block count: '+('invalid' if case=='invalid_fs' and (root/'resized').exists() else ('200' if (root/'resized').exists() and case!='no_fs_growth' else '100')))
+elif n=='dumpe2fs':
+ if case=='dumpe_never':sys.exit(1)
+ if case=='dumpe_first_lost':
+  c=int((root/'dumpe-calls').read_text()) if (root/'dumpe-calls').exists() else 0;(root/'dumpe-calls').write_text(str(c+1))
+  if c==0:sys.exit(1)
+ if case=='resize_never':(root/'lost').touch()
+ print('Block count: '+('invalid' if case=='invalid_fs' and (root/'resized').exists() else ('200' if (root/'resized').exists() and case!='no_fs_growth' else '100')))
 elif n=='resize2fs':
  if case=='resize_retry':
   c=int((root/'rsz-calls').read_text()) if (root/'rsz-calls').exists() else 0;(root/'rsz-calls').write_text(str(c+1))
@@ -43,6 +48,7 @@ elif n=='install' and case=='after_bootmount':sys.exit(37)
 elif n=='umount' and case=='cleanup_failure':sys.exit(37)
 elif n=='mount':
  target=Path(a[-1]);isroot=target.name=='root'
+ if case=='mount_once_lost' and isroot and not (root/'mnt-once').exists():(root/'mnt-once').touch();sys.exit(37)
  if (case=='rootmount' and isroot) or (case=='bootmount' and not isroot):sys.exit(37)
  if isroot:
   for p in ['etc/systemd/system','usr/local/bin']: (target/p).mkdir(parents=True,exist_ok=True)
@@ -113,6 +119,24 @@ class BuilderMocks(unittest.TestCase):
   self.assertIn('unavailable for resize2fs retry',r.stderr)
   self.assertFalse(any(x[0]=='mount' for x in e))
   self.assertTrue(any(x[0]=='losetup' and x[1:]==['-d','/dev/loop-test'] for x in e))
+ def test_dumpe2fs_read_retries_transient_failure(self):
+  r,e=self.run_case('dumpe_first_lost')
+  self.assertEqual(r.returncode,0,r.stderr)
+  names=[x[0] for x in e]
+  self.assertEqual(names.count('dumpe2fs'),3)
+  self.assertTrue(any(x[0]=='mount' for x in e))
+ def test_dumpe2fs_read_failure_is_explicit(self):
+  r,e=self.run_case('dumpe_never')
+  self.assertEqual(r.returncode,1)
+  self.assertIn('could not read block count',r.stderr)
+  self.assertFalse(any(x[0]=='mount' for x in e))
+  self.assertTrue(any(x[0]=='losetup' and x[1:]==['-d','/dev/loop-test'] for x in e))
+ def test_mount_retries_transient_failure(self):
+  r,e=self.run_case('mount_once_lost')
+  self.assertEqual(r.returncode,0,r.stderr)
+  names=[x[0] for x in e]
+  self.assertEqual(names.count('mount'),3)
+  self.assertEqual([x[-1].split('/')[-1] for x in e if x[0]=='umount'],['boot','root'])
  def test_baseline_size_read_fails_closed(self):
   r,e=self.run_case('baseline_lost')
   self.assertEqual(r.returncode,1)
