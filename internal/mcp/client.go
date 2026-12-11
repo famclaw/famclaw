@@ -158,11 +158,12 @@ func (c *Client) start(ctx context.Context, reopen bool) error {
 
 	switch c.transportType {
 	case "stdio":
-		// A restarted generation gets a clean stderr tail so diagnostics from
-		// the previous generation are not mixed into the new one.
-		if tail := c.stderrTail(); tail != nil {
-			tail.reset()
-		}
+		// A restarted generation gets a fresh stderr ring: mcp-go's stderr
+		// mirror goroutine is not synchronously joined when the transport
+		// closes, so clearing a shared ring in place would let the dying
+		// generation's late writes mix into the new tail. Swapping in a new
+		// capture orphans the previous generation's writer instead.
+		tail := c.rotateStderrCapture()
 		// Build a minimal environment: base allowlist + skill-declared vars +
 		// per-skill credentials.  Never passes os.Environ() — a skill inherits
 		// only the variables explicitly named in its allowlist (or the base set
@@ -221,7 +222,7 @@ func (c *Client) start(ctx context.Context, reopen bool) error {
 		// failures are diagnosable (a silently exited child previously left only
 		// "MCP initialize" in the log). Does not alter framing: stdout remains
 		// the only protocol stream.
-		opts = append(opts, transport.WithCommandStderrWriter(c.stderrCapture))
+		opts = append(opts, transport.WithCommandStderrWriter(tail))
 		inner, err = client.NewStdioMCPClientWithOptions(c.cfg.Command, allowlist, c.cfg.Args, opts...)
 	case "http":
 		var opts []transport.StreamableHTTPCOption
@@ -329,6 +330,19 @@ func (c *Client) stderrTail() *stderrCapture {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.stderrCapture
+}
+
+// rotateStderrCapture installs a fresh stderr ring for a restarting stdio
+// generation and returns it for the new transport's stderr writer. The
+// previous generation's writer pointer stays valid for its in-flight drain
+// goroutine, but its ring is no longer read: clearing a shared ring in place
+// would let the dying generation's late writes mix into the new tail.
+func (c *Client) rotateStderrCapture() *stderrCapture {
+	next := &stderrCapture{}
+	c.mu.Lock()
+	c.stderrCapture = next
+	c.mu.Unlock()
+	return next
 }
 
 // started reports whether a transport is currently attached.
@@ -473,14 +487,6 @@ func (w *stderrCapture) snapshot() []string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return append([]string(nil), w.buf...)
-}
-
-// reset clears the captured tail so a restarted child starts with a clean
-// diagnostic buffer instead of mixing generations.
-func (w *stderrCapture) reset() {
-	w.mu.Lock()
-	w.buf = nil
-	w.mu.Unlock()
 }
 
 // detach atomically prevents further use of this transport; Close may block.

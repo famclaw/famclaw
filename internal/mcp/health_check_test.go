@@ -182,9 +182,8 @@ func TestPoolHealth_FullRingDoesNotForceStderrCopy(t *testing.T) {
 
 // TestStderrCapture_LineCap pins the bounded-memory guarantees of the stderr
 // ring: multi-line writes become separate entries, individual lines are capped
-// at maxStderrLineLen and truncated at a rune boundary with a marker, the ring
-// is bounded at maxStderrLines, and reset clears the tail so a restarted
-// generation does not mix diagnostics.
+// at maxStderrLineLen and truncated at a rune boundary with a marker, and the
+// ring is bounded at maxStderrLines.
 func TestStderrCapture_LineCap(t *testing.T) {
 	t.Parallel()
 
@@ -261,19 +260,6 @@ func TestStderrCapture_LineCap(t *testing.T) {
 				}
 			},
 		},
-		{
-			name:  "reset clears the tail for a new generation",
-			write: "before restart\n",
-			check: func(t *testing.T, w *stderrCapture) {
-				if len(w.snapshot()) != 1 {
-					t.Fatalf("pre-reset snapshot = %q, want one entry", w.snapshot())
-				}
-				w.reset()
-				if got := w.snapshot(); len(got) != 0 {
-					t.Errorf("post-reset snapshot = %q, want empty", got)
-				}
-			},
-		},
 	}
 
 	for _, tt := range tests {
@@ -285,5 +271,42 @@ func TestStderrCapture_LineCap(t *testing.T) {
 			}
 			tt.check(t, w)
 		})
+	}
+}
+
+// TestClient_StderrRotationOrphansPreviousGeneration pins the generation
+// isolation of the stderr ring: a restarting stdio generation swaps in a fresh
+// capture, so late writes from the previous generation's drain goroutine land
+// in an orphaned ring nobody reads and cannot mix into the new generation's
+// diagnostics.
+func TestClient_StderrRotationOrphansPreviousGeneration(t *testing.T) {
+	t.Parallel()
+
+	c := &Client{name: "rotating", transportType: "stdio", stderrCapture: &stderrCapture{}}
+	first := c.stderrTail()
+	if _, err := first.Write([]byte("gen-1 boot trace\n")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+
+	second := c.rotateStderrCapture()
+	if second == first {
+		t.Fatal("rotateStderrCapture returned the same capture; generations would mix")
+	}
+	if got := c.stderrTail().snapshot(); len(got) != 0 {
+		t.Fatalf("fresh generation snapshot = %q, want empty", got)
+	}
+
+	// The dying generation's drain goroutine flushes after the swap; those
+	// bytes must stay in the orphaned ring.
+	if _, err := first.Write([]byte("gen-1 late flush\n")); err != nil {
+		t.Fatalf("stale Write: %v", err)
+	}
+	if _, err := second.Write([]byte("gen-2 ready\n")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+
+	want := []string{"gen-2 ready"}
+	if got := c.stderrTail().snapshot(); len(got) != len(want) || got[0] != want[0] {
+		t.Errorf("snapshot = %q, want %q", got, want)
 	}
 }
