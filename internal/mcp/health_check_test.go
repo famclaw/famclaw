@@ -187,6 +187,14 @@ func TestPoolHealth_FullRingDoesNotForceStderrCopy(t *testing.T) {
 func TestStderrCapture_LineCap(t *testing.T) {
 	t.Parallel()
 
+	// 301 lines through the 256-slot ring: the oldest 45 are evicted, so a
+	// full-ring snapshot must read line-45 .. line-300 in chronological order.
+	const overflowLines = 45
+	var overflow strings.Builder
+	for i := 0; i < maxStderrLines+overflowLines; i++ {
+		fmt.Fprintf(&overflow, "line-%d\n", i)
+	}
+
 	tests := []struct {
 		name  string
 		write string
@@ -257,6 +265,21 @@ func TestStderrCapture_LineCap(t *testing.T) {
 				got := w.snapshot()
 				if len(got) != maxStderrLines {
 					t.Fatalf("ring len = %d, want %d", len(got), maxStderrLines)
+				}
+			},
+		},
+		{
+			name:  "full ring snapshot keeps rotation order, oldest first",
+			write: overflow.String(),
+			check: func(t *testing.T, w *stderrCapture) {
+				got := w.snapshot()
+				if len(got) != maxStderrLines {
+					t.Fatalf("ring len = %d, want %d", len(got), maxStderrLines)
+				}
+				for i, line := range got {
+					if want := fmt.Sprintf("line-%d", overflowLines+i); line != want {
+						t.Fatalf("entry %d = %q, want %q (snapshot must read oldest-first across the wrap)", i, line, want)
+					}
 				}
 			},
 		},

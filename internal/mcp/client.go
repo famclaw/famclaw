@@ -427,10 +427,19 @@ func stderrWriterForServer() *stderrCapture {
 }
 
 // stderrCapture keeps the tail of a child process's stderr in a bounded ring so
-// a chatty/hung child cannot grow memory without bound.
+// a chatty/hung child cannot grow memory without bound. The ring is a true
+// circular buffer (head index + wrap over fixed slots), so a steady-state write
+// is O(1) and never shifts entries; the evicted oldest line is overwritten in
+// place, releasing its string.
 type stderrCapture struct {
-	mu  sync.Mutex
-	buf []string
+	mu sync.Mutex
+	// ring holds maxStderrLines fixed slots, allocated lazily on first write.
+	// nil until the first line arrives so silent children pay nothing.
+	ring []string
+	// head is the index of the oldest line (next write slot once full).
+	head int
+	// count is the number of lines stored so far, capped at maxStderrLines.
+	count int
 }
 
 const (
@@ -471,22 +480,39 @@ func (w *stderrCapture) Write(p []byte) (int, error) {
 			// buffer, which must not be mutated in place.
 			line = []byte(string(line[:cut]) + truncatedMarker)
 		}
-		if len(w.buf) == maxStderrLines {
-			// Evict in place: shifting the ring left inside its own array keeps
-			// the capacity stable, so a full ring appends without reallocating
-			// on every line.
-			w.buf = append(w.buf[:0], w.buf[1:]...)
+		if w.ring == nil {
+			w.ring = make([]string, maxStderrLines)
 		}
-		w.buf = append(w.buf, string(line))
+		// Filling: store into the next free slot. Full: overwrite ring[head]
+		// in place and advance, evicting the oldest line. Either way a write
+		// is one string assignment — O(1), never a memmove of the ring.
+		if w.count < maxStderrLines {
+			w.ring[w.count] = string(line)
+			w.count++
+		} else {
+			w.ring[w.head] = string(line)
+			w.head = (w.head + 1) % maxStderrLines
+		}
 	}
 	return n, nil
 }
 
-// snapshot returns a copy of the captured stderr tail. Concurrency-safe.
+// snapshot returns a copy of the captured stderr tail, oldest line first.
+// Concurrency-safe.
 func (w *stderrCapture) snapshot() []string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return append([]string(nil), w.buf...)
+	if w.count == 0 {
+		return nil
+	}
+	out := make([]string, 0, w.count)
+	if w.count < maxStderrLines {
+		return append(out, w.ring[:w.count]...)
+	}
+	// Full ring: the oldest line sits at head; copy in rotation order so the
+	// snapshot reads chronologically.
+	out = append(out, w.ring[w.head:]...)
+	return append(out, w.ring[:w.head]...)
 }
 
 // detach atomically prevents further use of this transport; Close may block.
