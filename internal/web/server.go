@@ -582,17 +582,25 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	// the model would lose its history and any cross-turn mutation
 	// receipts keyed on the conversation would stop matching, allowing a
 	// replayed mutation. A DB error must not block the user: log it and
-	// treat as a cold start, exactly like the router. Recomputed per
-	// inbound frame so a long-lived socket that crosses the idle boundary
-	// starts a new conversation instead of appending to a stale one.
-	conversationIDFor := func(name string) string {
+	// use the caller's fallback, exactly like the router's cold start at
+	// connect time — but on an OPEN socket the fallback is the current ID,
+	// so a transient failure (e.g. "database is locked" under load) cannot
+	// silently fork a live conversation and defeat receipt-based replay
+	// suppression. Recomputed per inbound chat frame so a long-lived socket
+	// that crosses the idle boundary starts a new conversation instead of
+	// appending to a stale one.
+	conversationIDFor := func(name, fallback string) string {
 		lastConvID, lastMsg, hasLast, err := s.db.LastMessage(r.Context(), name)
 		if err != nil {
-			log.Printf("[ws] %s: LastMessage error: %v — treating as cold start", name, err)
+			log.Printf("[ws] %s: LastMessage error: %v — keeping fallback conversation ID", name, err)
+			return fallback
 		}
 		return store.ConversationID(name, lastMsg, hasLast, lastConvID, time.Now().UTC())
 	}
-	convID := conversationIDFor(adjustedUser.Name)
+	// At connect time there is no live conversation to keep, so the
+	// fallback is a freshly minted cold-start ID.
+	convID := conversationIDFor(adjustedUser.Name,
+		store.ConversationID(adjustedUser.Name, time.Time{}, false, "", time.Now().UTC()))
 
 	var llmClient llm.Chatter
 	switch s.cfg.LLM.Provider {
@@ -642,11 +650,17 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		currentRole, currentAgeGroup := current.Role, current.AgeGroup
-		// Recompute the conversation ID per inbound frame, matching the
-		// gateway router's per-message semantics: a socket left open
+		// Recompute the conversation ID per inbound CHAT frame, matching
+		// the gateway router's per-message semantics: a socket left open
 		// across the idle boundary must start a new conversation, not
-		// append to the one minted at connect time.
-		nextConvID := conversationIDFor(current.Name)
+		// append to the one minted at connect time. Non-chat frames
+		// (keepalive pings) skip the DB read entirely — the idle-gap
+		// transition is tied to actual user activity, so a keepalive can
+		// neither fork the conversation nor cost a round-trip per frame.
+		nextConvID := convID
+		if msg.Type == "chat" {
+			nextConvID = conversationIDFor(current.Name, convID)
+		}
 		if currentRole != lastRole || currentAgeGroup != lastAgeGroup || nextConvID != convID {
 			// Recreate agent with the new effective role/ageGroup and
 			// conversation. `current` is the fully resolved config
