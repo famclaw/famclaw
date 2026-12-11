@@ -149,12 +149,13 @@ sha_verify() {
 # ── Source guard ─────────────────────────────────────────────────────────────
 # scripts/test-update-sh.sh sources this file to exercise the service-control
 # and checksum helpers; when sourced, stop here so the update flow does not
-# run. BASH_SOURCE[0] is set only when a file is sourced (it is unset under
-# the documented `curl … | bash` invocation, where $0 is the shell name), so
-# the guard must treat "unset" as "not sourced". (Sourced on Linux defines
-# the linux service_* functions above; the darwin branch only runs when
-# `uname -s` reports Darwin.)
-if [ -n "${BASH_SOURCE[0]:-}" ] && [ "${BASH_SOURCE[0]}" != "$0" ]; then
+# run. Source-only mode is opt-in via an explicit env var rather than
+# BASH_SOURCE/$0 sniffing: the documented invocation is `curl … | bash`, and
+# stdin-script semantics are not worth betting the update flow on — a
+# mis-detected "sourced" state there would skip the entire update. Only the
+# test harness sets FAMCLAW_UPDATE_SOURCE_ONLY=1 (in its sourcing subshells);
+# every real invocation path leaves it unset and runs the flow below.
+if [ "${FAMCLAW_UPDATE_SOURCE_ONLY:-0}" = "1" ]; then
     return 0
 fi
 

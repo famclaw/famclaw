@@ -17,12 +17,14 @@
 #   domain from the plist location, sudo's only the system domain, and on
 #   start failure prints an actionable hint instead of aborting silently.
 #
-# How: each case sources update.sh (its source guard stops the main flow at
-# the guard) inside a subshell with stubbed PATH tools (uname, launchctl,
-# sudo, sha256sum/shasum) and fake HOME / FAMCLAW_LAUNCHD_ROOT trees — no
-# network, no root, and no real service is ever touched. Stubs call
-# python3/tr by absolute path so isolated-PATH cases (S4, S5) work even
-# when host tools of the same name exist.
+# How: each case sources update.sh with FAMCLAW_UPDATE_SOURCE_ONLY=1 (an
+# explicit seam — the guard never sniffs BASH_SOURCE/$0, so the documented
+# `curl … | bash` invocation cannot be mistaken for sourcing) inside a
+# subshell with stubbed PATH tools (uname, launchctl, sudo, sha256sum/
+# shasum) and fake HOME / FAMCLAW_LAUNCHD_ROOT trees — no network, no root,
+# and no real service is ever touched. Stubs call python3/tr by absolute
+# path so isolated-PATH cases (S4, S5) work even when host tools of the
+# same name exist.
 #
 # Requires: bash, python3. Run: ./scripts/test-update-sh.sh
 #
@@ -43,6 +45,10 @@ fi
 
 REAL_PY="$(command -v python3 || true)"
 REAL_TR="$(command -v tr || true)"
+# G1 runs update.sh the documented way (`bash` reading a script on stdin, as
+# `curl … | bash` does). The case restricts PATH to the stub dir, so resolve
+# bash's own path first or the interpreter itself would be unreachable.
+REAL_BASH="$(command -v bash || true)"
 if [ -z "$REAL_PY" ]; then
   echo "FAIL: python3 is required (stub checksum verifiers delegate to it)" >&2
   exit 1
@@ -208,7 +214,7 @@ rc=0
 (
   export PATH="$STUB_ROOT/gnu:$STUB_ROOT/base:$PATH"
   export STUB_LOG="$LOG"
-  . "$UPDATE_SH"
+  FAMCLAW_UPDATE_SOURCE_ONLY=1 . "$UPDATE_SH"
   printf '%s  %s\n' "$GOOD_HASH" "$ARTIFACT" | sha_verify
 ) || rc=$?
 assert_zero "S1: good checksum verifies via coreutils sha256sum" "$rc"
@@ -223,7 +229,7 @@ rc=0
 (
   export PATH="$STUB_ROOT/bsd:$STUB_ROOT/base:$PATH"
   export STUB_LOG="$LOG"
-  . "$UPDATE_SH"
+  FAMCLAW_UPDATE_SOURCE_ONLY=1 . "$UPDATE_SH"
   printf '%s  %s\n' "$GOOD_HASH" "$ARTIFACT" | sha_verify
 ) || rc=$?
 assert_zero "S2: good checksum verifies via shasum fallback" "$rc"
@@ -237,7 +243,7 @@ rc=0
 (
   export PATH="$STUB_ROOT/bsd:$STUB_ROOT/base:$PATH"
   export STUB_LOG="$LOG"
-  . "$UPDATE_SH"
+  FAMCLAW_UPDATE_SOURCE_ONLY=1 . "$UPDATE_SH"
   printf '%s  %s\n' "$BAD_HASH" "$ARTIFACT" | sha_verify
 ) || rc=$?
 assert_eq "S3: bad checksum fails verification" "1" "$rc"
@@ -250,7 +256,7 @@ rc=0
 (
   export PATH="$STUB_ROOT/busybox-iso"
   export STUB_LOG="$LOG"
-  . "$UPDATE_SH"
+  FAMCLAW_UPDATE_SOURCE_ONLY=1 . "$UPDATE_SH"
   printf '%s  %s\n' "$GOOD_HASH" "$ARTIFACT" | sha_verify
 ) || rc=$?
 assert_zero "S4: good checksum verifies via sha256sum -c" "$rc"
@@ -263,7 +269,7 @@ rc=0
 err="$(
   {
     export PATH="$STUB_ROOT/base"
-    . "$UPDATE_SH"
+    FAMCLAW_UPDATE_SOURCE_ONLY=1 . "$UPDATE_SH"
     printf '%s  %s\n' "$GOOD_HASH" "$ARTIFACT" | sha_verify
   } 2>&1
 )" || rc=$?
@@ -293,7 +299,7 @@ rc=0
   export PATH="$STUB_ROOT/base:$PATH"
   export FAKE_UNAME_S=Darwin STUB_LOG="$LOG"
   export HOME="$STUB_ROOT/empty-home" FAMCLAW_LAUNCHD_ROOT="$FAKE_ROOT/"
-  . "$UPDATE_SH"
+  FAMCLAW_UPDATE_SOURCE_ONLY=1 . "$UPDATE_SH"
   service_start
 ) || rc=$?
 assert_zero "D1: service_start succeeds for the system domain" "$rc"
@@ -314,7 +320,7 @@ rc=0
   export PATH="$STUB_ROOT/base:$PATH"
   export FAKE_UNAME_S=Darwin STUB_LOG="$LOG"
   export HOME="$FAKE_HOME" FAMCLAW_LAUNCHD_ROOT="$STUB_ROOT/empty-root/"
-  . "$UPDATE_SH"
+  FAMCLAW_UPDATE_SOURCE_ONLY=1 . "$UPDATE_SH"
   service_start
 ) || rc=$?
 assert_zero "D2: service_start succeeds for the gui domain" "$rc"
@@ -335,7 +341,7 @@ rc=0
   export PATH="$STUB_ROOT/base:$PATH"
   export FAKE_UNAME_S=Darwin STUB_LOG="$LOG"
   export HOME="$FAKE_HOME3" FAMCLAW_LAUNCHD_ROOT="$STUB_ROOT/empty-root/"
-  . "$UPDATE_SH"
+  FAMCLAW_UPDATE_SOURCE_ONLY=1 . "$UPDATE_SH"
   service_start
 ) || rc=$?
 assert_zero "D3: service_start succeeds for a legacy-named agent" "$rc"
@@ -350,7 +356,7 @@ rc=0
   export PATH="$STUB_ROOT/base:$PATH"
   export FAKE_UNAME_S=Darwin STUB_LOG="$LOG" FAKE_LC_RC=125
   export HOME="$STUB_ROOT/empty-home" FAMCLAW_LAUNCHD_ROOT="$FAKE_ROOT/"
-  . "$UPDATE_SH"
+  FAMCLAW_UPDATE_SOURCE_ONLY=1 . "$UPDATE_SH"
   service_start
 ) || rc=$?
 assert_eq "D4: service_start returns launchctl's failure code" "125" "$rc"
@@ -365,7 +371,7 @@ err="$(
     export PATH="$STUB_ROOT/base:$PATH"
     export FAKE_UNAME_S=Darwin
     export HOME="$STUB_ROOT/empty-home" FAMCLAW_LAUNCHD_ROOT="$STUB_ROOT/empty-root/"
-    . "$UPDATE_SH"
+    FAMCLAW_UPDATE_SOURCE_ONLY=1 . "$UPDATE_SH"
   } 2>&1
 )" || rc=$?
 assert_eq "D5: sourcing exits 3 when no plist exists" "3" "$rc"
@@ -380,11 +386,29 @@ rc=0
   export PATH="$STUB_ROOT/base:$PATH"
   export FAKE_UNAME_S=Darwin STUB_LOG="$LOG"
   export HOME="$STUB_ROOT/empty-home" FAMCLAW_LAUNCHD_ROOT="$FAKE_ROOT"
-  . "$UPDATE_SH"
+  FAMCLAW_UPDATE_SOURCE_ONLY=1 . "$UPDATE_SH"
   service_start
 ) || rc=$?
 assert_zero "D6: service_start succeeds with a slash-less seam value" "$rc"
 assert_contains "D6: bootstrap targeted the system domain" "launchctl bootstrap system $FAKE_ROOT/Library/LaunchDaemons/com.famclaw.famclaw.plist" "$LOG"
+
+# --- G1: stdin execution (the documented `curl … | bash` path) runs the flow --
+echo ""
+echo "G1: stdin execution reaches the update flow — never a silent no-op"
+rc=0
+out="$(
+  {
+    export PATH="$STUB_ROOT/base"
+    export FAKE_UNAME_S=Linux FAMCLAW_BIN="$STUB_ROOT/empty-home/famclaw"
+    "$REAL_BASH" < "$UPDATE_SH"
+  } 2>&1
+)" || rc=$?
+assert_msg_contains "G1: banner printed → the main flow ran, not a no-op" "FamClaw updater" "$out"
+if [ "$rc" -ne 0 ]; then
+  ok "G1: the flow aborts loudly at its first missing tool (none stubbed for the download step)"
+else
+  bad "G1: stdin run unexpectedly exited 0 — that would be the silent-no-op failure mode"
+fi
 
 # --- Summary ------------------------------------------------------------------
 echo ""
