@@ -1022,7 +1022,7 @@ func main() {
 		log.Printf("Gateway: Telegram enabled")
 	}
 	if cfg.Gateways.Discord.Enabled && cfg.Gateways.Discord.Token != "" {
-		gateways = append(gateways, discord.NewWithSandbox(cfg.Gateways.Discord.Token, sandboxRoot))
+		gateways = append(gateways, discord.NewWithSandbox(cfg.Gateways.Discord.Token, sandboxRoot, cfg.Tools.SandboxScope))
 		log.Printf("Gateway: Discord enabled")
 	}
 	stopGateways := func() {}

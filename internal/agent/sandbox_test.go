@@ -4,8 +4,8 @@
 // mode added in response to PR #188 independent review findings.
 //
 // Per-conversation sandbox partitioning (replacing the shelved per-user
-// scope from issue #221) is tested via computeEffectiveSandboxRoot and
-// conversationSandboxRoot.
+// scope from issue #221) is computed by internal/sandboxpath and tested
+// both there and here via computeEffectiveSandboxRoot.
 package agent
 
 import (
@@ -235,69 +235,6 @@ func TestIsWithinDir(t *testing.T) {
 		if got != tc.want {
 			t.Errorf("isWithinDir(%q, %q) = %v, want %v", tc.path, tc.dir, got, tc.want)
 		}
-	}
-}
-
-// TestSanitizeDirName tests the sanitizeDirName function with the strict
-// allowlist approach.
-func TestSanitizeDirName(t *testing.T) {
-	tests := []struct {
-		name    string
-		input   string
-		wantErr bool
-	}{
-		{name: "valid identity", input: "alice", wantErr: false},
-		{name: "valid identity with underscore", input: "user_1", wantErr: false},
-		{name: "valid identity with dot", input: "a.b-c", wantErr: false},
-		{name: "valid identity with dash", input: "user-name", wantErr: false},
-		{name: "empty identity", input: "", wantErr: true},
-		{name: "identity with slash", input: "user/name", wantErr: true},
-		{name: "identity with backslash", input: "user\\name", wantErr: true},
-		{name: "identity with control char", input: "user\x00name", wantErr: true},
-		{name: "identity with null char", input: "user\x00name", wantErr: true},
-		{name: "identity with special char", input: "user@name", wantErr: true},
-		{name: "identity with space", input: "user name", wantErr: true},
-		{name: "identity with colon", input: "user:name", wantErr: true},
-		{name: "identity with pipe", input: "user|name", wantErr: true},
-		{name: "identity with question mark", input: "user?name", wantErr: true},
-		{name: "identity with asterisk", input: "user*name", wantErr: true},
-		{name: "identity with greater than", input: "user>name", wantErr: true},
-		{name: "identity with less than", input: "user<name", wantErr: true},
-		{name: "identity with tilde", input: "user~name", wantErr: true},
-		{name: "identity with percent", input: "user%name", wantErr: true},
-		{name: "identity with ampersand", input: "user&name", wantErr: true},
-		{name: "identity with exclamation", input: "user!name", wantErr: true},
-		{name: "identity with dollar", input: "user$name", wantErr: true},
-		{name: "identity with hash", input: "user#name", wantErr: true},
-		{name: "identity with caret", input: "user^name", wantErr: true},
-		{name: "identity with paren", input: "user(name", wantErr: true},
-		{name: "identity with bracket", input: "user[name", wantErr: true},
-		{name: "identity with brace", input: "user{name", wantErr: true},
-		{name: "identity with square bracket", input: "user[name", wantErr: true},
-		{name: "identity with comma", input: "user,name", wantErr: true},
-		{name: "identity with semicolon", input: "user;name", wantErr: true},
-		{name: "identity with equals", input: "user=name", wantErr: true},
-		{name: "identity with plus", input: "user+name", wantErr: true},
-		{name: "identity with slash in middle", input: "user/nam/e", wantErr: true},
-		{name: "identity with backslash in middle", input: "user\\nam\\e", wantErr: true},
-		{name: "reserved identity dot", input: ".", wantErr: true},
-		{name: "reserved identity dotdot", input: "..", wantErr: true},
-		{name: "long identity", input: strings.Repeat("a", 256), wantErr: true},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			_, err := sanitizeDirName(tc.input)
-			if tc.wantErr {
-				if err == nil {
-					t.Fatalf("expected error for input %q, got nil", tc.input)
-				}
-			} else {
-				if err != nil {
-					t.Fatalf("unexpected error for input %q: %v", tc.input, err)
-				}
-			}
-		})
 	}
 }
 
