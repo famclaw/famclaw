@@ -43,24 +43,67 @@ ARTIFACT_ARCHIVE="${ARTIFACT_BASE}.tar.xz"
 # ── Platform-specific service control ────────────────────────────────────────
 if [ "$OS" = "darwin" ]; then
     SERVICE_LABEL="com.famclaw.famclaw"
-    DOMAIN="gui/$(id -u)"
-    # The label-named plist is what `make install-launchd` installs; the
-    # bare com.famclaw.plist is what older installs have.
-    PLIST="${HOME}/Library/LaunchAgents/${SERVICE_LABEL}.plist"
-    if [ ! -f "$PLIST" ] && [ -f "${HOME}/Library/LaunchAgents/com.famclaw.plist" ]; then
-        PLIST="${HOME}/Library/LaunchAgents/com.famclaw.plist"
-    fi
 
-    if [ ! -f "$PLIST" ]; then
-        echo "ERROR: launchd plist not found at ${HOME}/Library/LaunchAgents/${SERVICE_LABEL}.plist" >&2
+    # launchd has two domains relevant here: "system" (LaunchDaemons — run
+    # headless, need root to load/unload) and "gui/<uid>" (per-user
+    # LaunchAgents — need an active console login session; over plain SSH on
+    # a machine with no GUI login the gui domain is inaccessible and
+    # `bootstrap` fails with error 125). Detect which domain actually owns
+    # the label instead of assuming the user agent: headless Macs run the
+    # service as a system LaunchDaemon. The label-named plist is what
+    # `make install-launchd` installs; the bare com.famclaw.plist is what
+    # older installs have.
+    #
+    # FAMCLAW_LAUNCHD_ROOT is a test seam used by scripts/test-update-sh.sh
+    # to simulate the system domain without root; it defaults to "/".
+    LAUNCHD_ROOT="${FAMCLAW_LAUNCHD_ROOT:-/}"
+    LAUNCHD_PLIST=""
+    LAUNCHD_DOMAIN=""
+    for _plist in \
+        "${LAUNCHD_ROOT}Library/LaunchDaemons/${SERVICE_LABEL}.plist" \
+        "${LAUNCHD_ROOT}Library/LaunchAgents/${SERVICE_LABEL}.plist" \
+        "${HOME}/Library/LaunchAgents/${SERVICE_LABEL}.plist" \
+        "${LAUNCHD_ROOT}Library/LaunchDaemons/com.famclaw.plist" \
+        "${LAUNCHD_ROOT}Library/LaunchAgents/com.famclaw.plist" \
+        "${HOME}/Library/LaunchAgents/com.famclaw.plist"; do
+        if [ -f "$_plist" ]; then
+            LAUNCHD_PLIST="$_plist"
+            case "$_plist" in
+                */Library/LaunchDaemons/*) LAUNCHD_DOMAIN="system" ;;
+                *)                         LAUNCHD_DOMAIN="gui/$(id -u)" ;;
+            esac
+            break
+        fi
+    done
+
+    if [ -z "$LAUNCHD_PLIST" ]; then
+        echo "ERROR: launchd plist for ${SERVICE_LABEL} not found (checked ${LAUNCHD_ROOT}Library/LaunchDaemons/, ${LAUNCHD_ROOT}Library/LaunchAgents/ and ${HOME}/Library/LaunchAgents/)" >&2
         echo "       Install it with 'make install-launchd' (substitutes FAMCLAW_DIR + CURRENT_USER in scripts/com.famclaw.plist)" >&2
         echo "       or move an existing ~/Library/LaunchAgents/com.famclaw.plist to ${SERVICE_LABEL}.plist." >&2
         exit 3
     fi
 
-    service_stop()   { launchctl bootout "${DOMAIN}/${SERVICE_LABEL}" 2>/dev/null || true; }
-    service_start()  { launchctl bootstrap "$DOMAIN" "$PLIST"; }
-    service_active() { launchctl print "${DOMAIN}/${SERVICE_LABEL}" >/dev/null 2>&1; }
+    # Only the system domain needs root; a gui-domain job belongs to the
+    # caller's own login session.
+    launchd_as_root() {
+        if [ "$LAUNCHD_DOMAIN" = "system" ] && [ "$(id -u)" -ne 0 ]; then
+            sudo launchctl "$@"
+        else
+            launchctl "$@"
+        fi
+    }
+
+    service_stop()   { launchd_as_root bootout "${LAUNCHD_DOMAIN}/${SERVICE_LABEL}" 2>/dev/null || true; }
+    service_start()  { launchd_as_root bootstrap "$LAUNCHD_DOMAIN" "$LAUNCHD_PLIST"; }
+    service_active() { launchd_as_root print "${LAUNCHD_DOMAIN}/${SERVICE_LABEL}" >/dev/null 2>&1; }
+    service_restart_hint() {
+        if [ "$LAUNCHD_DOMAIN" = "system" ]; then
+            echo "    Manual restart: sudo launchctl kickstart -k ${LAUNCHD_DOMAIN}/${SERVICE_LABEL}"
+            echo "    (or, if the job is unloaded: sudo launchctl bootstrap system ${LAUNCHD_PLIST})"
+        else
+            echo "    Manual restart: launchctl bootstrap ${LAUNCHD_DOMAIN} ${LAUNCHD_PLIST} (needs a console/GUI login session)"
+        fi
+    }
 else
     SERVICE="${FAMCLAW_SERVICE:-famclaw}"
     SERVICE_LABEL="$SERVICE"
@@ -68,6 +111,47 @@ else
     service_stop()   { sudo systemctl stop "$SERVICE" 2>/dev/null || true; }
     service_start()  { sudo systemctl start "$SERVICE"; }
     service_active() { systemctl is-active --quiet "$SERVICE"; }
+    service_restart_hint() { echo "    Manual restart: sudo systemctl start ${SERVICE}"; }
+fi
+
+# ── Checksum verifier selection ──────────────────────────────────────────────
+# macOS's /sbin/sha256sum is the BSD variant, which does NOT support `-c`
+# stdin verification (it prints usage and exits 1) — preferring it
+# unconditionally reported provably-good artifacts as "Checksum mismatch".
+# Use sha256sum only when it is the coreutils implementation (GNU or
+# uutils); otherwise fall back to shasum (ships with macOS, supports
+# `-a 256 -c`), and finally to any sha256sum that may support -c
+# (e.g. BusyBox).
+sha_verify() {
+    local ver=""
+    if command -v sha256sum >/dev/null 2>&1; then
+        ver=$(sha256sum --version 2>/dev/null || true)
+    fi
+    case "$ver" in
+        *coreutils*)
+            sha256sum -c >/dev/null 2>&1 ;;
+        *)
+            if command -v shasum >/dev/null 2>&1; then
+                shasum -a 256 -c >/dev/null 2>&1
+            elif [ -n "$ver" ]; then
+                sha256sum -c >/dev/null 2>&1
+            else
+                echo "error: no checksum tool available" >&2
+                return 1
+            fi ;;
+    esac
+}
+
+# ── Source guard ─────────────────────────────────────────────────────────────
+# scripts/test-update-sh.sh sources this file to exercise the service-control
+# and checksum helpers; when sourced, stop here so the update flow does not
+# run. BASH_SOURCE[0] is set only when a file is sourced (it is unset under
+# the documented `curl … | bash` invocation, where $0 is the shell name), so
+# the guard must treat "unset" as "not sourced". (Sourced on Linux defines
+# the linux service_* functions above; the darwin branch only runs when
+# `uname -s` reports Darwin.)
+if [ -n "${BASH_SOURCE[0]:-}" ] && [ "${BASH_SOURCE[0]}" != "$0" ]; then
+    return 0
 fi
 
 # Need sudo to write the binary if the target dir isn't user-writable
@@ -99,16 +183,6 @@ curl -fsSL "${RELEASE_BASE}/checksums.txt" -o "${TMP}/checksums.txt"
 
 # ── Verify checksum (goreleaser convention: single checksums.txt with all hashes) ──
 echo "  Verifying checksum..."
-sha_verify() {
-    if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum -c
-    elif command -v shasum >/dev/null 2>&1; then
-        shasum -a 256 -c
-    else
-        echo "error: no checksum tool available" >&2
-        exit 1
-    fi >/dev/null 2>&1
-}
 (
     cd "$TMP"
     # Extract just the line for our artifact and pipe it to the OS-appropriate verifier
@@ -150,7 +224,19 @@ $SUDO mkdir -p "$(dirname "$BINARY")"
 $SUDO chmod +x "$BINARY"
 
 echo "  Starting service..."
-service_start
+# A start failure must NOT abort under set -e before any rollback path runs
+# (v0.16.1 Mac update: `launchctl bootstrap gui/501 ...` → error 125 over
+# SSH killed the script after the binary swap, leaving the service down with
+# no guidance). Report the failure with an actionable restart hint instead.
+if ! service_start; then
+    echo "  ⚠ Could not start ${SERVICE_LABEL} from this session — the new binary IS installed." >&2
+    echo "    If the service is not running, restart it manually:" >&2
+    service_restart_hint >&2
+    if [ -f "$BACKUP" ]; then
+        echo "    Previous binary backup: ${BACKUP}" >&2
+    fi
+    exit 1
+fi
 
 # ── Verify startup ───────────────────────────────────────────────────────────
 echo "  Waiting up to ${TIMEOUT}s for service to become active..."
@@ -173,11 +259,12 @@ echo "  ✗ New binary failed to become active within ${TIMEOUT}s — rolling ba
 if [ -f "$BACKUP" ]; then
     $SUDO cp "$BACKUP" "$BINARY"
     $SUDO chmod +x "$BINARY"
-    service_start
-    if service_active; then
+    # Guard against set -e: a failing restart here must still report, not abort.
+    if service_start && service_active; then
         echo "  ↻ Rolled back to previous binary." >&2
     else
         echo "  ⚠ Rollback also failed — manual intervention needed." >&2
+        service_restart_hint >&2
     fi
 else
     echo "  ⚠ No backup available — manual intervention needed." >&2

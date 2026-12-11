@@ -1,0 +1,382 @@
+#!/usr/bin/env bash
+# scripts/test-update-sh.sh
+#
+# Regression tests for the two defects in scripts/update.sh found during the
+# v0.16.1 Butler update on a headless Mac over SSH:
+#
+#   Defect 1 (checksum gate): macOS's /sbin/sha256sum is the BSD variant,
+#   which does not support `-c` stdin verification (prints usage, exits 1).
+#   Preferring it unconditionally reported provably-good artifacts as
+#   "Checksum mismatch". The fix detects coreutils (GNU/uutils) via
+#   `--version` and otherwise falls back to `shasum -a 256 -c`.
+#
+#   Defect 2 (launchd domain): the updater hardcoded the gui/$(id -u) domain.
+#   Headless Macs run famclaw as a system LaunchDaemon; over plain SSH the
+#   gui domain is inaccessible, so `launchctl bootstrap` failed with error
+#   125 and the script aborted after the binary swap. The fix detects the
+#   domain from the plist location, sudo's only the system domain, and on
+#   start failure prints an actionable hint instead of aborting silently.
+#
+# How: each case sources update.sh (its source guard stops the main flow at
+# the guard) inside a subshell with stubbed PATH tools (uname, launchctl,
+# sudo, sha256sum/shasum) and fake HOME / FAMCLAW_LAUNCHD_ROOT trees — no
+# network, no root, and no real service is ever touched. Stubs call
+# python3/tr by absolute path so isolated-PATH cases (S4, S5) work even
+# when host tools of the same name exist.
+#
+# Requires: bash, python3. Run: ./scripts/test-update-sh.sh
+#
+# Shellcheck notes: every case runs inside its own subshell and exports
+# stub env vars (PATH, STUB_LOG, FAKE_*) there — the SC2030/SC2031 "local
+# modification" warnings are the intended isolation mechanism. update.sh is
+# sourced via a variable (SC1090) because its path is resolved at runtime.
+# shellcheck disable=SC1090,SC2030,SC2031
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+UPDATE_SH="${SCRIPT_DIR}/update.sh"
+
+if [ ! -f "$UPDATE_SH" ]; then
+  echo "FAIL: update.sh not found at $UPDATE_SH" >&2
+  exit 1
+fi
+
+REAL_PY="$(command -v python3 || true)"
+REAL_TR="$(command -v tr || true)"
+if [ -z "$REAL_PY" ]; then
+  echo "FAIL: python3 is required (stub checksum verifiers delegate to it)" >&2
+  exit 1
+fi
+if [ -z "$REAL_TR" ]; then
+  echo "FAIL: tr is required for the uname stub environment" >&2
+  exit 1
+fi
+
+# --- test helpers -----------------------------------------------------------
+pass=0
+fail=0
+ok()    { printf '  \033[32m✓\033[0m %s\n' "$1"; pass=$((pass + 1)); }
+bad()   { printf '  \033[31m✗\033[0m %s\n' "$1" >&2; fail=$((fail + 1)); }
+assert_eq()          { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (got '$2', want '$3')"; fi; }
+assert_zero()        { if [ "$2" -eq 0 ]; then ok "$1"; else bad "$1 (expected 0, got $2)"; fi; }
+assert_contains()    { if grep -q "$2" "$3" 2>/dev/null; then ok "$1"; else bad "$1 (pattern '$2' not found in '$3')"; fi; }
+assert_not_contains(){ if grep -q "$2" "$3" 2>/dev/null; then bad "$1 (unexpected pattern '$2' found in '$3')"; else ok "$1"; fi; }
+assert_msg_contains(){ if printf '%s' "$3" | grep -q "$2" 2>/dev/null; then ok "$1"; else bad "$1 (pattern '$2' not found in message '$3')"; fi; }
+
+CLEANUP=()
+cleanup() {
+  for p in "${CLEANUP[@]:-}"; do rm -rf "$p"; done
+}
+trap cleanup EXIT
+
+STUB_ROOT="$(mktemp -d)"
+CLEANUP+=("$STUB_ROOT")
+mkdir -p "$STUB_ROOT/gnu" "$STUB_ROOT/bsd" "$STUB_ROOT/busybox" "$STUB_ROOT/base" \
+         "$STUB_ROOT/empty-home" "$STUB_ROOT/empty-root"
+
+# --- checksum-verifier stubs ------------------------------------------------
+# The python verifier mirrors the real tools: reads "<hash>  <filename>"
+# lines from stdin, exits 0 on match / 1 on mismatch. Heredocs below are
+# unquoted so $REAL_PY / $PY_VERIFIER expand at generation time; \$ escapes
+# keep the generated stubs' own variables literal.
+read -r -d '' PY_VERIFIER <<'PYEOF' || true
+import hashlib
+import sys
+
+ok = True
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    parts = line.split()
+    if len(parts) < 2:
+        ok = False
+        continue
+    try:
+        with open(parts[-1], "rb") as fh:
+            got = hashlib.sha256(fh.read()).hexdigest()
+    except OSError:
+        ok = False
+        continue
+    if got != parts[0]:
+        ok = False
+sys.exit(0 if ok else 1)
+PYEOF
+
+# The verifier lives in its own file so stubs can call it with the checksum
+# lines still on stdin (`python3 - <<EOF` would consume stdin as the script).
+VERIFY_PY="$STUB_ROOT/verify.py"
+printf '%s\n' "$PY_VERIFIER" > "$VERIFY_PY"
+
+# GNU coreutils sha256sum: --version mentions coreutils; -c verifies.
+cat > "$STUB_ROOT/gnu/sha256sum" <<STUB
+#!/bin/sh
+echo "sha256sum \$*" >> "\${STUB_LOG:-/dev/null}"
+case "\$*" in
+  *--version*) echo "sha256sum (GNU coreutils) 9.4" ;;
+  *-c*) "$REAL_PY" "$VERIFY_PY" ;;
+  *) echo "usage: sha256sum [-hbsv] [FILE]..." >&2; exit 1 ;;
+esac
+STUB
+chmod +x "$STUB_ROOT/gnu/sha256sum"
+
+# shasum: supports `-a 256 -c` (the macOS fallback). Present in BOTH the gnu
+# and bsd stub dirs so S1 can prove sha256sum is preferred and S2/S3 that the
+# fallback engages.
+cat > "$STUB_ROOT/gnu/shasum" <<STUB
+#!/bin/sh
+echo "shasum \$*" >> "\${STUB_LOG:-/dev/null}"
+case "\$*" in
+  *-c*) "$REAL_PY" "$VERIFY_PY" ;;
+  *) echo "usage: shasum [-a algorithm] [file ...]" >&2; exit 1 ;;
+esac
+STUB
+chmod +x "$STUB_ROOT/gnu/shasum"
+cp "$STUB_ROOT/gnu/shasum" "$STUB_ROOT/bsd/shasum"
+
+# BSD sha256sum (the macOS defect): no --version support, -c prints usage
+# and exits 1 — exactly what /sbin/sha256sum does on macOS.
+cat > "$STUB_ROOT/bsd/sha256sum" <<'STUB'
+#!/bin/sh
+echo "sha256sum $*" >> "${STUB_LOG:-/dev/null}"
+echo "usage: sha256sum [-hbsv] [FILE]..." >&2
+exit 1
+STUB
+chmod +x "$STUB_ROOT/bsd/sha256sum"
+
+# BusyBox-style sha256sum: --version does NOT say coreutils, but -c works.
+cat > "$STUB_ROOT/busybox/sha256sum" <<STUB
+#!/bin/sh
+echo "sha256sum \$*" >> "\${STUB_LOG:-/dev/null}"
+case "\$*" in
+  *--version*) echo "sha256sum from BusyBox v1.36.1" ;;
+  *-c*) "$REAL_PY" "$VERIFY_PY" ;;
+  *) echo "usage: sha256sum [-hbsv] [FILE]..." >&2; exit 1 ;;
+esac
+STUB
+chmod +x "$STUB_ROOT/busybox/sha256sum"
+
+# Isolated dir for S4: busybox sha256sum + only the tools update.sh needs at
+# source time. No $PATH suffix, so a host sha256sum/shasum can never leak in.
+mkdir -p "$STUB_ROOT/busybox-iso"
+cp "$STUB_ROOT/busybox/sha256sum" "$STUB_ROOT/busybox-iso/"
+
+# --- platform stubs ----------------------------------------------------------
+cat > "$STUB_ROOT/base/uname" <<'STUB'
+#!/bin/sh
+case "$1" in
+  -s) echo "${FAKE_UNAME_S:-Linux}" ;;
+  -m) echo "${FAKE_UNAME_M:-x86_64}" ;;
+  *) exit 64 ;;
+esac
+STUB
+chmod +x "$STUB_ROOT/base/uname"
+
+cat > "$STUB_ROOT/base/tr" <<STUB
+#!/bin/sh
+exec "$REAL_TR" "\$@"
+STUB
+chmod +x "$STUB_ROOT/base/tr"
+cp "$STUB_ROOT/base/tr" "$STUB_ROOT/busybox-iso/tr"
+cp "$STUB_ROOT/base/uname" "$STUB_ROOT/busybox-iso/uname"
+
+cat > "$STUB_ROOT/base/launchctl" <<'STUB'
+#!/bin/sh
+echo "launchctl $*" >> "${STUB_LOG:-/dev/null}"
+exit "${FAKE_LC_RC:-0}"
+STUB
+chmod +x "$STUB_ROOT/base/launchctl"
+
+cat > "$STUB_ROOT/base/sudo" <<'STUB'
+#!/bin/sh
+echo "sudo $*" >> "${STUB_LOG:-/dev/null}"
+exec "$@"
+STUB
+chmod +x "$STUB_ROOT/base/sudo"
+
+# A payload file whose real SHA256 the tests compute with python3.
+ARTIFACT="$STUB_ROOT/artifact.bin"
+printf 'famclaw-test-artifact-payload\n' > "$ARTIFACT"
+GOOD_HASH="$("$REAL_PY" -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$ARTIFACT")"
+BAD_HASH="0000000000000000000000000000000000000000000000000000000000000000"
+
+# --- S1: GNU coreutils sha256sum is preferred; shasum must not be called -----
+echo ""
+echo "S1: GNU coreutils sha256sum preferred (shasum never called)"
+LOG="$STUB_ROOT/s1.log"; : > "$LOG"
+rc=0
+(
+  export PATH="$STUB_ROOT/gnu:$STUB_ROOT/base:$PATH"
+  export STUB_LOG="$LOG"
+  . "$UPDATE_SH"
+  printf '%s  %s\n' "$GOOD_HASH" "$ARTIFACT" | sha_verify
+) || rc=$?
+assert_zero "S1: good checksum verifies via coreutils sha256sum" "$rc"
+assert_contains "S1: sha256sum -c was used" "^sha256sum -c" "$LOG"
+assert_not_contains "S1: shasum was not called" "^shasum " "$LOG"
+
+# --- S2: BSD sha256sum (no -c) falls back to shasum — defect 1 ---------------
+echo ""
+echo "S2: BSD sha256sum falls back to shasum -a 256 -c (defect 1)"
+LOG="$STUB_ROOT/s2.log"; : > "$LOG"
+rc=0
+(
+  export PATH="$STUB_ROOT/bsd:$STUB_ROOT/base:$PATH"
+  export STUB_LOG="$LOG"
+  . "$UPDATE_SH"
+  printf '%s  %s\n' "$GOOD_HASH" "$ARTIFACT" | sha_verify
+) || rc=$?
+assert_zero "S2: good checksum verifies via shasum fallback" "$rc"
+assert_contains "S2: shasum -a 256 -c was used" "^shasum -a 256 -c" "$LOG"
+
+# --- S3: the shasum fallback still detects a bad checksum --------------------
+echo ""
+echo "S3: shasum fallback detects a tampered checksum"
+LOG="$STUB_ROOT/s3.log"; : > "$LOG"
+rc=0
+(
+  export PATH="$STUB_ROOT/bsd:$STUB_ROOT/base:$PATH"
+  export STUB_LOG="$LOG"
+  . "$UPDATE_SH"
+  printf '%s  %s\n' "$BAD_HASH" "$ARTIFACT" | sha_verify
+) || rc=$?
+assert_eq "S3: bad checksum fails verification" "1" "$rc"
+
+# --- S4: BusyBox sha256sum (supports -c, not coreutils) is used directly -----
+echo ""
+echo "S4: BusyBox-style sha256sum used when no shasum exists"
+LOG="$STUB_ROOT/s4.log"; : > "$LOG"
+rc=0
+(
+  export PATH="$STUB_ROOT/busybox-iso"
+  export STUB_LOG="$LOG"
+  . "$UPDATE_SH"
+  printf '%s  %s\n' "$GOOD_HASH" "$ARTIFACT" | sha_verify
+) || rc=$?
+assert_zero "S4: good checksum verifies via sha256sum -c" "$rc"
+assert_contains "S4: sha256sum -c was used" "^sha256sum -c" "$LOG"
+
+# --- S5: no checksum tool at all → clear error, non-zero ---------------------
+echo ""
+echo "S5: no checksum tool available"
+rc=0
+err="$(
+  {
+    export PATH="$STUB_ROOT/base"
+    . "$UPDATE_SH"
+    printf '%s  %s\n' "$GOOD_HASH" "$ARTIFACT" | sha_verify
+  } 2>&1
+)" || rc=$?
+assert_eq "S5: sha_verify fails without any tool" "1" "$rc"
+assert_msg_contains "S5: error explains no checksum tool" "no checksum tool available" "$err"
+
+# --- D1: system LaunchDaemon detected → bootstrap system via sudo ------------
+echo ""
+echo "D1: system LaunchDaemon → sudo launchctl bootstrap system (defect 2)"
+FAKE_ROOT="$STUB_ROOT/d1-root"
+mkdir -p "$FAKE_ROOT/Library/LaunchDaemons"
+cat > "$FAKE_ROOT/Library/LaunchDaemons/com.famclaw.famclaw.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+  <dict>
+    <key>Label</key><string>com.famclaw.famclaw</string>
+    <key>ProgramArguments</key><array><string>/usr/local/bin/famclaw</string></array>
+    <key>RunAtLoad</key><true/>
+    <key>KeepAlive</key><true/>
+  </dict>
+</plist>
+PLIST
+LOG="$STUB_ROOT/d1.log"; : > "$LOG"
+rc=0
+(
+  export PATH="$STUB_ROOT/base:$PATH"
+  export FAKE_UNAME_S=Darwin STUB_LOG="$LOG"
+  export HOME="$STUB_ROOT/empty-home" FAMCLAW_LAUNCHD_ROOT="$FAKE_ROOT/"
+  . "$UPDATE_SH"
+  service_start
+) || rc=$?
+assert_zero "D1: service_start succeeds for the system domain" "$rc"
+assert_contains "D1: bootstrap targeted the system domain" "launchctl bootstrap system $FAKE_ROOT/Library/LaunchDaemons/com.famclaw.famclaw.plist" "$LOG"
+if [ "$(id -u)" -ne 0 ]; then
+  assert_contains "D1: system domain invoked via sudo" "^sudo launchctl bootstrap system" "$LOG"
+fi
+
+# --- D2: user LaunchAgent → bootstrap gui/<uid>, no sudo ---------------------
+echo ""
+echo "D2: user LaunchAgent → launchctl bootstrap gui/<uid> without sudo"
+FAKE_HOME="$STUB_ROOT/d2-home"
+mkdir -p "$FAKE_HOME/Library/LaunchAgents"
+cp "$FAKE_ROOT/Library/LaunchDaemons/com.famclaw.famclaw.plist" "$FAKE_HOME/Library/LaunchAgents/com.famclaw.famclaw.plist"
+LOG="$STUB_ROOT/d2.log"; : > "$LOG"
+rc=0
+(
+  export PATH="$STUB_ROOT/base:$PATH"
+  export FAKE_UNAME_S=Darwin STUB_LOG="$LOG"
+  export HOME="$FAKE_HOME" FAMCLAW_LAUNCHD_ROOT="$STUB_ROOT/empty-root/"
+  . "$UPDATE_SH"
+  service_start
+) || rc=$?
+assert_zero "D2: service_start succeeds for the gui domain" "$rc"
+assert_contains "D2: bootstrap targeted gui/<uid>" "launchctl bootstrap gui/$(id -u) $FAKE_HOME/Library/LaunchAgents/com.famclaw.famclaw.plist" "$LOG"
+if [ "$(id -u)" -ne 0 ]; then
+  assert_not_contains "D2: gui domain did not use sudo" "^sudo " "$LOG"
+fi
+
+# --- D3: legacy com.famclaw.plist name is still detected ---------------------
+echo ""
+echo "D3: legacy com.famclaw.plist filename still detected"
+FAKE_HOME3="$STUB_ROOT/d3-home"
+mkdir -p "$FAKE_HOME3/Library/LaunchAgents"
+cp "$FAKE_ROOT/Library/LaunchDaemons/com.famclaw.famclaw.plist" "$FAKE_HOME3/Library/LaunchAgents/com.famclaw.plist"
+LOG="$STUB_ROOT/d3.log"; : > "$LOG"
+rc=0
+(
+  export PATH="$STUB_ROOT/base:$PATH"
+  export FAKE_UNAME_S=Darwin STUB_LOG="$LOG"
+  export HOME="$FAKE_HOME3" FAMCLAW_LAUNCHD_ROOT="$STUB_ROOT/empty-root/"
+  . "$UPDATE_SH"
+  service_start
+) || rc=$?
+assert_zero "D3: service_start succeeds for a legacy-named agent" "$rc"
+assert_contains "D3: bootstrap targeted gui/<uid>" "launchctl bootstrap gui/$(id -u)" "$LOG"
+
+# --- D4: launchctl bootstrap failure (error 125) propagates -------------------
+echo ""
+echo "D4: launchctl bootstrap error 125 propagates as non-zero rc"
+LOG="$STUB_ROOT/d4.log"; : > "$LOG"
+rc=0
+(
+  export PATH="$STUB_ROOT/base:$PATH"
+  export FAKE_UNAME_S=Darwin STUB_LOG="$LOG" FAKE_LC_RC=125
+  export HOME="$STUB_ROOT/empty-home" FAMCLAW_LAUNCHD_ROOT="$FAKE_ROOT/"
+  . "$UPDATE_SH"
+  service_start
+) || rc=$?
+assert_eq "D4: service_start returns launchctl's failure code" "125" "$rc"
+assert_contains "D4: bootstrap was attempted in the system domain" "launchctl bootstrap system" "$LOG"
+
+# --- D5: no plist anywhere → exit 3 with actionable guidance ------------------
+echo ""
+echo "D5: missing launchd plist exits 3 with guidance"
+rc=0
+err="$(
+  {
+    export PATH="$STUB_ROOT/base:$PATH"
+    export FAKE_UNAME_S=Darwin
+    export HOME="$STUB_ROOT/empty-home" FAMCLAW_LAUNCHD_ROOT="$STUB_ROOT/empty-root/"
+    . "$UPDATE_SH"
+  } 2>&1
+)" || rc=$?
+assert_eq "D5: sourcing exits 3 when no plist exists" "3" "$rc"
+assert_msg_contains "D5: error names the missing plist" "plist for com.famclaw.famclaw not found" "$err"
+
+# --- Summary ------------------------------------------------------------------
+echo ""
+echo "────────────────────────────────────────────────────"
+echo " update.sh regression tests: ${pass} passed, ${fail} failed"
+echo "────────────────────────────────────────────────────"
+if [ "$fail" -ne 0 ]; then
+  exit 1
+fi
+echo "ALL PASS"
