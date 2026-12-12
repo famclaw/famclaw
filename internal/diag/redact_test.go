@@ -63,6 +63,30 @@ func TestRedact_Table(t *testing.T) {
 			contain:    []string{redactedText},
 		},
 		{
+			name:       "basic auth header",
+			in:         "upstream 401 for Authorization: Basic Zm9vOmJhcg== retry later", // fake basic-auth creds
+			notContain: []string{"Zm9vOmJhcg=="},
+			contain:    []string{redactedText},
+		},
+		{
+			name:       "prose after basic is not a credential",
+			in:         "basic authentication failed after the proxy upgrade",
+			notContain: []string{redactedText, redactedURL, redactedMail},
+			contain:    []string{"basic authentication failed"},
+		},
+		{
+			name:       "aws access key id",
+			in:         "aws sdk: AKIAFAKEKEY123456789 rejected signature", // fake AWS key shape
+			notContain: []string{"AKIAFAKEKEY123456789"},                   // fake key shape repeated in the assertion
+			contain:    []string{redactedText},
+		},
+		{
+			name:       "non-http URL schemes redacted wholesale",
+			in:         "dial postgres://fake:fake@db.internal:5432/app, wss://gw.internal/stream and grpc://svc.internal:9000/rpc all failed",
+			notContain: []string{"db.internal", "gw.internal", "svc.internal", "fake:fake@"},
+			contain:    []string{redactedURL},
+		},
+		{
 			name:       "key=value secret",
 			in:         "upstream rejected api_key=supersecret123 value",
 			notContain: []string{"supersecret123"},

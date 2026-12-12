@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -114,6 +115,47 @@ func TestDiagnosticsRoute_FailsClosedWithoutSessions(t *testing.T) {
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("status = %d, want 401\nbody: %s", rec.Code, rec.Body.String())
 	}
+}
+
+// TestDiagService_ConcurrentSetAndReport pins that the diagnostics service
+// pointer is safe to swap while request handlers read it: SetDiagService
+// replaces the whole pointer under diagMu and handleDiagnostics reads it
+// through getDiag, so concurrent -race runs must see no data race and every
+// response must be a well-formed report. The seed SetDiagService call
+// guarantees a non-nil service before any reader runs, so readers assert a
+// 200 instead of racing the nil initial state.
+func TestDiagService_ConcurrentSetAndReport(t *testing.T) {
+	s := newDiagTestServer(t)
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	newService := func() *diag.Service {
+		tr := diag.NewTracer(0, nil)
+		tr.RecordMCPCall("cal", "list_events", time.Millisecond, nil)
+		return diag.NewService(tr, diag.NewLogRing(0), nil, func() time.Time { return base })
+	}
+	s.SetDiagService(newService())
+
+	const goroutines = 50
+	var wg sync.WaitGroup
+	wg.Add(goroutines * 2)
+	for i := 0; i < goroutines; i++ {
+		go func() {
+			defer wg.Done()
+			s.SetDiagService(newService())
+		}()
+		go func() {
+			defer wg.Done()
+			code, body := getDiagnostics(t, s, "/api/diagnostics")
+			if code != http.StatusOK {
+				t.Errorf("status = %d, want 200\nbody: %s", code, body)
+				return
+			}
+			var rep diag.Report
+			if err := json.Unmarshal([]byte(body), &rep); err != nil {
+				t.Errorf("unmarshal report: %v\nbody: %s", err, body)
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 type errSecrets struct{}

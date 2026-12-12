@@ -25,8 +25,11 @@ const (
 
 // DiagReportDefinition returns the parent-only self-diagnostics tool:
 // tool health, recent MCP call traces, and recent application log lines,
-// all in plain language and fully redacted (no API keys, tokens, URLs,
-// emails or passwords ever appear in the output).
+// all in plain language. Error details and log lines pass through
+// diag.Redact, which strips known secret shapes (URLs, emails, vendor
+// tokens, bearer/basic credentials, secret-like assignments); content
+// matching no known shape can pass through, so the report is a
+// convenience, never a guaranteed-safe channel for arbitrary text.
 func DiagReportDefinition() agentcore.Tool {
 	return agentcore.Tool{
 		Name: toolNameDiagReport,
