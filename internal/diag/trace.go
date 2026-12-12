@@ -1,0 +1,153 @@
+package diag
+
+import (
+	"sort"
+	"sync"
+	"time"
+)
+
+// MaxTraceRecords bounds the in-memory MCP call trace so a long-running
+// instance cannot grow the ring without limit.
+const MaxTraceRecords = 512
+
+// maxErrorDetailChars bounds the redacted error detail kept per record.
+const maxErrorDetailChars = 200
+
+// CallRecord is one traced MCP tool-call outcome. Error text is stored
+// only after Redact, and the class drives the plain-language explanation.
+type CallRecord struct {
+	Time        time.Time `json:"time"`
+	Server      string    `json:"server"`
+	Tool        string    `json:"tool"`
+	DurationMS  int64     `json:"duration_ms"`
+	OK          bool      `json:"ok"`
+	ErrorClass  string    `json:"error_class,omitempty"`
+	ErrorDetail string    `json:"error_detail,omitempty"`
+	Explanation string    `json:"explanation,omitempty"`
+}
+
+// ServerCallStats aggregates traced calls for one MCP server.
+type ServerCallStats struct {
+	Server              string     `json:"server"`
+	Calls               int        `json:"calls"`
+	Failures            int        `json:"failures"`
+	ConsecutiveFailures int        `json:"consecutive_failures"`
+	LastCall            *time.Time `json:"last_call,omitempty"`
+	LastErrorClass      string     `json:"last_error_class,omitempty"`
+}
+
+// Tracer is a thread-safe bounded ring of MCP call outcomes feeding the
+// tool health dashboard and the diag_report admin tool. It implements the
+// mcp.CallTracer interface (structurally — the mcp package declares the
+// interface, so diag does not import mcp).
+type Tracer struct {
+	mu      sync.Mutex
+	records []CallRecord
+	cap     int
+	nowFn   func() time.Time
+}
+
+// NewTracer returns a Tracer holding at most capacity records.
+// capacity <= 0 selects MaxTraceRecords. nowFn is injectable for tests.
+func NewTracer(capacity int, nowFn func() time.Time) *Tracer {
+	if capacity <= 0 {
+		capacity = MaxTraceRecords
+	}
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	return &Tracer{cap: capacity, nowFn: nowFn}
+}
+
+// RecordMCPCall stores one call outcome. err may be nil (success); its
+// text is redacted before storage and classified for the explanation.
+func (t *Tracer) RecordMCPCall(server, tool string, duration time.Duration, err error) {
+	rec := CallRecord{
+		Time:       t.nowFn(),
+		Server:     server,
+		Tool:       tool,
+		DurationMS: duration.Milliseconds(),
+		OK:         err == nil,
+	}
+	if err != nil {
+		rec.ErrorClass = Classify(err)
+		rec.Explanation = PlainExplanation(rec.ErrorClass)
+		rec.ErrorDetail = truncate(RedactError(err), maxErrorDetailChars)
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.records = append(t.records, rec)
+	if over := len(t.records) - t.cap; over > 0 {
+		t.records = append(t.records[:0], t.records[over:]...)
+	}
+}
+
+// Recent returns up to limit of the newest records, newest first.
+// limit <= 0 returns all held records.
+func (t *Tracer) Recent(limit int) []CallRecord {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if limit <= 0 || limit > len(t.records) {
+		limit = len(t.records)
+	}
+	out := make([]CallRecord, 0, limit)
+	for i := len(t.records) - 1; i >= 0 && len(out) < limit; i-- {
+		out = append(out, t.records[i])
+	}
+	return out
+}
+
+// ServerStats aggregates the held records per server, sorted by name.
+// ConsecutiveFailures counts the trailing run of failed calls (0 after a
+// success), which is what the dashboard uses to flag a degrading server.
+func (t *Tracer) ServerStats() []ServerCallStats {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	type agg struct {
+		calls, failures, consec int
+		last                    time.Time
+		lastClass               string
+	}
+	byServer := make(map[string]*agg, 8)
+	for _, r := range t.records {
+		a := byServer[r.Server]
+		if a == nil {
+			a = &agg{}
+			byServer[r.Server] = a
+		}
+		a.calls++
+		if r.OK {
+			a.consec = 0
+			a.last = r.Time
+			continue
+		}
+		a.failures++
+		a.consec++
+		a.last = r.Time
+		a.lastClass = r.ErrorClass
+	}
+	out := make([]ServerCallStats, 0, len(byServer))
+	for name, a := range byServer {
+		st := ServerCallStats{
+			Server:              name,
+			Calls:               a.calls,
+			Failures:            a.failures,
+			ConsecutiveFailures: a.consec,
+			LastErrorClass:      a.lastClass,
+		}
+		if !a.last.IsZero() {
+			ts := a.last
+			st.LastCall = &ts
+		}
+		out = append(out, st)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Server < out[j].Server })
+	return out
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "…"
+}

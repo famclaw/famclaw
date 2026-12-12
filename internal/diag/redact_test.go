@@ -1,0 +1,134 @@
+package diag
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+)
+
+func TestRedact_Table(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		// substrings that must NOT appear in the redacted output
+		notContain []string
+		// substrings that MUST appear (structure markers preserved)
+		contain []string
+	}{
+		{
+			name:       "openai-style key",
+			in:         "failed with sk-proj-abcdefgh1234567890 key",
+			notContain: []string{"sk-proj-abcdefgh1234567890"},
+			contain:    []string{redactedText},
+		},
+		{
+			name:       "github token",
+			in:         "ghp_abcdefghijklmnopqrstuvwxyz123456 rejected",
+			notContain: []string{"ghp_abcdefghijklmnopqrstuvwxyz123456"},
+			contain:    []string{redactedText},
+		},
+		{
+			name:       "telegram bot token",
+			in:         "bot 123456789:AAHdqTcvCH1vGWJxfSeof5DsDl5paKCPnk unauthorized",
+			notContain: []string{"123456789:AAHdqTcvCH1vGWJxfSeof5DsDl5paKCPnk"},
+			contain:    []string{redactedText},
+		},
+		{
+			name:       "url wholesale",
+			in:         `POST https://api.example.com/v1/chat?token=abc123 failed`,
+			notContain: []string{"api.example.com", "abc123"},
+			contain:    []string{redactedURL},
+		},
+		{
+			name:       "url with embedded credentials",
+			in:         "dial https://user:pass@internal.example.com:8443/mcp timeout",
+			notContain: []string{"user:pass@internal.example.com", "internal.example.com"},
+			contain:    []string{redactedURL},
+		},
+		{
+			name:       "email",
+			in:         "notify user@example.com about failure",
+			notContain: []string{"user@example.com"},
+			contain:    []string{redactedMail},
+		},
+		{
+			name:       "bearer header",
+			in:         "Authorization: Bearer abcdefghijklmnopqrst",
+			notContain: []string{"abcdefghijklmnopqrst"},
+			contain:    []string{redactedText},
+		},
+		{
+			name:       "key=value secret",
+			in:         "upstream rejected api_key=supersecret123 value",
+			notContain: []string{"supersecret123"},
+			contain:    []string{"api_key=" + redactedText},
+		},
+		{
+			name:       "quoted password",
+			in:         `login failed password: "hunter2"`,
+			notContain: []string{"hunter2"},
+			contain:    []string{redactedText},
+		},
+		{
+			name:       "plain text untouched",
+			in:         "connection refused while reaching the calendar server",
+			notContain: []string{redactedText, redactedURL, redactedMail},
+			contain:    []string{"connection refused"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := Redact(tt.in)
+			for _, bad := range tt.notContain {
+				if strings.Contains(got, bad) {
+					t.Errorf("Redact(%q) leaked %q\ngot: %s", tt.in, bad, got)
+				}
+			}
+			for _, want := range tt.contain {
+				if !strings.Contains(got, want) {
+					t.Errorf("Redact(%q) missing %q\ngot: %s", tt.in, want, got)
+				}
+			}
+		})
+	}
+}
+
+func TestRedactError_Table(t *testing.T) {
+	tests := []struct {
+		name    string
+		err     error
+		want    string
+		checkFn func(t *testing.T, got string)
+	}{
+		{name: "nil error", err: nil, want: ""},
+		{
+			name: "plain error",
+			err:  errors.New("connection refused"),
+			want: "connection refused",
+		},
+		{
+			name: "error with URL and key",
+			err:  fmt.Errorf(`fetch https://api.example.com/v1 failed: api_key=sk-abcdefghijklmnop`),
+			checkFn: func(t *testing.T, got string) {
+				t.Helper()
+				for _, bad := range []string{"api.example.com", "sk-abcdefghijklmnop"} {
+					if strings.Contains(got, bad) {
+						t.Errorf("RedactError leaked %q\ngot: %s", bad, got)
+					}
+				}
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := RedactError(tt.err)
+			if tt.want != "" && got != tt.want {
+				t.Errorf("RedactError() = %q, want %q", got, tt.want)
+			}
+			if tt.checkFn != nil {
+				tt.checkFn(t, got)
+			}
+		})
+	}
+}
