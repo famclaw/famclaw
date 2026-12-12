@@ -267,7 +267,7 @@ for round in $(seq 1 "$DEVICE_RETRIES"); do
     resize_status=$?
   fi
   if (( round == DEVICE_RETRIES )); then break; fi
-  echo "WARN: resize2fs failed status $resize_status (round $round/$DEVICE_RETRIES); retrying in case of transient device vanish" >&2
+  echo "WARN: resize2fs failed with status $resize_status (round $round/$DEVICE_RETRIES); retrying because resize2fs has no distinct transient status — any failure is retried to cover transient device vanish; deterministic errors fail closed after round $DEVICE_RETRIES" >&2
 done
 if (( resize_status != 0 )); then
   echo "ERROR: root filesystem resize failed (resize2fs status $resize_status)" >&2

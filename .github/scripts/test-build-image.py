@@ -104,7 +104,7 @@ class BuilderMocks(unittest.TestCase):
   self.assertEqual(r.returncode,0,r.stderr)
   names=[x[0] for x in e]
   self.assertEqual(names.count('resize2fs'),2)
-  self.assertIn('retrying in case of transient device vanish',r.stderr)
+  self.assertIn('no distinct transient status',r.stderr)
   self.assertTrue(any(x[0]=='mount' for x in e))
  def test_persistent_device_vanish_fails_clearly(self):
   r,e=self.run_case('fsck_device_lost')
