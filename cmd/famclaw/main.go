@@ -19,6 +19,10 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	// Embedded IANA tz database: the scratch-based Docker image ships no
+	// /usr/share/zoneinfo, so time.LoadLocation must resolve IANA zones from
+	// inside the binary or IANA-timezone schedules die with bad_timezone.
+	_ "time/tzdata"
 
 	"github.com/elastic/go-seccomp-bpf"
 	landlock "github.com/landlock-lsm/go-landlock/landlock"
@@ -867,6 +871,11 @@ func main() {
 	builtinTools = append(builtinTools, reminder.Tool())
 	registered = append(registered, "add_reminder")
 
+	// Recurring reminder tool — same policy surface as add_reminder; the
+	// scheduler claims and fires occurrences through the schedule store.
+	builtinTools = append(builtinTools, reminder.RecurringTool())
+	registered = append(registered, "add_recurring_reminder")
+
 	// Phase 4 — user memory tools (remember/recall/forget) available to all roles.
 	builtinTools = append(builtinTools,
 		usermemory.RememberDefinition(),
@@ -1060,6 +1069,10 @@ func main() {
 	// another gateway, they get a notice there (e.g. a dead Discord
 	// channel goes out over Telegram).
 	reminderScheduler.SetUndeliveredStore(db)
+	// Recurring schedules: the same scheduler tick claims due occurrences and
+	// materializes their reminders through the hardened one-shot pipeline
+	// (design P1-C/D7). No-op until a schedule exists.
+	reminderScheduler.SetRecurrenceStore(db)
 	if len(senderRegistry) > 0 {
 		reminderScheduler.SetFallback(&reminderFallback{db: db, senders: senderRegistry})
 	}
