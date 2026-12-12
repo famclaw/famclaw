@@ -184,6 +184,19 @@ if [ "$OS" = "darwin" ]; then
     # pre-update binary with no rollback and no warning. When neither job is
     # loaded (fresh install, bootout in progress), fall back to the location
     # heuristic — search order, system domain first.
+    # Discovery must never prompt: the loaded pass probes the system domain
+    # with sudo, and an interactive password prompt mid-search (or silent
+    # failures on a no-tty cron/automation run) degrades the pick to the
+    # location heuristic invisibly. Check ONCE, non-interactively, whether
+    # sudo can authenticate without prompting; when it cannot, the loaded
+    # pass skips system-domain candidates and we WARN below — ensure_sudo_access
+    # later validates sudo again, with its own honest report, before the
+    # post-swap verification.
+    LOADED_PROBE_OK=0
+    _probe_uid="$(id -u 2>/dev/null || true)"
+    if [ "$_probe_uid" = "0" ] || sudo -n true 2>/dev/null; then
+        LOADED_PROBE_OK=1
+    fi
     for _pass in loaded first; do
         for _plist in \
             "${LAUNCHD_ROOT}Library/LaunchDaemons/${SERVICE_LABEL}.plist" \
@@ -194,6 +207,9 @@ if [ "$OS" = "darwin" ]; then
             "${HOME}/Library/LaunchAgents/com.famclaw.plist"; do
             [ -f "$_plist" ] || continue
             if [ "$_pass" = loaded ]; then
+                if [ "$LOADED_PROBE_OK" != 1 ] && [ "$(launchd_domain_for "$_plist")" = "system" ]; then
+                    continue
+                fi
                 launchd_job_loaded "$(launchd_domain_for "$_plist")" \
                     "$(launchd_declared_label "$_plist")" || continue
             fi
@@ -221,6 +237,11 @@ if [ "$OS" = "darwin" ]; then
         if [ "$_has_daemon" = 1 ] && [ "$_has_agent" = 1 ]; then
             echo "  ⚠ plists exist in BOTH LaunchDaemons and LaunchAgents (migration remnant?);" >&2
             echo "    managing the ${LAUNCHD_DOMAIN} domain — the other location's job is left untouched." >&2
+        fi
+        if [ "$_has_daemon" = 1 ] && [ "$LOADED_PROBE_OK" != 1 ]; then
+            echo "  ⚠ sudo needs a password here — loaded-job check for the system domain skipped;" >&2
+            echo "    a stale LaunchDaemon plist would win over a live LaunchAgent (run 'sudo -v'" >&2
+            echo "    first to cache credentials and enable the check)." >&2
         fi
     fi
 

@@ -33,7 +33,9 @@
 # D11-D13 (a root-run updater targets the console user's gui domain, never
 # gui/0; a non-root caller targets their OWN uid, never the console user's;
 # the domain whose job is actually loaded wins over a stale plist
-# location), G3 (a leaked FAMCLAW_LAUNCHD_ROOT cannot redirect direct
+# location), D14 (the loaded-pass sudo probe never prompts mid-discovery —
+# a non-interactive sudo -n check gates it, and degradation warns loudly),
+# G3 (a leaked FAMCLAW_LAUNCHD_ROOT cannot redirect direct
 # execution).
 #
 # Requires: bash, python3. Run: ./scripts/test-update-sh.sh
@@ -258,6 +260,7 @@ chmod +x "$STUB_ROOT/root-sim/stat"
 cat > "$STUB_ROOT/base/sudo" <<'STUB'
 #!/bin/sh
 echo "sudo $*" >> "${STUB_LOG:-/dev/null}"
+if [ "$1" = "-n" ]; then exit "${FAKE_SUDO_N_RC:-0}"; fi
 if [ "$1" = "-v" ]; then exit "${FAKE_SUDO_V_RC:-0}"; fi
 exec "$@"
 STUB
@@ -454,7 +457,9 @@ rc=0
 assert_zero "D2: service_start succeeds for the gui domain" "$rc"
 assert_contains "D2: bootstrap targeted gui/<uid>" "launchctl bootstrap gui/$(id -u) $FAKE_HOME/Library/LaunchAgents/com.famclaw.famclaw.plist" "$LOG"
 if [ "$(id -u)" -ne 0 ]; then
-  assert_not_contains "D2: gui domain did not use sudo" "^sudo " "$LOG"
+  # The only sudo call permitted in a gui-domain run is the non-interactive
+  # `-n` probe (D14); sudo must never wrap launchctl for the gui domain.
+  assert_not_contains "D2: gui domain did not use sudo for launchctl" "^sudo launchctl" "$LOG"
 fi
 
 # --- D3: legacy com.famclaw.plist name is still detected ---------------------
@@ -730,6 +735,57 @@ rc=0
 assert_zero "D13: service_start succeeds for the invoking user's own agent" "$rc"
 assert_contains "D13: bootstrap targeted gui/1001 (the invoking user)" "launchctl bootstrap gui/1001 $FAKE_HOME13/Library/LaunchAgents/com.famclaw.famclaw.plist" "$LOG"
 assert_not_contains "D13: the console user's uid was never targeted" "gui/501" "$LOG"
+
+# --- D14: discovery never prompts — sudo -n probe gates the loaded pass ------
+# The loaded pass probes the system domain with sudo. If sudo needs a password
+# (no cached credentials, e.g. a no-tty cron run), discovery must NOT prompt or
+# fail invisibly: it skips the system-domain candidates up front and WARNS, so
+# the degradation to the location heuristic is explicit. The gui-domain probe
+# needs no sudo and still wins the pick when the live job is the agent.
+echo ""
+echo "D14: sudo unavailable → loaded pass skips system probe, warns, agent still wins"
+FAKE_ROOT14="$STUB_ROOT/d14-root"
+FAKE_HOME14="$STUB_ROOT/d14-home"
+mkdir -p "$FAKE_ROOT14/Library/LaunchDaemons" "$FAKE_HOME14/Library/LaunchAgents"
+cp "$FAKE_ROOT/Library/LaunchDaemons/com.famclaw.famclaw.plist" "$FAKE_ROOT14/Library/LaunchDaemons/com.famclaw.famclaw.plist"
+cp "$FAKE_ROOT/Library/LaunchDaemons/com.famclaw.famclaw.plist" "$FAKE_HOME14/Library/LaunchAgents/com.famclaw.famclaw.plist"
+LOG="$STUB_ROOT/d14.log"; : > "$LOG"
+rc=0
+err="$(
+  {
+    export PATH="$STUB_ROOT/base:$PATH"
+    export FAKE_UNAME_S=Darwin STUB_LOG="$LOG" FAKE_LC_LOADED=gui FAKE_SUDO_N_RC=1
+    export HOME="$FAKE_HOME14" FAMCLAW_LAUNCHD_ROOT="$FAKE_ROOT14/"
+    FAMCLAW_UPDATE_SOURCE_ONLY=1 . "$UPDATE_SH"
+    service_start
+  } 2>&1
+)" || rc=$?
+assert_zero "D14: service_start succeeds without any sudo password prompt" "$rc"
+assert_contains "D14: bootstrap targeted the LOADED agent, not the stale daemon" "launchctl bootstrap gui/$(id -u) $FAKE_HOME14/Library/LaunchAgents/com.famclaw.famclaw.plist" "$LOG"
+assert_not_contains "D14: discovery never invoked sudo launchctl (no mid-search prompt)" "^sudo launchctl" "$LOG"
+assert_msg_contains "D14: the skipped loaded-job check is warned about, not silent" "loaded-job check for the system domain skipped" "$err"
+
+# --- D14b: same, but the live job is the daemon → location fallback + warning -
+# When sudo is unavailable AND the loaded agent is not the live job, the pick
+# degrades to the location heuristic (daemon first). That must still select the
+# daemon correctly AND warn — the failure mode this guards against is a SILENT
+# degradation, not the fallback itself.
+echo ""
+echo "D14b: sudo unavailable + live daemon → location fallback picks daemon, warns"
+LOG="$STUB_ROOT/d14b.log"; : > "$LOG"
+rc=0
+err="$(
+  {
+    export PATH="$STUB_ROOT/base:$PATH"
+    export FAKE_UNAME_S=Darwin STUB_LOG="$LOG" FAKE_LC_LOADED=system FAKE_SUDO_N_RC=1
+    export HOME="$FAKE_HOME14" FAMCLAW_LAUNCHD_ROOT="$FAKE_ROOT14/"
+    FAMCLAW_UPDATE_SOURCE_ONLY=1 . "$UPDATE_SH"
+    service_start
+  } 2>&1
+)" || rc=$?
+assert_zero "D14b: service_start succeeds via the location fallback" "$rc"
+assert_contains "D14b: bootstrap targeted the system domain (live job)" "^sudo launchctl bootstrap system" "$LOG"
+assert_msg_contains "D14b: the skipped loaded-job check is warned about, not silent" "loaded-job check for the system domain skipped" "$err"
 
 # --- G1: stdin execution (the documented `curl … | bash` path) runs the flow --
 echo ""
