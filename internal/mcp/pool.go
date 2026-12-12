@@ -275,6 +275,10 @@ func (p *Pool) updateFromConfig(servers map[string]config.MCPServerConfig, crede
 				!mapEqual(mc.cfg.Headers, newCfg.Headers) ||
 				!mapEqual(mc.env, credentials[name]) {
 
+				// Carry over previously discovered tools so routes survive a
+				// failed respawn; the next call re-spawns lazily, matching the
+				// StopAll and call-failure replacement paths.
+				carriedTools := mc.snapshotClient().Tools()
 				// Stop the existing client without racing a tool call or start.
 				retire(mc)
 
@@ -283,6 +287,7 @@ func (p *Pool) updateFromConfig(servers map[string]config.MCPServerConfig, crede
 				if creds, ok := credentials[name]; ok {
 					c.env = creds
 				}
+				c.tools = carriedTools
 				p.clients[name] = &managedClient{
 					client: c,
 					name:   name,
