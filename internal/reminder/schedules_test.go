@@ -8,6 +8,7 @@ package reminder
 
 import (
 	"context"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -535,3 +536,102 @@ func TestOnGrid(t *testing.T) {
 		})
 	}
 }
+
+func TestProcessSchedulesCatchupLedgerBounded(t *testing.T) {
+	// A daily rule whose service was down for 200 days: the D5 fire bound
+	// is unchanged (only the most recent instant fires), but the missed
+	// ledger burst must be bounded — at most maxCatchupLedgerRows individual
+	// rows, with the older remainder aggregated into one honest row anchored
+	// at the oldest dropped instant (UNIQUE-safe: the anchor is distinct
+	// from every kept row).
+	now := schedTime(t, "2026-12-11T12:00:00Z")
+	since := now.Add(-200 * 24 * time.Hour)
+	sch := &store.Schedule{
+		ID: 1, OwnerUser: "alice", Timezone: "UTC",
+		Recurrence: "FREQ=DAILY;DTSTART=20260101T120000",
+		Message:    "feed the fish",
+		Gateway:    "telegram",
+		ExternalID: "123",
+		NextFireAt: since,
+	}
+	ms := &mockSender{}
+	mss := &mockScheduleStore{due: []*store.Schedule{sch}}
+	s := newScheduleTestScheduler(t, mss, ms, now)
+
+	s.processDue(context.Background())
+
+	if len(mss.claimed) != 1 || !mss.claimed[0].at.Equal(now) {
+		t.Fatalf("claimed = %+v, want exactly one at %v (D5 bound = 1)", mss.claimed, now)
+	}
+	total := 0
+	aggregated := false
+	for _, mr := range mss.missedRec {
+		total += len(mr.instants)
+		if len(mr.instants) == 1 && mr.instants[0].Equal(since) && mr.reason == ReasonPastCatchupBound && mr.state == store.OccurrenceStateMissed {
+			aggregated = true
+		}
+	}
+	if total > maxCatchupLedgerRows+1 {
+		t.Fatalf("missed rows = %d, want at most %d (one aggregate + %d individual)", total, maxCatchupLedgerRows+1, maxCatchupLedgerRows)
+	}
+	if !aggregated {
+		t.Errorf("no aggregate row anchored at the oldest dropped instant %v", since)
+	}
+	// The most recent missed instant is recorded individually, and the
+	// dropped remainder is strictly older than the kept window.
+	latest := now.Add(-24 * time.Hour)
+	found := false
+	for _, mr := range mss.missedRec {
+		for _, at := range mr.instants {
+			if at.Equal(latest) {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Errorf("most recent missed instant %v not recorded individually", latest)
+	}
+}
+
+func TestInterpretRecurrencePinsHostZone(t *testing.T) {
+	// A schedule defaulting to the server's local zone must persist a stable
+	// IANA name, not the literal "Local": Go builds time.Local from the TZ
+	// environment variable at startup, so TZ names the zone exactly, an
+	// empty TZ means UTC, and anything else falls back to "Local".
+	now := schedTime(t, "2026-12-11T12:00:00Z")
+	interpretTZ := func(t *testing.T) string {
+		t.Helper()
+		_, tzName, _, err := InterpretRecurrence("FREQ=DAILY", "", "", now)
+		if err != nil {
+			t.Fatalf("InterpretRecurrence: %v", err)
+		}
+		return tzName
+	}
+	tests := []struct {
+		name string
+		tz   *string // nil = unset
+		want string
+	}{
+		{"TZ names an IANA zone", ptr("America/Denver"), "America/Denver"},
+		{"empty TZ means UTC", ptr(""), "UTC"},
+		{"unresolvable TZ falls back to Local", ptr("Not/AZone"), "Local"},
+		{"unset TZ falls back to Local", nil, "Local"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.tz != nil {
+				t.Setenv("TZ", *tt.tz)
+			} else {
+				if orig, ok := os.LookupEnv("TZ"); ok {
+					t.Cleanup(func() { os.Setenv("TZ", orig) })
+				}
+				os.Unsetenv("TZ")
+			}
+			if got := interpretTZ(t); got != tt.want {
+				t.Errorf("tzName = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func ptr(s string) *string { return &s }

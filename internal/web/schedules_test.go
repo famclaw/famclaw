@@ -476,3 +476,61 @@ func TestSchedulesEditDoesNotDiscardDueOccurrence(t *testing.T) {
 		t.Fatalf("rescheduled next_fire_at = %v, want a future instant", got.NextFireAt)
 	}
 }
+
+func TestSchedulesCancelRejectsCombinedDefinitionEdit(t *testing.T) {
+	// Cancelling and editing the definition in one PATCH is rejected: the
+	// cancelled ledger row is anchored at the pending occurrence instant,
+	// and a definition edit would move (or consume) that instant — writing
+	// the row against either value loses or falsifies the pending occurrence.
+	f := newSchedulesFixture(t)
+	_, body := f.do(t, f.emmaCookie, http.MethodPost, "/api/schedules",
+		map[string]string{"recurrence": "every day at 6:00", "message": "take meds", "timezone": "UTC"})
+	var sch store.Schedule
+	if err := json.Unmarshal([]byte(body), &sch); err != nil {
+		t.Fatalf("decode: %v (body: %s)", err, body)
+	}
+	id := "/api/schedules/" + strconv.FormatInt(sch.ID, 10)
+
+	cases := []struct {
+		name string
+		body map[string]string
+	}{
+		{"message edit", map[string]string{"status": "cancelled", "message": "new meds"}},
+		{"recurrence edit", map[string]string{"status": "cancelled", "recurrence": "every 2 days at 7:00"}},
+		{"timezone edit", map[string]string{"status": "cancelled", "timezone": "America/Denver"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			status, respBody := f.do(t, f.emmaCookie, http.MethodPatch, id, tc.body)
+			if status != http.StatusBadRequest {
+				t.Fatalf("status = %d body = %s, want 400", status, respBody)
+			}
+			if !strings.Contains(respBody, "cancel") {
+				t.Errorf("error body %q does not explain the rejection", respBody)
+			}
+		})
+	}
+	// The rejected PATCHes wrote nothing: the schedule is still active with
+	// its original definition, and the ledger holds no cancelled row.
+	got, err := f.db.GetSchedule(context.Background(), sch.ID)
+	if err != nil {
+		t.Fatalf("GetSchedule after rejected PATCHes: %v", err)
+	}
+	if got.Status != store.ScheduleStatusActive {
+		t.Errorf("status = %q, want %q", got.Status, store.ScheduleStatusActive)
+	}
+	if got.Message != "take meds" {
+		t.Errorf("message = %q, want the original definition", got.Message)
+	}
+	status, respBody := f.do(t, f.parentCookie, http.MethodGet, id+"/occurrences", nil)
+	if status != http.StatusOK {
+		t.Fatalf("ledger: status %d body %s", status, respBody)
+	}
+	var ledger store.OccurrenceLedger
+	if err := json.Unmarshal([]byte(respBody), &ledger); err != nil {
+		t.Fatalf("decode ledger: %v (body: %s)", err, respBody)
+	}
+	if ledger.Counts["cancelled"] != 0 {
+		t.Errorf("cancelled rows = %d, want 0", ledger.Counts["cancelled"])
+	}
+}

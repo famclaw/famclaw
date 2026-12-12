@@ -206,6 +206,15 @@ func (s *Server) handleUpdateSchedule(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// Cancelling records the pending occurrence in the ledger keyed by its
+	// instant; a definition edit in the same PATCH would move or consume
+	// that instant, so the combination would lose the pending occurrence or
+	// falsify the ledger row. Reject it: cancel first, then edit.
+	if req.Status != nil && *req.Status == store.ScheduleStatusCancelled &&
+		(req.Message != nil || req.Timezone != nil || req.Recurrence != nil) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "cancel cannot be combined with a definition edit; cancel first, then edit"})
+		return
+	}
 	if req.Message != nil || req.Timezone != nil || req.Recurrence != nil {
 		edited = *sch
 		if req.Message != nil {

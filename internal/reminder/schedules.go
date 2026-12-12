@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"time"
 
 	"github.com/famclaw/famclaw/internal/store"
@@ -45,6 +46,15 @@ var _ ScheduleStore = (*store.DB)(nil)
 // catch-up bound (D5 = 1) lets only the most recent missed instant fire.
 const ReasonPastCatchupBound = "past_catchup_bound"
 
+// maxCatchupLedgerRows bounds how many individual missed-ledger rows one
+// catch-up burst writes: a long outage must not enumerate hundreds of rows
+// in a single tick. When more occurrences were missed, the older remainder
+// is aggregated into ONE honest row anchored at the oldest dropped instant
+// (distinct from every kept instant, so the ledger's UNIQUE
+// (schedule_id, occurrence_at) guard stays meaningful); the most recent
+// maxCatchupLedgerRows are recorded individually.
+const maxCatchupLedgerRows = 64
+
 // loadScheduleLocation resolves a schedule's wall-clock timezone. The empty
 // string and the special name "Local" both mean the server's local zone;
 // anything else must be a loadable IANA name ("America/New_York"). The
@@ -57,21 +67,43 @@ func loadScheduleLocation(tz string) (*time.Location, error) {
 	return time.LoadLocation(tz)
 }
 
+// localZoneName resolves a stable IANA name for the server's local zone so a
+// schedule defaulting to it persists a zone that survives host TZ changes,
+// instead of the opaque literal "Local". Go builds time.Local from the TZ
+// environment variable at startup: a loadable TZ names the zone exactly, an
+// empty TZ means UTC. When neither applies (a system zone without TZ, e.g.
+// a container with only /etc/localtime), fall back to "Local" — the zone is
+// still interpreted correctly, just not named.
+func localZoneName() string {
+	tz, ok := os.LookupEnv("TZ")
+	if !ok {
+		return "Local"
+	}
+	if tz == "" {
+		return "UTC"
+	}
+	if _, err := time.LoadLocation(tz); err != nil {
+		return "Local"
+	}
+	return tz
+}
+
 // InterpretRecurrence normalizes a recurrence input — a natural-language
 // phrase ("every wed at 5") plus an optional bound phrase ("for 10 times"),
 // or a raw "FREQ=..." RRULE subset — into its stored form: the RRULE-subset
-// string, the timezone name to persist ("Local" or the IANA name), and the
-// first fire instant strictly after now. CreateRecurringSchedule and the
-// web edit path share this so an edited schedule always shows its
-// re-interpreted first occurrence.
+// string, the timezone name to persist (a stable IANA name; see
+// localZoneName), and the first fire instant strictly after now.
+// CreateRecurringSchedule and the web edit path share this so an edited
+// schedule always shows its re-interpreted first occurrence.
 func InterpretRecurrence(recurrence, bound, timezone string, now time.Time) (ruleStr, tzName string, nextFire time.Time, err error) {
 	loc, err := loadScheduleLocation(timezone)
 	if err != nil {
 		return "", "", time.Time{}, fmt.Errorf("invalid timezone %q: %w", timezone, err)
 	}
-	tzName = "Local"
 	if loc != time.Local {
 		tzName = loc.String()
+	} else {
+		tzName = localZoneName()
 	}
 	ruleStr, err = buildRuleString(recurrence, bound, loc, now)
 	if err != nil {
@@ -212,6 +244,19 @@ func (s *Scheduler) fireSchedule(ctx context.Context, rs ScheduleStore, sch *sto
 	}
 
 	if missed := elapsedOccurrences(rule, sch.NextFireAt, fireAt); len(missed) > 0 {
+		// Bound the burst (see maxCatchupLedgerRows): the oldest dropped
+		// remainder becomes one aggregate row, the recent instants are
+		// recorded individually.
+		if len(missed) > maxCatchupLedgerRows {
+			agg := []time.Time{missed[0]}
+			if rerr := rs.RecordMissedOccurrences(ctx, sch.ID, agg, store.OccurrenceStateMissed, ReasonPastCatchupBound, now); rerr != nil {
+				log.Printf("[reminder] event=schedule_missed_aggregate schedule_id=%d recorded=false detail=%v", sch.ID, redactErr(rerr))
+			} else {
+				log.Printf("[reminder] event=schedule_catchup_aggregated schedule_id=%d aggregated=%d oldest=%s",
+					sch.ID, len(missed)-maxCatchupLedgerRows, missed[0].UTC().Format(time.RFC3339))
+			}
+			missed = missed[len(missed)-maxCatchupLedgerRows:]
+		}
 		if rerr := rs.RecordMissedOccurrences(ctx, sch.ID, missed, store.OccurrenceStateMissed, ReasonPastCatchupBound, now); rerr != nil {
 			// Recording the missed ledger rows failed; still fire the most
 			// recent one (the user-facing obligation) — the ledger gap is
