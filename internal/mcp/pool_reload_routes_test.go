@@ -30,8 +30,10 @@ func readMarker(t *testing.T, path string) string {
 }
 
 // newFixturePoolWithRoutes stands up a real stdio-free fixture over HTTP so
-// the tool routes exist before the update under test replaces the client.
-func newFixturePoolWithRoutes(t *testing.T) *Pool {
+// the tool routes exist before the update under test replaces the client. It
+// returns the backend server too so a test can close it and force the
+// replacement's respawn to fail.
+func newFixturePoolWithRoutes(t *testing.T) (*Pool, *httptest.Server) {
 	t.Helper()
 	httpServer := httptest.NewServer(server.NewStreamableHTTPServer(newMockServer()))
 	t.Cleanup(httpServer.Close)
@@ -47,15 +49,19 @@ func newFixturePoolWithRoutes(t *testing.T) *Pool {
 	if !pool.HasTool("echo") || !pool.HasTool("add") {
 		t.Fatalf("fixture routes missing before test: %v", pool.ListTools())
 	}
-	return pool
+	return pool, httpServer
 }
 
-func TestUpdateFromConfig_ReplacementCarriesOverToolRoutes(t *testing.T) {
-	pool := newFixturePoolWithRoutes(t)
+func TestUpdateFromConfig_CredentialOnlyChangeKeepsRoutesOnFailedRespawn(t *testing.T) {
+	pool, backend := newFixturePoolWithRoutes(t)
+	// Identity-preserving credential-only change against a now-dead backend:
+	// the replacement respawn must fail, but the routes must survive and the
+	// first call must surface the honest respawn error, not "unknown tool".
+	backend.Close()
 
 	changed := pool.UpdateFromConfig(
 		map[string]config.MCPServerConfig{
-			"fixture": {Transport: "stdio", Command: "/definitely/not/a/real/mcp-server"},
+			"fixture": {Transport: "http", URL: backend.URL},
 		},
 		map[string]map[string]string{"fixture": {"API_TOKEN": "fresh-token"}},
 	)
@@ -67,22 +73,22 @@ func TestUpdateFromConfig_ReplacementCarriesOverToolRoutes(t *testing.T) {
 		t.Fatalf("replacement client did not pick up new credentials: %#v", mc)
 	}
 	if !pool.HasTool("echo") || !pool.HasTool("add") {
-		t.Fatalf("tool routes dropped after replacement: %v", pool.ListTools())
+		t.Fatalf("credential-only change dropped tool routes: %v", pool.ListTools())
 	}
 
 	_, err := pool.CallTool(context.Background(), "echo", map[string]any{"text": "hi"})
 	if err == nil {
-		t.Fatal("expected honest start error for unspawnable server")
+		t.Fatal("expected honest respawn error against closed backend")
 	}
 	if strings.Contains(err.Error(), "unknown tool") {
-		t.Fatalf("route vanished instead of surfacing start failure: %v", err)
+		t.Fatalf("route vanished instead of surfacing respawn failure: %v", err)
 	}
 	if !strings.Contains(err.Error(), "starting MCP server") {
 		t.Fatalf("expected wrapped start error, got: %v", err)
 	}
 }
 
-func TestReloadConfig_SpawnFailureStaysHonestAndKeepsRoutes(t *testing.T) {
+func TestReloadConfig_IdentityChangeSpawnFailureStaysHonestAndDropsStaleRoutes(t *testing.T) {
 	tests := []struct {
 		name    string
 		command func(t *testing.T) string
@@ -117,8 +123,12 @@ func TestReloadConfig_SpawnFailureStaysHonestAndKeepsRoutes(t *testing.T) {
 			if tt.skip {
 				t.Skip("running as root; permission bits do not gate execution")
 			}
-			pool := newFixturePoolWithRoutes(t)
+			pool, _ := newFixturePoolWithRoutes(t)
 
+			// Identity change (http fixture -> broken stdio command): the old
+			// tool surface described the previous backend and must not be
+			// advertised against the new one; the failure stays honest via the
+			// per-server result and ServerStates.
 			cfg := &config.Config{}
 			cfg.Skills.MCPServers = map[string]config.MCPServerConfig{
 				"fixture": {Transport: "stdio", Command: tt.command(t)},
@@ -131,8 +141,8 @@ func TestReloadConfig_SpawnFailureStaysHonestAndKeepsRoutes(t *testing.T) {
 			if len(states) != 1 || states[0].Name != "fixture" || states[0].Status != "failed" || states[0].Error == "" {
 				t.Fatalf("spawn failure not reported honestly: %#v", states)
 			}
-			if !pool.HasTool("echo") || !pool.HasTool("add") {
-				t.Fatalf("tool routes silently dropped on spawn failure: %v", pool.ListTools())
+			if pool.HasTool("echo") || pool.HasTool("add") {
+				t.Fatalf("stale routes from the previous backend survived an identity change: %v", pool.ListTools())
 			}
 		})
 	}
