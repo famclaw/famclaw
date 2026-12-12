@@ -30,8 +30,9 @@
 # (checksum gate fails closed on empty/malformed input; -c probe finds tools
 # without --version), D8 (sudo validated once up front, no false rollback),
 # D9-D10 (Label parsed from the plist, garbage never becomes the label),
-# D11-D12 (a root-run updater targets the console user's gui domain, never
-# gui/0; the domain whose job is actually loaded wins over a stale plist
+# D11-D13 (a root-run updater targets the console user's gui domain, never
+# gui/0; a non-root caller targets their OWN uid, never the console user's;
+# the domain whose job is actually loaded wins over a stale plist
 # location), G3 (a leaked FAMCLAW_LAUNCHD_ROOT cannot redirect direct
 # execution).
 #
@@ -704,6 +705,31 @@ assert_zero "D12: service_start succeeds for the loaded gui job" "$rc"
 assert_contains "D12: bootstrap targeted the LOADED agent, not the stale daemon" "launchctl bootstrap gui/$(id -u) $FAKE_HOME12/Library/LaunchAgents/com.famclaw.famclaw.plist" "$LOG"
 assert_not_contains "D12: the stale LaunchDaemon plist was not managed" "bootstrap system" "$LOG"
 assert_msg_contains "D12: warning names the both-locations remnant" "BOTH LaunchDaemons and LaunchAgents" "$err"
+
+# --- D13: a NON-root caller targets their OWN gui uid, not the console user's -
+# The console-user lookup exists only for the root-run case (D11). A family
+# member updating over SSH whose account does NOT own the console session
+# must still target gui/<own uid> — resolving to the console user's uid
+# would try to load their agent into ANOTHER user's session, which cannot
+# happen, and bootstrap would fail AFTER the binary swap.
+echo ""
+echo "D13: non-root updater targets gui/<own uid>, never the console user's"
+FAKE_HOME13="$STUB_ROOT/d13-home"
+mkdir -p "$FAKE_HOME13/Library/LaunchAgents"
+cp "$FAKE_ROOT/Library/LaunchDaemons/com.famclaw.famclaw.plist" "$FAKE_HOME13/Library/LaunchAgents/com.famclaw.famclaw.plist"
+LOG="$STUB_ROOT/d13.log"; : > "$LOG"
+rc=0
+(
+  export PATH="$STUB_ROOT/root-sim:$STUB_ROOT/base:$PATH"
+  export FAKE_UNAME_S=Darwin STUB_LOG="$LOG"
+  export FAKE_ID_UID=1001 FAKE_CONSOLE_USER=alice FAKE_CONSOLE_UID=501
+  export HOME="$FAKE_HOME13" FAMCLAW_LAUNCHD_ROOT="$STUB_ROOT/empty-root/"
+  FAMCLAW_UPDATE_SOURCE_ONLY=1 . "$UPDATE_SH"
+  service_start
+) || rc=$?
+assert_zero "D13: service_start succeeds for the invoking user's own agent" "$rc"
+assert_contains "D13: bootstrap targeted gui/1001 (the invoking user)" "launchctl bootstrap gui/1001 $FAKE_HOME13/Library/LaunchAgents/com.famclaw.famclaw.plist" "$LOG"
+assert_not_contains "D13: the console user's uid was never targeted" "gui/501" "$LOG"
 
 # --- G1: stdin execution (the documented `curl … | bash` path) runs the flow --
 echo ""

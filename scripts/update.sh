@@ -79,28 +79,37 @@ if [ "$OS" = "darwin" ]; then
     fi
     LAUNCHD_ROOT="${LAUNCHD_ROOT%/}/"
 
-    # The gui domain belongs to the CONSOLE user's login session. When the
-    # updater itself runs as root (`sudo -i`, or `sudo ./update.sh` because
-    # the install dir needs root), id -u yields 0 and gui/0 is not a valid
-    # domain for the console user's job — `launchctl bootstrap gui/0` fails
-    # AFTER the binary swap, the exact failure mode this updater must not
-    # have. Derive the uid from the console login user instead; fall back to
-    # id -u when there is no console session (headless — the gui domain is
-    # unreachable there anyway, error 125).
+    # The gui domain belongs to a login session. A root-run updater (`sudo
+    # -i`, or `sudo ./update.sh` because the install dir needs root) has id
+    # -u yield 0, and gui/0 is not a valid domain for the console user's
+    # job — `launchctl bootstrap gui/0` fails AFTER the binary swap, the
+    # exact failure mode this updater must not have. So for ROOT runs only,
+    # derive the uid from the console login user; fall back to id -u when
+    # there is no console session (headless — the gui domain is unreachable
+    # there anyway, error 125). A NON-root caller already has the right
+    # domain: their own uid. Resolving to the console user's uid in that
+    # case would target another user's session, which cannot load this
+    # user's agent — `launchctl bootstrap gui/console-uid /Users/caller/...`
+    # fails after the swap (e.g. a family member updating over SSH on a Mac
+    # whose console session belongs to another account).
     gui_uid() {
-        local console_user="" uid=""
-        console_user=$(stat -f '%Su' /dev/console 2>/dev/null || true)
-        if [ -n "$console_user" ] && [ "$console_user" != "root" ]; then
-            uid=$(id -u "$console_user" 2>/dev/null || true)
-            if [ -n "$uid" ]; then
-                printf '%s' "$uid"
-                return 0
+        local my_uid="" console_user="" uid=""
+        my_uid=$(id -u 2>/dev/null || true)
+        if [ "$my_uid" = "0" ]; then
+            console_user=$(stat -f '%Su' /dev/console 2>/dev/null || true)
+            if [ -n "$console_user" ] && [ "$console_user" != "root" ]; then
+                uid=$(id -u "$console_user" 2>/dev/null || true)
+                if [ -n "$uid" ]; then
+                    printf '%s' "$uid"
+                    return 0
+                fi
             fi
         fi
         # Never fail the assignment under set -e when neither tool is
         # available (e.g. an isolated test PATH): an empty uid degrades to
         # the same "gui/" domain error the old code produced.
-        id -u 2>/dev/null || printf ''
+        printf '%s' "$my_uid"
+        return 0
     }
     GUI_UID="$(gui_uid)"
 
