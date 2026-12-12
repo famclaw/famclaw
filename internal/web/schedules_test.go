@@ -392,3 +392,87 @@ func TestSchedulesResumeAfterCancelUnblocksOccurrence(t *testing.T) {
 		t.Fatalf("claim after resume: %v", err)
 	}
 }
+
+// TestSchedulesEditDoesNotDiscardDueOccurrence pins the edit-path honesty
+// contract: a PATCH that re-interprets the rule must not silently discard a
+// pending occurrence that is already due. When the re-interpreted grid still
+// contains the due instant, it is preserved (the next tick fires it via
+// catch-up); when the edit reschedules it away, the instant is recorded as
+// missed/rescheduled_by_edit in the SAME transaction as the definition write.
+func TestSchedulesEditDoesNotDiscardDueOccurrence(t *testing.T) {
+	f := newSchedulesFixture(t)
+	// Raw RRULE from 2020 so the grid contains past instants regardless of
+	// when the test runs.
+	_, body := f.do(t, f.emmaCookie, http.MethodPost, "/api/schedules",
+		map[string]string{"recurrence": "DTSTART=20200101T060000;FREQ=DAILY", "message": "take meds", "timezone": "UTC"})
+	if !strings.Contains(body, `"id":`) {
+		t.Fatalf("create body: %s", body)
+	}
+	var sch store.Schedule
+	if err := json.Unmarshal([]byte(body), &sch); err != nil {
+		t.Fatalf("decode created schedule: %v (body: %s)", err, body)
+	}
+	if sch.ID == 0 {
+		t.Fatalf("created schedule has no id (body: %s)", body)
+	}
+	id := "/api/schedules/" + strconv.FormatInt(sch.ID, 10)
+
+	// Backdate the pending occurrence to a past on-grid instant, as if the
+	// tick had not run yet.
+	now := time.Now().UTC().Truncate(time.Second)
+	six := time.Date(now.Year(), now.Month(), now.Day(), 6, 0, 0, 0, time.UTC)
+	dueAt := six
+	if !dueAt.Before(now) {
+		dueAt = six.AddDate(0, 0, -1)
+	}
+	if err := f.db.SetScheduleNextFire(context.Background(), sch.ID, dueAt, "", now); err != nil {
+		t.Fatalf("backdate next_fire_at: %v", err)
+	}
+
+	// Message-only edit: the due instant survives (it is on the
+	// re-interpreted grid), so the next tick fires it instead of the edit
+	// discarding it.
+	if status, b := f.do(t, f.emmaCookie, http.MethodPatch, id, map[string]string{"message": "vitamins"}); status != http.StatusOK {
+		t.Fatalf("message edit: status %d body %s", status, b)
+	}
+	got, err := f.db.GetSchedule(context.Background(), sch.ID)
+	if err != nil {
+		t.Fatalf("GetSchedule: %v", err)
+	}
+	if !got.NextFireAt.Equal(dueAt) {
+		t.Fatalf("due instant discarded by message edit: next_fire_at = %v, want %v", got.NextFireAt, dueAt)
+	}
+	if got.Message != "vitamins" {
+		t.Fatalf("message not applied: %q", got.Message)
+	}
+	ledger, err := f.db.OccurrenceLedger(context.Background(), sch.ID)
+	if err != nil {
+		t.Fatalf("ledger: %v", err)
+	}
+	if len(ledger.Rows) != 0 {
+		t.Fatalf("message edit wrote ledger rows: %+v", ledger.Rows)
+	}
+
+	// Recurrence edit reschedules the due instant away: the ledger records
+	// it honestly instead of letting it vanish.
+	if status, b := f.do(t, f.emmaCookie, http.MethodPatch, id, map[string]string{"recurrence": "every mon at 9:00"}); status != http.StatusOK {
+		t.Fatalf("recurrence edit: status %d body %s", status, b)
+	}
+	ledger, err = f.db.OccurrenceLedger(context.Background(), sch.ID)
+	if err != nil {
+		t.Fatalf("ledger: %v", err)
+	}
+	if ledger.Counts["missed"] != 1 || len(ledger.Rows) != 1 {
+		t.Fatalf("ledger counts = %v, rows = %d, want missed=1", ledger.Counts, len(ledger.Rows))
+	}
+	if !ledger.Rows[0].Occurrence.OccurrenceAt.Equal(dueAt) || ledger.Rows[0].Occurrence.SkipReason != "rescheduled_by_edit" {
+		t.Fatalf("missed row = %+v, want %v/rescheduled_by_edit", ledger.Rows[0].Occurrence, dueAt)
+	}
+	got, err = f.db.GetSchedule(context.Background(), sch.ID)
+	if err != nil {
+		t.Fatalf("GetSchedule after recurrence edit: %v", err)
+	}
+	if !got.NextFireAt.After(now) {
+		t.Fatalf("rescheduled next_fire_at = %v, want a future instant", got.NextFireAt)
+	}
+}

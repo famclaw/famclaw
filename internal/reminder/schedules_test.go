@@ -450,3 +450,88 @@ func TestProcessSchedulesFailedDeliveryRecordsUndelivered(t *testing.T) {
 		t.Errorf("pending reminders = %d, want 0 after give-up", len(pending))
 	}
 }
+
+// TestOnGrid pins the on-grid check the web edit path uses to decide what
+// happens to a pending occurrence that is already due: an instant on the
+// re-interpreted grid is preserved (the tick fires it via catch-up), an
+// off-grid instant means the edit rescheduled it away (ledger records it).
+func TestOnGrid(t *testing.T) {
+	tests := []struct {
+		name string
+		rule string
+		tz   string
+		at   time.Time
+		want bool
+	}{
+		{
+			name: "instant on grid",
+			rule: "DTSTART=20261211T060000;FREQ=DAILY",
+			tz:   "UTC",
+			at:   time.Date(2026, 12, 11, 6, 0, 0, 0, time.UTC),
+			want: true,
+		},
+		{
+			name: "one second off grid",
+			rule: "DTSTART=20261211T060000;FREQ=DAILY",
+			tz:   "UTC",
+			at:   time.Date(2026, 12, 11, 6, 0, 1, 0, time.UTC),
+			want: false,
+		},
+		{
+			name: "before the grid starts",
+			rule: "DTSTART=20261211T060000;FREQ=DAILY",
+			tz:   "UTC",
+			at:   time.Date(2026, 12, 10, 6, 0, 0, 0, time.UTC),
+			want: false,
+		},
+		{
+			name: "yearly BYMONTHDAY list: both listed days on grid",
+			rule: "DTSTART=20260615T090000;FREQ=YEARLY;BYMONTHDAY=1,15",
+			tz:   "America/Denver",
+			at:   time.Date(2026, 6, 15, 15, 0, 0, 0, time.UTC), // Jun 15 09:00 MDT
+			want: true,
+		},
+		{
+			name: "yearly BYMONTHDAY list: unlisted day off grid",
+			rule: "DTSTART=20260615T090000;FREQ=YEARLY;BYMONTHDAY=1,15",
+			tz:   "America/Denver",
+			at:   time.Date(2026, 6, 16, 15, 0, 0, 0, time.UTC),
+			want: false,
+		},
+		{
+			name: "DST transition instant is on grid",
+			rule: "DTSTART=20270313T023000;FREQ=DAILY",
+			tz:   "America/Denver",
+			at:   time.Date(2027, 3, 14, 9, 0, 0, 0, time.UTC), // the shifted transition instant
+			want: true,
+		},
+		{
+			name: "invalid rule is not on grid",
+			rule: "FREQ=DAILY",
+			tz:   "UTC",
+			at:   time.Date(2026, 12, 11, 6, 0, 0, 0, time.UTC),
+			want: false,
+		},
+		{
+			name: "unknown timezone is not on grid",
+			rule: "DTSTART=20261211T060000;FREQ=DAILY",
+			tz:   "Not/AZone",
+			at:   time.Date(2026, 12, 11, 6, 0, 0, 0, time.UTC),
+			want: false,
+		},
+		{
+			name: "zero instant is not on grid",
+			rule: "DTSTART=20261211T060000;FREQ=DAILY",
+			tz:   "UTC",
+			at:   time.Time{},
+			want: false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := OnGrid(tt.rule, tt.tz, tt.at); got != tt.want {
+				t.Fatalf("OnGrid(%q, %q, %v) = %v, want %v", tt.rule, tt.tz, tt.at, got, tt.want)
+			}
+		})
+	}
+}

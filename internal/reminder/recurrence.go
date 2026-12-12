@@ -61,8 +61,10 @@ type RRule struct {
 	// in MO..SU order, for WEEKLY frequency.
 	ByDay []string
 	// ByMonthDay holds day-of-month values (1-31) for MONTHLY/YEARLY
-	// frequency. Empty means "same day of month as DTSTART" (clamped to
-	// month length).
+	// frequency; multiple values fire on each listed day within the period
+	// (sorted ascending at parse time, which keeps the candidate sequence
+	// non-decreasing for the binary search). Empty means "same day of month
+	// as DTSTART" (clamped to month length).
 	ByMonthDay []int
 	// Count caps the total number of occurrences (0 = unbounded).
 	Count int
@@ -176,6 +178,9 @@ func ParseRRule(s string, loc *time.Location) (*RRule, error) {
 	}
 	if len(r.ByDay) > 0 && r.Freq != "WEEKLY" {
 		return nil, fmt.Errorf("BYDAY is only valid with FREQ=WEEKLY")
+	}
+	if len(r.ByMonthDay) > 0 && r.Freq != "MONTHLY" && r.Freq != "YEARLY" {
+		return nil, fmt.Errorf("BYMONTHDAY is only valid with FREQ=MONTHLY or FREQ=YEARLY")
 	}
 	return r, nil
 }
@@ -351,23 +356,30 @@ func (r *RRule) instant(i int) (time.Time, bool) {
 // that ends a spring-forward gap. It uses only public API (Format with the
 // offset layout) and converges to 1-second resolution.
 func transitionInstant(from time.Time) (time.Time, bool) {
+	loc := from.Location()
 	off := from.Format("-07:00")
-	lo, hi := from, from.Add(24*time.Hour)
-	if hi.Format("-07:00") == off {
-		hi = from.Add(48 * time.Hour)
-		if hi.Format("-07:00") == off {
+	atOffset := func(sec int64) bool {
+		return time.Unix(sec, 0).In(loc).Format("-07:00") == off
+	}
+	// Search in whole seconds: a dyadic halving of a time.Time range never
+	// lands exactly on the transition boundary, leaving hi up to a second
+	// (or a fractional offset of it) past the true instant.
+	lo, hi := from.Unix(), from.Unix()+86400
+	if atOffset(hi) {
+		hi = from.Unix() + 172800
+		if atOffset(hi) {
 			return time.Time{}, false
 		}
 	}
-	for hi.Sub(lo) > time.Second {
-		mid := lo.Add(hi.Sub(lo) / 2)
-		if mid.Format("-07:00") == off {
+	for hi-lo > 1 {
+		mid := lo + (hi-lo)/2
+		if atOffset(mid) {
 			lo = mid
 		} else {
 			hi = mid
 		}
 	}
-	return hi, true
+	return time.Unix(hi, 0), true
 }
 
 // candidate computes the i-th (0-based) intended wall-clock occurrence of
@@ -412,11 +424,17 @@ func (r *RRule) candidate(i int) (wallTime, bool) {
 		}
 		return wallTime{monthStart.Year(), monthStart.Month(), day, h, mi, s}, true
 	case "YEARLY":
-		y := start.Year() + i*interval
-		day := start.Day()
-		if len(r.ByMonthDay) > 0 {
-			day = r.ByMonthDay[0]
+		// Every Interval-th year. Multiple BYMONTHDAY values fire on each
+		// listed day within the year (day 1,15 → two candidates per year),
+		// mirroring the MONTHLY branch. Clamping to month length keeps the
+		// sequence non-decreasing: equal clamped instants are adjacent in
+		// index, which firstIndexAfter's binary search tolerates.
+		days := r.ByMonthDay
+		if len(days) == 0 {
+			days = []int{start.Day()}
 		}
+		y := start.Year() + (i/len(days))*interval
+		day := days[i%len(days)]
 		last := daysInMonth(y, start.Month())
 		if day > last {
 			day = last // e.g. Feb 29 yearly rule → Feb 28 in non-leap years

@@ -353,7 +353,13 @@ func TestRecordMissedOccurrences(t *testing.T) {
 	}
 }
 
-func TestClearPendingCancelledOccurrencesUnblocksClaim(t *testing.T) {
+// TestApplySchedulePatchCancelResumeRoundTrip pins the atomic PATCH
+// contract: cancelling writes the status flip and the cancelled ledger row
+// in one transaction (the row stands while the cancellation does), and
+// resuming clears the row in the same transaction as the status flip so the
+// occurrence can be claimed again instead of vanishing against the
+// no-double-fire guard.
+func TestApplySchedulePatchCancelResumeRoundTrip(t *testing.T) {
 	db, cleanup := newTestDB(t)
 	defer cleanup()
 	ctx := context.Background()
@@ -364,29 +370,165 @@ func TestClearPendingCancelledOccurrencesUnblocksClaim(t *testing.T) {
 	}
 	occAt := now.Add(time.Hour)
 
-	if err := db.RecordMissedOccurrences(ctx, s.ID, []time.Time{occAt}, OccurrenceStateCancelled, "cancelled_by_owner", now); err != nil {
-		t.Fatalf("RecordMissedOccurrences: %v", err)
+	cancelled := ScheduleStatusCancelled
+	patch := SchedulePatch{
+		Status:    &cancelled,
+		LedgerRow: &OccurrenceRow{At: occAt, State: OccurrenceStateCancelled, Reason: "cancelled_by_owner"},
 	}
-	r := &Reminder{Message: "water the plants"}
-	if err := db.ClaimAndFireOccurrence(ctx, s, occAt, r, now); !errors.Is(err, ErrOccurrenceExists) {
-		t.Fatalf("claim against cancelled occurrence err = %v, want ErrOccurrenceExists", err)
+	if err := db.ApplySchedulePatch(ctx, s.ID, patch, now); err != nil {
+		t.Fatalf("cancel patch: %v", err)
 	}
-
-	if err := db.ClearPendingCancelledOccurrences(ctx, s.ID); err != nil {
-		t.Fatalf("ClearPendingCancelledOccurrences: %v", err)
-	}
-	if err := db.ClearPendingCancelledOccurrences(ctx, s.ID); err != nil {
-		t.Fatalf("ClearPendingCancelledOccurrences (no cancelled rows): %v", err)
-	}
-	if err := db.ClaimAndFireOccurrence(ctx, s, occAt, r, now); err != nil {
-		t.Fatalf("claim after clearing cancelled rows: %v", err)
+	got, err := db.GetSchedule(ctx, s.ID)
+	if err != nil || got.Status != ScheduleStatusCancelled {
+		t.Fatalf("status after cancel = %+v (err %v), want cancelled", got, err)
 	}
 	ledger, err := db.OccurrenceLedger(ctx, s.ID)
 	if err != nil {
-		t.Fatalf("OccurrenceLedger: %v", err)
+		t.Fatalf("ledger: %v", err)
+	}
+	if ledger.Counts[OccurrenceStateCancelled] != 1 || ledger.Rows[0].Occurrence.SkipReason != "cancelled_by_owner" {
+		t.Fatalf("ledger after cancel = counts %v rows %+v", ledger.Counts, ledger.Rows)
+	}
+	// The cancelled row stands while the cancellation does: claiming the
+	// pending instant hits the no-double-fire guard.
+	r := &Reminder{Message: "water the plants"}
+	if err := db.ClaimAndFireOccurrence(ctx, got, occAt, r, now); !errors.Is(err, ErrOccurrenceExists) {
+		t.Fatalf("claim against cancelled occurrence err = %v, want ErrOccurrenceExists", err)
+	}
+
+	// Resume clears the cancelled row in the same transaction as the status
+	// flip; the occurrence becomes claimable again.
+	active := ScheduleStatusActive
+	resume := SchedulePatch{Status: &active, Resume: true}
+	if err := db.ApplySchedulePatch(ctx, s.ID, resume, now); err != nil {
+		t.Fatalf("resume patch: %v", err)
+	}
+	if err := db.ApplySchedulePatch(ctx, s.ID, resume, now); err != nil {
+		t.Fatalf("resume patch (no cancelled rows to clear): %v", err)
+	}
+	if err := db.ClaimAndFireOccurrence(ctx, got, occAt, r, now); err != nil {
+		t.Fatalf("claim after resume: %v", err)
+	}
+	ledger, err = db.OccurrenceLedger(ctx, s.ID)
+	if err != nil {
+		t.Fatalf("ledger after claim: %v", err)
 	}
 	if ledger.Counts[OccurrenceStateCancelled] != 0 || ledger.Counts[OccurrenceStateFired] != 1 {
 		t.Fatalf("counts = %v, want cancelled=0 fired=1", ledger.Counts)
+	}
+}
+
+// TestApplySchedulePatchValidation pins the pre-write validation: a rejected
+// patch writes NOTHING — no half-applied status flip, no orphan ledger row.
+func TestApplySchedulePatchValidation(t *testing.T) {
+	db, cleanup := newTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	s := testSchedule(now.Add(time.Hour))
+	if err := db.CreateSchedule(ctx, s, now); err != nil {
+		t.Fatalf("CreateSchedule: %v", err)
+	}
+	bogus := "bogus"
+	tests := []struct {
+		name  string
+		patch SchedulePatch
+	}{
+		{"unknown status", SchedulePatch{Status: &bogus}},
+		{"cancelled ledger row without cancelled status", SchedulePatch{LedgerRow: &OccurrenceRow{At: s.NextFireAt, State: OccurrenceStateCancelled, Reason: "r"}}},
+		{"ledger row with non-terminal state", SchedulePatch{LedgerRow: &OccurrenceRow{At: s.NextFireAt, State: OccurrenceStateFired, Reason: "r"}}},
+		{"resume without active status", SchedulePatch{Resume: true}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := db.ApplySchedulePatch(ctx, s.ID, tt.patch, now); err == nil {
+				t.Fatalf("ApplySchedulePatch(%+v) = nil, want validation error", tt.patch)
+			}
+		})
+	}
+	// Nothing was written: the schedule is untouched and the ledger is empty.
+	got, err := db.GetSchedule(ctx, s.ID)
+	if err != nil || got.Status != ScheduleStatusActive {
+		t.Fatalf("schedule changed despite rejected patches: %+v (err %v)", got, err)
+	}
+	ledger, err := db.OccurrenceLedger(ctx, s.ID)
+	if err != nil {
+		t.Fatalf("ledger: %v", err)
+	}
+	if len(ledger.Rows) != 0 {
+		t.Fatalf("ledger rows = %+v, want none", ledger.Rows)
+	}
+}
+
+// TestApplySchedulePatchCancelledContextWritesNothing pins the atomicity
+// guarantee: when the transaction cannot run, none of the patch's writes
+// land — a client retry re-applies the whole patch, never half of it.
+func TestApplySchedulePatchCancelledContextWritesNothing(t *testing.T) {
+	db, cleanup := newTestDB(t)
+	defer cleanup()
+	now := time.Now().UTC().Truncate(time.Second)
+	s := testSchedule(now.Add(time.Hour))
+	if err := db.CreateSchedule(context.Background(), s, now); err != nil {
+		t.Fatalf("CreateSchedule: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	cancelled := ScheduleStatusCancelled
+	patch := SchedulePatch{
+		Status:    &cancelled,
+		LedgerRow: &OccurrenceRow{At: s.NextFireAt, State: OccurrenceStateCancelled, Reason: "cancelled_by_owner"},
+	}
+	if err := db.ApplySchedulePatch(ctx, s.ID, patch, now); err == nil {
+		t.Fatal("ApplySchedulePatch with cancelled context = nil, want error")
+	}
+	got, _ := db.GetSchedule(context.Background(), s.ID)
+	if got.Status != ScheduleStatusActive {
+		t.Fatalf("status half-applied: %q, want active", got.Status)
+	}
+	ledger, _ := db.OccurrenceLedger(context.Background(), s.ID)
+	if len(ledger.Rows) != 0 {
+		t.Fatalf("ledger half-applied: %+v, want no rows", ledger.Rows)
+	}
+}
+
+// TestApplySchedulePatchDefinitionAndMissedLedger pin the edit-reschedule
+// contract: the re-interpreted definition and the honest missed ledger row
+// for the due instant it reschedules away commit together or not at all.
+func TestApplySchedulePatchDefinitionAndMissedLedger(t *testing.T) {
+	db, cleanup := newTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	s := testSchedule(now.Add(-time.Hour))
+	if err := db.CreateSchedule(ctx, s, now); err != nil {
+		t.Fatalf("CreateSchedule: %v", err)
+	}
+	dueAt := now.Add(-time.Hour)
+	next := now.Add(48 * time.Hour)
+	patch := SchedulePatch{
+		LedgerRow:  &OccurrenceRow{At: dueAt, State: OccurrenceStateMissed, Reason: "rescheduled_by_edit"},
+		Definition: &ScheduleDefinition{Message: "vitamins", Timezone: "America/New_York", Recurrence: "DTSTART=20261215T090000;FREQ=MONTHLY;BYMONTHDAY=1", NextFireAt: next},
+	}
+	if err := db.ApplySchedulePatch(ctx, s.ID, patch, now); err != nil {
+		t.Fatalf("definition patch: %v", err)
+	}
+	got, err := db.GetSchedule(ctx, s.ID)
+	if err != nil {
+		t.Fatalf("GetSchedule: %v", err)
+	}
+	if got.Message != "vitamins" || got.Timezone != "America/New_York" || got.Recurrence != patch.Definition.Recurrence || !got.NextFireAt.Equal(next) {
+		t.Fatalf("definition not applied: %+v", got)
+	}
+	if got.Status != ScheduleStatusActive {
+		t.Errorf("status = %q, want unchanged active", got.Status)
+	}
+	ledger, err := db.OccurrenceLedger(ctx, s.ID)
+	if err != nil {
+		t.Fatalf("ledger: %v", err)
+	}
+	if ledger.Counts[OccurrenceStateMissed] != 1 || len(ledger.Rows) != 1 ||
+		!ledger.Rows[0].Occurrence.OccurrenceAt.Equal(dueAt) || ledger.Rows[0].Occurrence.SkipReason != "rescheduled_by_edit" {
+		t.Fatalf("missed row = counts %v rows %+v, want one missed/rescheduled_by_edit at %v", ledger.Counts, ledger.Rows, dueAt)
 	}
 }
 

@@ -252,16 +252,108 @@ func (d *DB) SetScheduleNextFire(ctx context.Context, id int64, nextFireAt time.
 	return nil
 }
 
-// UpdateSchedule writes a schedule's mutable definition fields (message,
-// timezone, recurrence, next_fire_at) and stamps updated_at. Lifecycle
-// transitions go through SetScheduleStatus so a status change is never
-// bundled into a definition edit.
-func (d *DB) UpdateSchedule(ctx context.Context, id int64, message, timezone, recurrence string, nextFireAt time.Time, now time.Time) error {
-	_, err := d.sql.ExecContext(ctx,
-		`UPDATE schedules SET message = ?, timezone = ?, recurrence = ?, next_fire_at = ?, updated_at = ? WHERE id = ?`,
-		message, timezone, recurrence, nextFireAt.UTC().Format(time.RFC3339), now.UTC().Format(time.RFC3339), id)
+// SchedulePatch is the full description of one PATCH against a schedule.
+// Every field is optional; applying a patch is a single transaction, so the
+// status flip, the honest ledger write, the resume cleanup, and the
+// re-interpreted definition all commit or none do — a client retry
+// re-applies the whole patch, never half of it.
+type SchedulePatch struct {
+	// Status is the new lifecycle state (nil = unchanged).
+	Status *string
+	// LedgerRow records an honest ledger fact for a scheduled instant this
+	// patch cancels or reschedules away (nil = no write).
+	LedgerRow *OccurrenceRow
+	// Resume clears cancelled ledger rows so a resumed schedule can claim
+	// those instants again. Valid only alongside an active Status.
+	Resume bool
+	// Definition is the re-interpreted schedule definition to persist
+	// (nil = unchanged).
+	Definition *ScheduleDefinition
+}
+
+// OccurrenceRow is one honest ledger row: a scheduled instant recorded as
+// a ledger fact (cancelled, missed, or skipped) with its reason.
+type OccurrenceRow struct {
+	At     time.Time
+	State  string
+	Reason string
+}
+
+// ScheduleDefinition is a schedule's mutable definition as re-interpreted
+// by an edit.
+type ScheduleDefinition struct {
+	Message    string
+	Timezone   string
+	Recurrence string
+	NextFireAt time.Time
+}
+
+// ApplySchedulePatch applies a SchedulePatch in one transaction, closing
+// the partial-write windows separate status/definition/ledger writes left
+// open. Cross-field invariants are validated before any write: the status
+// must be a known lifecycle state, a cancelled ledger row requires status
+// cancelled, non-terminal ledger rows are rejected, and Resume requires an
+// active status. A cancelled ledger row stands while the cancellation does
+// (ClaimAndFireOccurrence hits its no-double-fire guard against it);
+// Resume deletes those rows in the same transaction so a resumed schedule
+// can claim the instants again.
+func (d *DB) ApplySchedulePatch(ctx context.Context, id int64, p SchedulePatch, now time.Time) error {
+	if p.Status != nil && !validScheduleStatus(*p.Status) {
+		return fmt.Errorf("patching schedule: unknown status %q", *p.Status)
+	}
+	if p.LedgerRow != nil {
+		switch p.LedgerRow.State {
+		case OccurrenceStateCancelled:
+			if p.Status == nil || *p.Status != ScheduleStatusCancelled {
+				return fmt.Errorf("patching schedule: cancelled ledger row requires status cancelled")
+			}
+		case OccurrenceStateMissed, OccurrenceStateSkipped:
+		default:
+			return fmt.Errorf("patching schedule: ledger row state must be missed/skipped/cancelled, got %q", p.LedgerRow.State)
+		}
+	}
+	if p.Resume && (p.Status == nil || *p.Status != ScheduleStatusActive) {
+		return fmt.Errorf("patching schedule: resume requires status active")
+	}
+	tx, err := d.sql.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("updating schedule: %w", err)
+		return fmt.Errorf("begin schedule patch tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	ts := now.UTC().Format(time.RFC3339)
+	if p.Status != nil {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE schedules SET status = ?, updated_at = ? WHERE id = ?`,
+			*p.Status, ts, id); err != nil {
+			return fmt.Errorf("patching schedule status: %w", err)
+		}
+	}
+	if p.LedgerRow != nil {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT OR IGNORE INTO occurrences (schedule_id, occurrence_at, state, skip_reason)
+			VALUES (?, ?, ?, ?)`,
+			id, p.LedgerRow.At.UTC().Format(time.RFC3339), p.LedgerRow.State, p.LedgerRow.Reason); err != nil {
+			return fmt.Errorf("recording patched occurrence: %w", err)
+		}
+	}
+	if p.Resume {
+		if _, err := tx.ExecContext(ctx, `
+			DELETE FROM occurrences WHERE schedule_id = ? AND state = ?`,
+			id, OccurrenceStateCancelled); err != nil {
+			return fmt.Errorf("clearing cancelled occurrences: %w", err)
+		}
+	}
+	if p.Definition != nil {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE schedules SET message = ?, timezone = ?, recurrence = ?, next_fire_at = ?, updated_at = ? WHERE id = ?`,
+			p.Definition.Message, p.Definition.Timezone, p.Definition.Recurrence,
+			p.Definition.NextFireAt.UTC().Format(time.RFC3339), ts, id); err != nil {
+			return fmt.Errorf("patching schedule definition: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit schedule patch tx: %w", err)
 	}
 	return nil
 }
@@ -368,20 +460,6 @@ func (d *DB) RecordMissedOccurrences(ctx context.Context, scheduleID int64, inst
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit occurrence tx: %w", err)
-	}
-	return nil
-}
-
-// ClearPendingCancelledOccurrences removes the cancelled ledger rows of one
-// schedule so a resumed schedule can claim those instants again. The rows
-// only stand while the cancellation does; leaving them in place after resume
-// would make ClaimAndFireOccurrence hit its no-double-fire guard and the
-// occurrence would vanish silently.
-func (d *DB) ClearPendingCancelledOccurrences(ctx context.Context, scheduleID int64) error {
-	if _, err := d.sql.ExecContext(ctx, `
-		DELETE FROM occurrences WHERE schedule_id = ? AND state = ?`,
-		scheduleID, OccurrenceStateCancelled); err != nil {
-		return fmt.Errorf("clearing cancelled occurrences: %w", err)
 	}
 	return nil
 }

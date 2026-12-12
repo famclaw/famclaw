@@ -122,6 +122,8 @@ func TestParseRRule_Invalid(t *testing.T) {
 		{"invalid DTSTART", "DTSTART=notadate;FREQ=WEEKLY"},
 		{"unsupported FREQ", "DTSTART=20261216T170000;FREQ=SECONDLY"},
 		{"BYDAY with DAILY", "DTSTART=20261216T170000;FREQ=DAILY;BYDAY=WE"},
+		{"BYMONTHDAY with DAILY", "DTSTART=20261216T170000;FREQ=DAILY;BYMONTHDAY=1"},
+		{"BYMONTHDAY with WEEKLY", "DTSTART=20261216T170000;FREQ=WEEKLY;BYMONTHDAY=1"},
 		{"invalid BYDAY code", "DTSTART=20261216T170000;FREQ=WEEKLY;BYDAY=XX"},
 		{"INTERVAL zero", "DTSTART=20261216T170000;FREQ=WEEKLY;INTERVAL=0"},
 		{"COUNT zero", "DTSTART=20261216T170000;FREQ=WEEKLY;COUNT=0"},
@@ -208,6 +210,34 @@ func TestRRuleNext(t *testing.T) {
 			rule:    "DTSTART=20280229T090000;FREQ=YEARLY",
 			after:   time.Date(2028, 2, 29, 16, 0, 0, 0, time.UTC),
 			wantUTC: "2029-02-28T16:00:00Z", // 09:00 MST = 16:00Z (Feb is always MST)
+			wantOK:  true,
+		},
+		{
+			name:    "yearly BYMONTHDAY fires each listed day",
+			rule:    "DTSTART=20260615T090000;FREQ=YEARLY;BYMONTHDAY=1,15",
+			after:   time.Time{},
+			wantUTC: "2026-06-01T15:00:00Z", // Jun 1 09:00 MDT
+			wantOK:  true,
+		},
+		{
+			name:    "yearly BYMONTHDAY advances to the next listed day",
+			rule:    "DTSTART=20260615T090000;FREQ=YEARLY;BYMONTHDAY=1,15",
+			after:   time.Date(2026, 6, 1, 15, 0, 0, 0, time.UTC),
+			wantUTC: "2026-06-15T15:00:00Z", // Jun 15 09:00 MDT
+			wantOK:  true,
+		},
+		{
+			name:    "yearly BYMONTHDAY rolls to the next year",
+			rule:    "DTSTART=20260615T090000;FREQ=YEARLY;BYMONTHDAY=1,15",
+			after:   time.Date(2026, 6, 15, 15, 0, 0, 0, time.UTC),
+			wantUTC: "2027-06-01T15:00:00Z",
+			wantOK:  true,
+		},
+		{
+			name:    "yearly BYMONTHDAY clamped-equal instants fire once each index",
+			rule:    "DTSTART=20280215T090000;FREQ=YEARLY;BYMONTHDAY=29,31",
+			after:   time.Date(2028, 2, 29, 16, 0, 0, 0, time.UTC), // both days clamp to Feb 29 in leap 2028
+			wantUTC: "2029-02-28T16:00:00Z",                        // non-leap 2029 clamps both to Feb 28
 			wantOK:  true,
 		},
 		{
@@ -396,6 +426,8 @@ func TestNextLatestMatchLinearScan(t *testing.T) {
 		"DTSTART=20261216T170000;FREQ=WEEKLY;COUNT=4",
 		"DTSTART=20261216T170000;FREQ=WEEKLY;UNTIL=20270301T000000Z",
 		"DTSTART=20270228T090000;FREQ=MONTHLY;BYMONTHDAY=28,29,30", // clamped-equal instants
+		"DTSTART=20260615T090000;FREQ=YEARLY;BYMONTHDAY=1,15",
+		"DTSTART=20280215T090000;FREQ=YEARLY;BYMONTHDAY=29,31", // clamped-equal instants across a leap year
 	}
 	for _, rs := range ruleStrs {
 		r := mustRule(t, rs, loc)

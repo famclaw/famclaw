@@ -228,44 +228,53 @@ func (s *Server) handleUpdateSchedule(w http.ResponseWriter, r *http.Request) {
 		defEdit = true
 	}
 
+	// One atomic patch per request: the status flip, the honest ledger
+	// write, the resume cleanup, and the definition edit commit in a single
+	// transaction, so a failure mid-way leaves the old state intact and the
+	// client retry re-applies the whole patch instead of half of it.
+	patch := store.SchedulePatch{}
 	if req.Status != nil {
-		// The status flips FIRST: the cancelled ledger row is only truthful
-		// once the cancellation is committed. Writing the row first could
-		// leave an ACTIVE schedule whose pending occurrence is silently
-		// skipped when the claim hits the no-double-fire guard. Both writes
-		// are idempotent, so a failure in between is retried by the client.
-		if err := s.db.SetScheduleStatus(r.Context(), id, *req.Status, now); err != nil {
-			jsonErr(w, err, http.StatusInternalServerError)
-			return
-		}
-		if *req.Status == store.ScheduleStatusCancelled && !sch.NextFireAt.IsZero() {
-			// Record the schedule's pending occurrence truthfully in the
-			// ledger instead of letting it vanish ("1 cancelled"). The store
-			// INSERT OR IGNOREs, so an instant the scheduler already claimed
-			// is never overwritten.
-			if cerr := s.db.RecordMissedOccurrences(r.Context(), id, []time.Time{sch.NextFireAt}, store.OccurrenceStateCancelled, "cancelled_by_owner", now); cerr != nil {
-				jsonErr(w, cerr, http.StatusInternalServerError)
-				return
+		status := *req.Status
+		patch.Status = &status
+		switch status {
+		case store.ScheduleStatusCancelled:
+			if !sch.NextFireAt.IsZero() {
+				// Record the schedule's pending occurrence truthfully in
+				// the ledger instead of letting it vanish ("1 cancelled").
+				// The store INSERT OR IGNOREs, so an instant the scheduler
+				// already claimed is never overwritten.
+				patch.LedgerRow = &store.OccurrenceRow{At: sch.NextFireAt, State: store.OccurrenceStateCancelled, Reason: "cancelled_by_owner"}
 			}
-		}
-		if *req.Status == store.ScheduleStatusActive {
-			// Resuming clears the pending cancelled rows FIRST: left in
-			// place they would block ClaimAndFireOccurrence's no-double-fire
-			// guard and the occurrence would vanish silently. Clear-first
-			// keeps a failure in between retryable (still cancelled, row
-			// gone) instead of losing an occurrence on an active schedule.
-			if cerr := s.db.ClearPendingCancelledOccurrences(r.Context(), id); cerr != nil {
-				jsonErr(w, cerr, http.StatusInternalServerError)
-				return
-			}
+		case store.ScheduleStatusActive:
+			// Resuming clears the cancelled ledger rows in the same
+			// transaction as the status flip: left in place they would block
+			// ClaimAndFireOccurrence's no-double-fire guard and the
+			// occurrence would vanish silently.
+			patch.Resume = true
 		}
 	}
-
 	if defEdit {
-		if err := s.db.UpdateSchedule(r.Context(), id, edited.Message, tzName, ruleStr, nextFire, now); err != nil {
-			jsonErr(w, err, http.StatusInternalServerError)
-			return
+		next := nextFire
+		if !sch.NextFireAt.IsZero() && !sch.NextFireAt.After(now) {
+			// A pending occurrence is already due. When the re-interpreted
+			// grid still contains that instant, preserve it — the next tick
+			// fires it via catch-up. Otherwise the edit rescheduled it away
+			// and the ledger records it honestly instead of letting it
+			// vanish. The cancellation's ledger row (if any) wins: a
+			// cancelled occurrence is cancelled, not rescheduled.
+			if patch.LedgerRow == nil {
+				if reminder.OnGrid(ruleStr, tzName, sch.NextFireAt) {
+					next = sch.NextFireAt
+				} else {
+					patch.LedgerRow = &store.OccurrenceRow{At: sch.NextFireAt, State: store.OccurrenceStateMissed, Reason: "rescheduled_by_edit"}
+				}
+			}
 		}
+		patch.Definition = &store.ScheduleDefinition{Message: edited.Message, Timezone: tzName, Recurrence: ruleStr, NextFireAt: next}
+	}
+	if err := s.db.ApplySchedulePatch(r.Context(), id, patch, now); err != nil {
+		jsonErr(w, err, http.StatusInternalServerError)
+		return
 	}
 
 	updated, err := s.db.GetSchedule(r.Context(), id)

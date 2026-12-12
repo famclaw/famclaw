@@ -88,6 +88,28 @@ func InterpretRecurrence(recurrence, bound, timezone string, now time.Time) (rul
 	return ruleStr, tzName, nextFire, nil
 }
 
+// OnGrid reports whether at is one of the rule's occurrence instants (wall
+// time expressed in the schedule's timezone). The web edit path uses it to
+// decide what to do with a pending occurrence that is already due: on-grid
+// means the next tick fires it (D5 catch-up), off-grid means the edit
+// rescheduled it away and the ledger must record it honestly. An
+// unparseable rule or timezone, or a zero instant, is never on grid.
+func OnGrid(ruleStr, timezone string, at time.Time) bool {
+	if at.IsZero() {
+		return false
+	}
+	loc, err := loadScheduleLocation(timezone)
+	if err != nil {
+		return false
+	}
+	rule, err := ParseRRule(ruleStr, loc)
+	if err != nil {
+		return false
+	}
+	next, ok := rule.Next(at.Add(-time.Second))
+	return ok && next.Equal(at)
+}
+
 // NextOccurrenceEcho returns the schedule's next n occurrence instants as
 // RFC3339 UTC strings — the "interpreted next-occurrence echo" the design
 // requires on the schedules listing. Best effort: nil when the schedule has
