@@ -88,10 +88,10 @@ if [ "$OS" = "darwin" ]; then
     # there is no console session (headless — the gui domain is unreachable
     # there anyway, error 125). A NON-root caller already has the right
     # domain: their own uid. Resolving to the console user's uid in that
-    # case would target another user's session, which cannot load this
-    # user's agent — `launchctl bootstrap gui/console-uid /Users/caller/...`
-    # fails after the swap (e.g. a family member updating over SSH on a Mac
-    # whose console session belongs to another account).
+    # case would target another user's session, which cannot load an agent
+    # owned by a different user — `launchctl bootstrap gui/console-uid` on
+    # such a plist fails after the swap (e.g. a family member updating over
+    # SSH on a Mac whose console session belongs to another account).
     gui_uid() {
         local my_uid="" console_user="" uid=""
         my_uid=$(id -u 2>/dev/null || true)
