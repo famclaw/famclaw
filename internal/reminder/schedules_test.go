@@ -147,13 +147,13 @@ func newScheduleTestScheduler(t *testing.T, mss *mockScheduleStore, sender gatew
 func TestProcessSchedulesSameTickDelivery(t *testing.T) {
 	now := schedTime(t, "2026-12-11T12:00:00Z")
 	sch := &store.Schedule{
-		ID: 1, OwnerUser: "julia", Timezone: "UTC",
+		ID: 1, OwnerUser: "alice", Timezone: "UTC",
 		Recurrence: "FREQ=DAILY;DTSTART=20261211T120000",
 		Message:    "water the plants",
 		Gateway:    "telegram",
 		ExternalID: "123",
 		NextFireAt: now,
-		CreatedBy:  "julia",
+		CreatedBy:  "alice",
 	}
 	ms := &mockSender{}
 	mss := &mockScheduleStore{due: []*store.Schedule{sch}}
@@ -185,7 +185,7 @@ func TestProcessSchedulesCatchupBound(t *testing.T) {
 	// fires; the older ones go to the ledger as missed.
 	now := schedTime(t, "2026-12-11T12:00:00Z")
 	sch := &store.Schedule{
-		ID: 1, OwnerUser: "julia", Timezone: "UTC",
+		ID: 1, OwnerUser: "alice", Timezone: "UTC",
 		Recurrence: "FREQ=DAILY;DTSTART=20261208T120000",
 		Message:    "feed the fish",
 		Gateway:    "telegram",
@@ -227,7 +227,7 @@ func TestProcessSchedulesOccurrenceExistsNoRefire(t *testing.T) {
 	// schedule stops re-appearing every tick.
 	now := schedTime(t, "2026-12-11T12:00:00Z")
 	sch := &store.Schedule{
-		ID: 1, OwnerUser: "julia", Timezone: "UTC",
+		ID: 1, OwnerUser: "alice", Timezone: "UTC",
 		Recurrence: "FREQ=DAILY;DTSTART=20261211T120000",
 		Message:    "water the plants",
 		Gateway:    "telegram",
@@ -257,7 +257,7 @@ func TestProcessSchedulesNilStoreNoop(t *testing.T) {
 	ms := &mockSender{}
 	s := newScheduleTestScheduler(t, nil, ms, now)
 	s.db.(*mockDB).reminders = append(s.db.(*mockDB).reminders, &store.Reminder{
-		ID: 7, UserName: "julia", Gateway: "telegram", ExternalID: "123",
+		ID: 7, UserName: "alice", Gateway: "telegram", ExternalID: "123",
 		Message: "one-shot still works", DueAt: now, DeliveryState: store.ReminderStatePending,
 	})
 
@@ -281,7 +281,7 @@ func TestProcessSchedulesBadConfigPauses(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			now := schedTime(t, "2026-12-11T12:00:00Z")
 			sch := &store.Schedule{
-				ID: 1, OwnerUser: "julia", Timezone: tt.timezone, Recurrence: tt.recurrence,
+				ID: 1, OwnerUser: "alice", Timezone: tt.timezone, Recurrence: tt.recurrence,
 				Message: "m", Gateway: "telegram", ExternalID: "123", NextFireAt: now,
 			}
 			ms := &mockSender{}
@@ -306,7 +306,7 @@ func TestProcessSchedulesRuleExhaustionCompletes(t *testing.T) {
 	// schedule terminalizes as completed.
 	now := schedTime(t, "2026-12-11T12:00:00Z")
 	sch := &store.Schedule{
-		ID: 1, OwnerUser: "julia", Timezone: "UTC",
+		ID: 1, OwnerUser: "alice", Timezone: "UTC",
 		Recurrence: "FREQ=DAILY;COUNT=1;DTSTART=20261210T120000",
 		Message:    "last one",
 		Gateway:    "telegram",
@@ -348,7 +348,7 @@ func TestReschedulePendingFiresDueSchedules(t *testing.T) {
 	// is caught up and delivered through the same hardened pipeline.
 	now := schedTime(t, "2026-12-11T12:00:00Z")
 	sch := &store.Schedule{
-		ID: 1, OwnerUser: "julia", Timezone: "UTC",
+		ID: 1, OwnerUser: "alice", Timezone: "UTC",
 		Recurrence: "FREQ=DAILY;DTSTART=20261211T120000",
 		Message:    "startup catch-up",
 		Gateway:    "telegram",
@@ -408,7 +408,7 @@ func TestElapsedOccurrences(t *testing.T) {
 func TestProcessSchedulesFailedDeliveryRecordsUndelivered(t *testing.T) {
 	now := schedTime(t, "2026-12-11T12:00:00Z")
 	sch := &store.Schedule{
-		ID: 1, OwnerUser: "julia", Timezone: "UTC",
+		ID: 1, OwnerUser: "alice", Timezone: "UTC",
 		Recurrence: "FREQ=DAILY;DTSTART=20261211T120000",
 		Message:    "water the plants",
 		Gateway:    "telegram",
@@ -434,7 +434,7 @@ func TestProcessSchedulesFailedDeliveryRecordsUndelivered(t *testing.T) {
 	if len(recs) != 1 {
 		t.Fatalf("undelivered records = %d, want 1 (rounds=%d)", len(recs), rounds)
 	}
-	if recs[0].Message != "water the plants" || recs[0].UserName != "julia" ||
+	if recs[0].Message != "water the plants" || recs[0].UserName != "alice" ||
 		recs[0].Gateway != "telegram" || recs[0].ChatID != "dead-chat" ||
 		recs[0].Reason != ReasonRetriesExhausted {
 		t.Errorf("record = %+v, want the original content with reason %q", recs[0], ReasonRetriesExhausted)

@@ -3,13 +3,14 @@ package reminder
 import (
 	"fmt"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 )
 
 // This file implements the recurrence engine for recurring reminders
-// (design §2, wiki/famclaw-scheduler-selfimprovement-20261204.md):
+// (approved design §2):
 //
 //   - a small RFC 5545 (iCalendar RRULE) subset — FREQ (DAILY/WEEKLY/
 //     MONTHLY/YEARLY) + INTERVAL + BYDAY/BYMONTHDAY + COUNT/UNTIL — not a
@@ -139,6 +140,10 @@ func ParseRRule(s string, loc *time.Location) (*RRule, error) {
 					r.ByMonthDay = append(r.ByMonthDay, n)
 				}
 			}
+			// Ascending order guarantees the candidate sequence is
+			// non-decreasing in the occurrence index, which the binary
+			// search in firstIndexAfter requires.
+			sort.Ints(r.ByMonthDay)
 		case "COUNT":
 			n, err := strconv.Atoi(value)
 			if err != nil || n < 1 {
@@ -218,53 +223,73 @@ func (r *RRule) String() string {
 // and mapped to UTC instants, so DST gaps normalize forward and overlaps
 // pick the earlier instant (see the DST note at the top of this file).
 func (r *RRule) Next(after time.Time) (time.Time, bool) {
-	nth := 0
-	for i := 0; i < maxRuleIterations; i++ {
-		inst, ok := r.instant(i)
-		if !ok {
-			break
-		}
-		nth++
-		if r.Count > 0 && nth > r.Count {
-			return time.Time{}, false
-		}
-		if !r.Until.IsZero() && inst.After(r.Until) {
-			return time.Time{}, false
-		}
-		if inst.After(after) {
-			return inst, true
-		}
+	j := r.firstIndexAfter(after)
+	if j < 0 {
+		return time.Time{}, false
 	}
-	return time.Time{}, false
+	inst, ok := r.instant(j)
+	if !ok {
+		return time.Time{}, false
+	}
+	if r.Count > 0 && j+1 > r.Count {
+		return time.Time{}, false
+	}
+	if !r.Until.IsZero() && inst.After(r.Until) {
+		return time.Time{}, false
+	}
+	return inst, true
 }
 
 // LatestAtOrBefore returns the last occurrence instant at or before `t`,
 // and whether one exists. Used by the bounded catch-up pass to find the
 // most recent missed occurrence after downtime.
 func (r *RRule) LatestAtOrBefore(t time.Time) (time.Time, bool) {
-	var last time.Time
-	found := false
-	nth := 0
-	for i := 0; i < maxRuleIterations; i++ {
-		inst, ok := r.instant(i)
-		if !ok {
-			break
-		}
-		nth++
-		if r.Count > 0 && nth > r.Count {
-			break
-		}
-		if !r.Until.IsZero() && inst.After(r.Until) {
-			break
-		}
-		if !inst.After(t) {
-			last = inst
-			found = true
-			continue
-		}
-		break
+	// The walkable prefix is bounded by COUNT, UNTIL, and the first
+	// candidate strictly after t; the answer is the last index of that
+	// prefix.
+	limit := maxRuleIterations
+	if r.Count > 0 && r.Count < limit {
+		limit = r.Count
 	}
-	return last, found
+	if !r.Until.IsZero() {
+		if u := r.firstIndexAfter(r.Until); u >= 0 && u < limit {
+			limit = u
+		}
+	}
+	if j := r.firstIndexAfter(t); j >= 0 && j < limit {
+		limit = j
+	}
+	if limit <= 0 {
+		return time.Time{}, false
+	}
+	inst, ok := r.instant(limit - 1)
+	if !ok {
+		return time.Time{}, false
+	}
+	return inst, true
+}
+
+// firstIndexAfter binary-searches the smallest candidate index whose
+// instant is strictly after target, or returns -1 when no candidate in
+// [0, maxRuleIterations) qualifies. The candidate sequence is
+// non-decreasing in the index (BYDAY/BYMONTHDAY are sorted at parse time
+// and every FREQ's civil arithmetic moves forward), which is what makes
+// the binary search exact — and keeps Next/LatestAtOrBefore O(log n)
+// instead of rescanning the grid from index 0 on every tick.
+func (r *RRule) firstIndexAfter(target time.Time) int {
+	lo, hi := 0, maxRuleIterations-1
+	if inst, ok := r.instant(hi); !ok || !inst.After(target) {
+		return -1
+	}
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		if inst, ok := r.instant(mid); ok && inst.After(target) {
+			hi = mid
+		} else {
+			lo = mid + 1
+		}
+	}
+	return lo
 }
 
 // NextN returns up to n upcoming occurrence instants strictly after
@@ -373,7 +398,9 @@ func (r *RRule) candidate(i int) (wallTime, bool) {
 		if len(days) == 0 {
 			days = []int{start.Day()}
 		}
-		m := i / len(days)
+		// Every Interval-th month: with INTERVAL=2 the month index skips
+		// one month per step (m, m+interval, m+2*interval, ...).
+		m := (i / len(days)) * interval
 		day := days[i%len(days)]
 		// Anchor on the first of the target month so day-of-month never
 		// overflows into the next month; clamp to month length (Jan 31 +

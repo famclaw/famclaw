@@ -261,6 +261,43 @@ func TestSchedulesUpdateLifecycleAndEdit(t *testing.T) {
 	}
 }
 
+// TestSchedulesPatchInvalidRecurrenceDoesNotHalfApply pins the PATCH
+// ordering contract: a request carrying BOTH an invalid recurrence and a
+// valid status must be rejected cleanly (400) with the status left
+// untouched — validation happens before any write, so no half-applied
+// state can land.
+func TestSchedulesPatchInvalidRecurrenceDoesNotHalfApply(t *testing.T) {
+	f := newSchedulesFixture(t)
+	_, body := f.do(t, f.emmaCookie, http.MethodPost, "/api/schedules",
+		map[string]string{"recurrence": "every day at 6:00", "message": "take meds", "timezone": "UTC"})
+	var sch store.Schedule
+	if err := json.Unmarshal([]byte(body), &sch); err != nil {
+		t.Fatalf("decode created schedule: %v (body: %s)", err, body)
+	}
+	id := "/api/schedules/" + strconv.FormatInt(sch.ID, 10)
+
+	status, body := f.do(t, f.emmaCookie, http.MethodPatch, id,
+		map[string]string{"status": "paused", "recurrence": "sometimes at 5"})
+	if status != http.StatusBadRequest {
+		t.Fatalf("combined patch: status = %d, want 400 (body: %s)", status, body)
+	}
+	// The status write must NOT have half-applied: the schedule is still
+	// active with its original recurrence.
+	status, body = f.do(t, f.parentCookie, http.MethodGet, "/api/schedules?owner=emma", nil)
+	if status != http.StatusOK {
+		t.Fatalf("list: status %d body %s", status, body)
+	}
+	if !strings.Contains(body, `"status":"active"`) {
+		t.Fatalf("schedule status changed despite rejected patch: %s", body)
+	}
+	if strings.Contains(body, `"paused"`) {
+		t.Fatalf("half-applied status write: %s", body)
+	}
+	if !strings.Contains(body, "FREQ=DAILY") {
+		t.Fatalf("recurrence changed despite rejected patch: %s", body)
+	}
+}
+
 func TestSchedulesCancelRecordsTruthfulLedger(t *testing.T) {
 	f := newSchedulesFixture(t)
 	_, body := f.do(t, f.emmaCookie, http.MethodPost, "/api/schedules",

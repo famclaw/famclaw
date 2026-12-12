@@ -134,6 +134,12 @@ func (s *Server) handleCreateSchedule(w http.ResponseWriter, r *http.Request) {
 
 	sch, err := reminder.CreateRecurringSchedule(r.Context(), s.db, ownerUser, gateway, externalID, "", false, identity.UserName, req.Recurrence, req.Message, req.Timezone, req.Bound, time.Now())
 	if err != nil {
+		if errors.Is(err, reminder.ErrScheduleStore) {
+			// Persistence failed: answer with a generic 500 so raw SQL/
+			// driver detail never reaches the session.
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not store the schedule"})
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
@@ -185,6 +191,13 @@ func (s *Server) handleUpdateSchedule(w http.ResponseWriter, r *http.Request) {
 	}
 
 	now := time.Now()
+	// Validate every input BEFORE any write, so a PATCH carrying both an
+	// invalid recurrence and a status change fails cleanly instead of
+	// half-applying (status landed while the definition was rejected).
+	var edited store.Schedule
+	defEdit := false
+	var ruleStr, tzName string
+	var nextFire time.Time
 	if req.Status != nil {
 		switch *req.Status {
 		case store.ScheduleStatusActive, store.ScheduleStatusPaused, store.ScheduleStatusCancelled:
@@ -192,6 +205,30 @@ func (s *Server) handleUpdateSchedule(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "status must be active, paused, or cancelled"})
 			return
 		}
+	}
+	if req.Message != nil || req.Timezone != nil || req.Recurrence != nil {
+		edited = *sch
+		if req.Message != nil {
+			edited.Message = *req.Message
+		}
+		if req.Timezone != nil {
+			edited.Timezone = *req.Timezone
+		}
+		if req.Recurrence != nil {
+			edited.Recurrence = *req.Recurrence
+		}
+		// Re-interpret the edited definition: the stored rule must yield a
+		// future first occurrence in its wall-clock timezone.
+		var err error
+		ruleStr, tzName, nextFire, err = reminder.InterpretRecurrence(edited.Recurrence, "", edited.Timezone, now)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		defEdit = true
+	}
+
+	if req.Status != nil {
 		// Cancelling records the schedule's pending occurrence truthfully in
 		// the ledger instead of letting it vanish ("1 cancelled"). The store
 		// INSERT OR IGNOREs, so an instant the scheduler already claimed is
@@ -208,24 +245,7 @@ func (s *Server) handleUpdateSchedule(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if req.Message != nil || req.Timezone != nil || req.Recurrence != nil {
-		edited := *sch
-		if req.Message != nil {
-			edited.Message = *req.Message
-		}
-		if req.Timezone != nil {
-			edited.Timezone = *req.Timezone
-		}
-		if req.Recurrence != nil {
-			edited.Recurrence = *req.Recurrence
-		}
-		// Re-interpret the edited definition: the stored rule must yield a
-		// future first occurrence in its wall-clock timezone.
-		ruleStr, tzName, nextFire, err := reminder.InterpretRecurrence(edited.Recurrence, "", edited.Timezone, now)
-		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-			return
-		}
+	if defEdit {
 		if err := s.db.UpdateSchedule(r.Context(), id, edited.Message, tzName, ruleStr, nextFire, now); err != nil {
 			jsonErr(w, err, http.StatusInternalServerError)
 			return

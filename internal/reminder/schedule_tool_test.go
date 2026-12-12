@@ -7,6 +7,7 @@ package reminder
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -116,6 +117,37 @@ func TestCreateRecurringScheduleEmptyMessage(t *testing.T) {
 		"every day at 6:00", "   ", "UTC", "", time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC))
 	if err == nil || !strings.Contains(err.Error(), "must not be empty") {
 		t.Fatalf("err = %v, want message-empty error", err)
+	}
+}
+
+// TestCreateRecurringScheduleStoreFailureSentinel pins the error contract
+// HTTP callers rely on: a persistence failure is tagged with
+// ErrScheduleStore (so the web layer answers a generic 500 instead of
+// echoing driver detail), while validation failures stay untagged 400s.
+func TestCreateRecurringScheduleStoreFailureSentinel(t *testing.T) {
+	db := newToolTestDB(t)
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	if err := db.Close(); err != nil {
+		t.Fatalf("closing db: %v", err)
+	}
+	_, err := CreateRecurringSchedule(context.Background(), db, "emma", "telegram", "emma-id", "", false, "emma",
+		"every day at 6:00", "take meds", "UTC", "", now)
+	if err == nil {
+		t.Fatal("CreateRecurringSchedule on closed db = nil error, want store failure")
+	}
+	if !errors.Is(err, ErrScheduleStore) {
+		t.Fatalf("err = %v, want it to match ErrScheduleStore", err)
+	}
+
+	// Validation failures must NOT carry the store sentinel.
+	db2 := newToolTestDB(t)
+	_, err = CreateRecurringSchedule(context.Background(), db2, "emma", "telegram", "emma-id", "", false, "emma",
+		"sometimes at 5", "take meds", "UTC", "", now)
+	if err == nil {
+		t.Fatal("CreateRecurringSchedule with bad phrase = nil error, want validation error")
+	}
+	if errors.Is(err, ErrScheduleStore) {
+		t.Fatalf("validation err = %v, must not match ErrScheduleStore", err)
 	}
 }
 

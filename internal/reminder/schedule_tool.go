@@ -13,6 +13,7 @@ package reminder
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -24,6 +25,12 @@ import (
 
 // RecurringToolName is the name of the recurring-reminder tool.
 const RecurringToolName = "builtin__add_recurring_reminder"
+
+// ErrScheduleStore marks a persistence failure (as opposed to a validation
+// rejection of caller input). Callers that surface these errors to clients
+// match it with errors.Is and answer with a generic 5xx, so raw SQL/driver
+// detail never reaches a session that did not cause it.
+var ErrScheduleStore = errors.New("schedule store failure")
 
 // RecurringTool returns the agentcore.Tool definition for the recurring tool.
 func RecurringTool() agentcore.Tool {
@@ -94,7 +101,7 @@ func CreateRecurringSchedule(ctx context.Context, db *store.DB, ownerUser, deliv
 		CreatedBy:  createdBy,
 	}
 	if err := db.CreateSchedule(ctx, sch, now); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrScheduleStore, err)
 	}
 	return sch, nil
 }

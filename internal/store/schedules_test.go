@@ -24,14 +24,14 @@ func mustTime(t *testing.T, s string) time.Time {
 
 func testSchedule(nextFire time.Time) *Schedule {
 	return &Schedule{
-		OwnerUser:  "julia",
+		OwnerUser:  "alice",
 		Timezone:   "America/Denver",
 		Recurrence: "FREQ=WEEKLY;BYDAY=WE;DTSTART=20261216T170000",
 		Message:    "water the plants",
 		Gateway:    "telegram",
 		ExternalID: "123",
 		NextFireAt: nextFire,
-		CreatedBy:  "julia",
+		CreatedBy:  "alice",
 	}
 }
 
@@ -58,9 +58,9 @@ func TestScheduleCreateGetRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetSchedule: %v", err)
 	}
-	if got.OwnerUser != "julia" || got.Timezone != "America/Denver" || got.Message != "water the plants" ||
+	if got.OwnerUser != "alice" || got.Timezone != "America/Denver" || got.Message != "water the plants" ||
 		got.Gateway != "telegram" || got.ExternalID != "123" || got.Status != ScheduleStatusActive ||
-		got.CreatedBy != "julia" || !got.NextFireAt.Equal(next) {
+		got.CreatedBy != "alice" || !got.NextFireAt.Equal(next) {
 		t.Errorf("round-trip mismatch: %+v", got)
 	}
 }
@@ -166,7 +166,7 @@ func TestListSchedulesFilters(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 
-	a := testSchedule(now.Add(time.Hour)) // julia, active
+	a := testSchedule(now.Add(time.Hour)) // alice, active
 	if err := db.CreateSchedule(ctx, a, now); err != nil {
 		t.Fatalf("CreateSchedule a: %v", err)
 	}
@@ -193,7 +193,7 @@ func TestListSchedulesFilters(t *testing.T) {
 		{name: "all", owner: "", statuses: nil, wantIDs: []int64{a.ID, b.ID, c.ID}},
 		{name: "owner filter", owner: "max", statuses: nil, wantIDs: []int64{b.ID}},
 		{name: "status filter", owner: "", statuses: []string{ScheduleStatusPaused}, wantIDs: []int64{c.ID}},
-		{name: "owner+status", owner: "julia", statuses: []string{ScheduleStatusActive}, wantIDs: []int64{a.ID}},
+		{name: "owner+status", owner: "alice", statuses: []string{ScheduleStatusActive}, wantIDs: []int64{a.ID}},
 		{name: "no match", owner: "nobody", statuses: nil, wantIDs: nil},
 	}
 	for _, tt := range tests {
@@ -256,7 +256,7 @@ func TestClaimAndFireOccurrence(t *testing.T) {
 	}
 	occAt := now.Add(-time.Minute)
 
-	r := &Reminder{Message: "water the plants", SetterGateway: "telegram", SetterExternalID: "julia"}
+	r := &Reminder{Message: "water the plants", SetterGateway: "telegram", SetterExternalID: "alice"}
 	if err := db.ClaimAndFireOccurrence(ctx, s, occAt, r, now); err != nil {
 		t.Fatalf("ClaimAndFireOccurrence: %v", err)
 	}
@@ -271,7 +271,7 @@ func TestClaimAndFireOccurrence(t *testing.T) {
 		t.Fatalf("re-read materialized reminder: %v", err)
 	}
 	dueAt, _ := time.Parse(time.RFC3339, dueStr)
-	if state != ReminderStatePending || userName != "julia" || gateway != "telegram" || !dueAt.Equal(occAt) {
+	if state != ReminderStatePending || userName != "alice" || gateway != "telegram" || !dueAt.Equal(occAt) {
 		t.Errorf("materialized reminder: user=%q gw=%q due=%v state=%q", userName, gateway, dueAt, state)
 	}
 

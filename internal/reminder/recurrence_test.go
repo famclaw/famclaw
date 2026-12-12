@@ -78,6 +78,16 @@ func TestParseRRule_Valid(t *testing.T) {
 			check:  func(t *testing.T, r *RRule) {},
 			expect: "DTSTART=20261214T080000;FREQ=WEEKLY;BYDAY=MO,WE,FR",
 		},
+		{
+			name: "BYMONTHDAY order normalized ascending",
+			in:   "DTSTART=20261215T090000;FREQ=MONTHLY;BYMONTHDAY=15,1",
+			check: func(t *testing.T, r *RRule) {
+				if got := strings.Join(intsToStrings(r.ByMonthDay), ","); got != "1,15" {
+					t.Fatalf("ByMonthDay = %v, want [1 15]", r.ByMonthDay)
+				}
+			},
+			expect: "DTSTART=20261215T090000;FREQ=MONTHLY;BYMONTHDAY=1,15",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -170,6 +180,27 @@ func TestRRuleNext(t *testing.T) {
 			rule:    "DTSTART=20270131T120000;FREQ=MONTHLY;BYMONTHDAY=31",
 			after:   time.Date(2027, 1, 31, 19, 0, 0, 0, time.UTC),
 			wantUTC: "2027-02-28T19:00:00Z", // 12:00 MST = 19:00Z
+			wantOK:  true,
+		},
+		{
+			name:    "monthly INTERVAL=2 skips a month",
+			rule:    "DTSTART=20270115T090000;FREQ=MONTHLY;INTERVAL=2",
+			after:   time.Date(2027, 1, 15, 16, 0, 0, 0, time.UTC), // Jan 15 09:00 MST
+			wantUTC: "2027-03-15T15:00:00Z",                        // Mar 15 09:00 MDT
+			wantOK:  true,
+		},
+		{
+			name:    "monthly INTERVAL=3 skips two months",
+			rule:    "DTSTART=20270115T090000;FREQ=MONTHLY;INTERVAL=3",
+			after:   time.Date(2027, 1, 15, 16, 0, 0, 0, time.UTC),
+			wantUTC: "2027-04-15T15:00:00Z", // Apr 15 09:00 MDT
+			wantOK:  true,
+		},
+		{
+			name:    "monthly BYMONTHDAY unsorted input lands on the earlier day first",
+			rule:    "DTSTART=20261215T090000;FREQ=MONTHLY;BYMONTHDAY=15,1",
+			after:   time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC),
+			wantUTC: "2026-12-01T16:00:00Z", // Dec 1 09:00 MST — sorted ascending at parse time
 			wantOK:  true,
 		},
 		{
@@ -292,6 +323,116 @@ func TestRRuleLatestAtOrBefore(t *testing.T) {
 				t.Fatalf("got %s, want %s", got.UTC().Format(time.RFC3339), tt.wantUTC)
 			}
 		})
+	}
+}
+
+// linearNext is the pre-binary-search reference implementation: a plain
+// forward scan from index 0 applying COUNT/UNTIL bounds. The binary-search
+// Next/LatestAtOrBefore must agree with it at every queried instant.
+func linearNext(r *RRule, after time.Time) (time.Time, bool) {
+	nth := 0
+	for i := 0; i < maxRuleIterations; i++ {
+		inst, ok := r.instant(i)
+		if !ok {
+			break
+		}
+		nth++
+		if r.Count > 0 && nth > r.Count {
+			return time.Time{}, false
+		}
+		if !r.Until.IsZero() && inst.After(r.Until) {
+			return time.Time{}, false
+		}
+		if inst.After(after) {
+			return inst, true
+		}
+	}
+	return time.Time{}, false
+}
+
+// linearLatestAtOrBefore is the reference implementation of LatestAtOrBefore.
+func linearLatestAtOrBefore(r *RRule, t time.Time) (time.Time, bool) {
+	var last time.Time
+	found := false
+	nth := 0
+	for i := 0; i < maxRuleIterations; i++ {
+		inst, ok := r.instant(i)
+		if !ok {
+			break
+		}
+		nth++
+		if r.Count > 0 && nth > r.Count {
+			break
+		}
+		if !r.Until.IsZero() && inst.After(r.Until) {
+			break
+		}
+		if !inst.After(t) {
+			last = inst
+			found = true
+			continue
+		}
+		break
+	}
+	return last, found
+}
+
+// TestNextLatestMatchLinearScan pins the binary-search rewrite to the
+// original linear-scan semantics: across a rule matrix (interval, COUNT,
+// UNTIL, BYMONTHDAY clamping, DST gap and overlap days) and query times
+// aimed at occurrence boundaries, Next and LatestAtOrBefore must return
+// exactly what a forward scan returns.
+func TestNextLatestMatchLinearScan(t *testing.T) {
+	loc := denver(t)
+	ruleStrs := []string{
+		"DTSTART=20261216T170000;FREQ=WEEKLY;BYDAY=WE",
+		"DTSTART=20261211T090000;FREQ=DAILY;INTERVAL=2",
+		"DTSTART=20270115T090000;FREQ=MONTHLY;INTERVAL=2",
+		"DTSTART=20270131T120000;FREQ=MONTHLY;BYMONTHDAY=31",
+		"DTSTART=20261215T090000;FREQ=MONTHLY;BYMONTHDAY=15,1",
+		"DTSTART=20280229T090000;FREQ=YEARLY",
+		"DTSTART=20270313T023000;FREQ=DAILY", // spring-forward gap day
+		"DTSTART=20271106T013000;FREQ=DAILY", // fall-back overlap day
+		"DTSTART=20261216T170000;FREQ=WEEKLY;COUNT=4",
+		"DTSTART=20261216T170000;FREQ=WEEKLY;UNTIL=20270301T000000Z",
+		"DTSTART=20270228T090000;FREQ=MONTHLY;BYMONTHDAY=28,29,30", // clamped-equal instants
+	}
+	for _, rs := range ruleStrs {
+		r := mustRule(t, rs, loc)
+		// Query times: occurrence boundaries derived from the rule's own
+		// first 40 candidates (±1s), plus the DST transition instants.
+		var times []time.Time
+		cursor := r.Start.Add(-time.Hour)
+		for i := 0; i < 40; i++ {
+			next, ok := linearNext(r, cursor)
+			if !ok {
+				break
+			}
+			times = append(times, next.Add(-time.Second), next, next.Add(time.Second))
+			cursor = next
+		}
+		times = append(times,
+			time.Time{},
+			time.Date(2027, 3, 14, 8, 59, 59, 0, time.UTC),
+			time.Date(2027, 3, 14, 9, 0, 0, 0, time.UTC),
+			time.Date(2027, 11, 7, 7, 29, 59, 0, time.UTC),
+			time.Date(2027, 11, 7, 7, 30, 0, 0, time.UTC),
+			time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC),
+		)
+		for _, at := range times {
+			gotNext, gotOK := r.Next(at)
+			wantNext, wantOK := linearNext(r, at)
+			if gotOK != wantOK || (gotOK && !gotNext.Equal(wantNext)) {
+				t.Fatalf("Next(%v) = %v/%v, linear reference = %v/%v (rule %q)",
+					at, gotNext, gotOK, wantNext, wantOK, rs)
+			}
+			gotLast, gotLastOK := r.LatestAtOrBefore(at)
+			wantLast, wantLastOK := linearLatestAtOrBefore(r, at)
+			if gotLastOK != wantLastOK || (gotLastOK && !gotLast.Equal(wantLast)) {
+				t.Fatalf("LatestAtOrBefore(%v) = %v/%v, linear reference = %v/%v (rule %q)",
+					at, gotLast, gotLastOK, wantLast, wantLastOK, rs)
+			}
+		}
 	}
 }
 
