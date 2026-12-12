@@ -21,7 +21,7 @@
 # guard fires only when that var is set AND the file is genuinely sourced —
 # BASH_SOURCE[0] != $0 — so neither the documented `curl … | bash` path nor a
 # leaked env var can ever skip the update) inside a subshell with stubbed PATH
-# tools (uname, launchctl, sudo, sha256sum/shasum) and fake HOME /
+# tools (uname, launchctl, sudo, id, stat, sha256sum/shasum) and fake HOME /
 # FAMCLAW_LAUNCHD_ROOT trees — no network, no root, and no real service is
 # ever touched. Stubs call python3/tr by absolute path so isolated-PATH cases
 # (S4, S5, E1-E3) work even when host tools of the same name exist.
@@ -29,8 +29,11 @@
 # Cases beyond the two original defects pin the review findings: E1-E3
 # (checksum gate fails closed on empty/malformed input; -c probe finds tools
 # without --version), D8 (sudo validated once up front, no false rollback),
-# D9-D10 (Label parsed from the plist, garbage never becomes the label), G3
-# (a leaked FAMCLAW_LAUNCHD_ROOT cannot redirect direct execution).
+# D9-D10 (Label parsed from the plist, garbage never becomes the label),
+# D11-D12 (a root-run updater targets the console user's gui domain, never
+# gui/0; the domain whose job is actually loaded wins over a stale plist
+# location), G3 (a leaked FAMCLAW_LAUNCHD_ROOT cannot redirect direct
+# execution).
 #
 # Requires: bash, python3. Run: ./scripts/test-update-sh.sh
 #
@@ -196,9 +199,60 @@ cp "$STUB_ROOT/base/uname" "$STUB_ROOT/busybox-iso/uname"
 cat > "$STUB_ROOT/base/launchctl" <<'STUB'
 #!/bin/sh
 echo "launchctl $*" >> "${STUB_LOG:-/dev/null}"
+# FAKE_LC_LOADED simulates which domain actually has the job loaded
+# (e.g. "gui" or "system"); `print` in a non-loaded domain fails like real
+# launchctl ("Could not find service", 113). Unset = every print succeeds
+# (legacy behavior), so the loaded-job preference falls through to the
+# first existing plist, exactly like the old location heuristic.
+if [ "$1" = "print" ] && [ -n "${FAKE_LC_LOADED:-}" ]; then
+  case ",${FAKE_LC_LOADED}," in
+    *",${2%%/*},"*) exit 0 ;;
+    *) exit 113 ;;
+  esac
+fi
 exit "${FAKE_LC_RC:-0}"
 STUB
 chmod +x "$STUB_ROOT/base/launchctl"
+
+# id/stat stubs (D11): simulate the updater running as root on a Mac with a
+# console login user (`sudo ./update.sh`). The console-owner query
+# `stat -f '%Su' /dev/console` is BSD-stat syntax (GNU stat errors on it —
+# verified); the stub intercepts exactly that query, everything else passes
+# through to the real tool resolved at generation time.
+REAL_ID="$(command -v id || echo /usr/bin/id)"
+REAL_STAT="$(command -v stat || echo /usr/bin/stat)"
+mkdir -p "$STUB_ROOT/root-sim"
+cat > "$STUB_ROOT/root-sim/id" <<STUB
+#!/bin/sh
+if [ "\$1" = "-u" ]; then
+  if [ -n "\${2:-}" ]; then
+    if [ -n "\${FAKE_CONSOLE_USER:-}" ] && [ "\$2" = "\$FAKE_CONSOLE_USER" ]; then
+      echo "\${FAKE_CONSOLE_UID:-501}"
+      exit 0
+    fi
+    echo "id: \$2: no such user" >&2
+    exit 1
+  fi
+  if [ -n "\${FAKE_ID_UID:-}" ]; then
+    echo "\$FAKE_ID_UID"
+    exit 0
+  fi
+fi
+exec "$REAL_ID" "\$@"
+STUB
+chmod +x "$STUB_ROOT/root-sim/id"
+cat > "$STUB_ROOT/root-sim/stat" <<STUB
+#!/bin/sh
+if [ "\$1" = "-f" ] && [ "\$2" = "%Su" ] && [ "\$3" = "/dev/console" ]; then
+  if [ -n "\${FAKE_CONSOLE_USER:-}" ]; then
+    echo "\$FAKE_CONSOLE_USER"
+    exit 0
+  fi
+  exit 1
+fi
+exec "$REAL_STAT" "\$@"
+STUB
+chmod +x "$STUB_ROOT/root-sim/stat"
 
 cat > "$STUB_ROOT/base/sudo" <<'STUB'
 #!/bin/sh
@@ -595,6 +649,61 @@ rc=0
 assert_zero "D10: service control succeeds via the filename convention" "$rc"
 assert_contains "D10: bootout targeted the basename label" "launchctl bootout gui/$(id -u)/com.famclaw$" "$LOG"
 assert_not_contains "D10: garbage <dict> never became the label" "<dict>" "$LOG"
+
+# --- D11: root-run updater targets the console user's gui domain, not gui/0 ---
+# `sudo ./update.sh` (or `sudo -i` first) makes id -u return 0. A user-agent
+# install must NOT resolve to gui/0 — that is not a valid domain for the
+# console user's job, `launchctl bootstrap gui/0` fails AFTER the binary
+# swap, and the update is misreported. The gui uid is derived from the
+# console login user instead (stat -f '%Su' /dev/console → id -u <user>).
+echo ""
+echo "D11: root-run updater bootstraps gui/<console-uid>, never gui/0"
+FAKE_HOME11="$STUB_ROOT/d11-home"
+mkdir -p "$FAKE_HOME11/Library/LaunchAgents"
+cp "$FAKE_ROOT/Library/LaunchDaemons/com.famclaw.famclaw.plist" "$FAKE_HOME11/Library/LaunchAgents/com.famclaw.famclaw.plist"
+LOG="$STUB_ROOT/d11.log"; : > "$LOG"
+rc=0
+(
+  export PATH="$STUB_ROOT/root-sim:$STUB_ROOT/base:$PATH"
+  export FAKE_UNAME_S=Darwin STUB_LOG="$LOG"
+  export FAKE_ID_UID=0 FAKE_CONSOLE_USER=alice FAKE_CONSOLE_UID=501
+  export HOME="$FAKE_HOME11" FAMCLAW_LAUNCHD_ROOT="$STUB_ROOT/empty-root/"
+  FAMCLAW_UPDATE_SOURCE_ONLY=1 . "$UPDATE_SH"
+  service_start
+) || rc=$?
+assert_zero "D11: service_start succeeds as root for a console-user agent" "$rc"
+assert_contains "D11: bootstrap targeted gui/501 (the console user)" "launchctl bootstrap gui/501 $FAKE_HOME11/Library/LaunchAgents/com.famclaw.famclaw.plist" "$LOG"
+assert_not_contains "D11: gui/0 was never targeted" "gui/0" "$LOG"
+
+# --- D12: the LOADED job wins the domain pick, not the first plist found -----
+# A machine can carry plists in both locations (leftover LaunchDaemon from an
+# earlier attempt while the service really runs as a user LaunchAgent). The
+# old first-match-by-location search managed the stale one: bootout/bootstrap
+# the wrong job, report success, and leave the live process on the pre-update
+# binary. The pick now prefers the domain whose job is actually loaded
+# (launchctl print) and warns when both locations carry a plist.
+echo ""
+echo "D12: a stale plist in the other location does not win the domain pick"
+FAKE_ROOT12="$STUB_ROOT/d12-root"
+FAKE_HOME12="$STUB_ROOT/d12-home"
+mkdir -p "$FAKE_ROOT12/Library/LaunchDaemons" "$FAKE_HOME12/Library/LaunchAgents"
+cp "$FAKE_ROOT/Library/LaunchDaemons/com.famclaw.famclaw.plist" "$FAKE_ROOT12/Library/LaunchDaemons/com.famclaw.famclaw.plist"
+cp "$FAKE_ROOT/Library/LaunchDaemons/com.famclaw.famclaw.plist" "$FAKE_HOME12/Library/LaunchAgents/com.famclaw.famclaw.plist"
+LOG="$STUB_ROOT/d12.log"; : > "$LOG"
+rc=0
+err="$(
+  {
+    export PATH="$STUB_ROOT/base:$PATH"
+    export FAKE_UNAME_S=Darwin STUB_LOG="$LOG" FAKE_LC_LOADED=gui
+    export HOME="$FAKE_HOME12" FAMCLAW_LAUNCHD_ROOT="$FAKE_ROOT12/"
+    FAMCLAW_UPDATE_SOURCE_ONLY=1 . "$UPDATE_SH"
+    service_start
+  } 2>&1
+)" || rc=$?
+assert_zero "D12: service_start succeeds for the loaded gui job" "$rc"
+assert_contains "D12: bootstrap targeted the LOADED agent, not the stale daemon" "launchctl bootstrap gui/$(id -u) $FAKE_HOME12/Library/LaunchAgents/com.famclaw.famclaw.plist" "$LOG"
+assert_not_contains "D12: the stale LaunchDaemon plist was not managed" "bootstrap system" "$LOG"
+assert_msg_contains "D12: warning names the both-locations remnant" "BOTH LaunchDaemons and LaunchAgents" "$err"
 
 # --- G1: stdin execution (the documented `curl … | bash` path) runs the flow --
 echo ""

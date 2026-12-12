@@ -78,31 +78,31 @@ if [ "$OS" = "darwin" ]; then
         LAUNCHD_ROOT="${FAMCLAW_LAUNCHD_ROOT:-/}"
     fi
     LAUNCHD_ROOT="${LAUNCHD_ROOT%/}/"
-    LAUNCHD_PLIST=""
-    LAUNCHD_DOMAIN=""
-    for _plist in \
-        "${LAUNCHD_ROOT}Library/LaunchDaemons/${SERVICE_LABEL}.plist" \
-        "${LAUNCHD_ROOT}Library/LaunchAgents/${SERVICE_LABEL}.plist" \
-        "${HOME}/Library/LaunchAgents/${SERVICE_LABEL}.plist" \
-        "${LAUNCHD_ROOT}Library/LaunchDaemons/com.famclaw.plist" \
-        "${LAUNCHD_ROOT}Library/LaunchAgents/com.famclaw.plist" \
-        "${HOME}/Library/LaunchAgents/com.famclaw.plist"; do
-        if [ -f "$_plist" ]; then
-            LAUNCHD_PLIST="$_plist"
-            case "$_plist" in
-                */Library/LaunchDaemons/*) LAUNCHD_DOMAIN="system" ;;
-                *)                         LAUNCHD_DOMAIN="gui/$(id -u)" ;;
-            esac
-            break
-        fi
-    done
 
-    if [ -z "$LAUNCHD_PLIST" ]; then
-        echo "ERROR: launchd plist for ${SERVICE_LABEL} not found (checked ${LAUNCHD_ROOT}Library/LaunchDaemons/, ${LAUNCHD_ROOT}Library/LaunchAgents/ and ${HOME}/Library/LaunchAgents/)" >&2
-        echo "       Install it with 'make install-launchd' (substitutes FAMCLAW_DIR + CURRENT_USER in scripts/com.famclaw.plist)" >&2
-        echo "       or move an existing ~/Library/LaunchAgents/com.famclaw.plist to ${SERVICE_LABEL}.plist." >&2
-        exit 3
-    fi
+    # The gui domain belongs to the CONSOLE user's login session. When the
+    # updater itself runs as root (`sudo -i`, or `sudo ./update.sh` because
+    # the install dir needs root), id -u yields 0 and gui/0 is not a valid
+    # domain for the console user's job — `launchctl bootstrap gui/0` fails
+    # AFTER the binary swap, the exact failure mode this updater must not
+    # have. Derive the uid from the console login user instead; fall back to
+    # id -u when there is no console session (headless — the gui domain is
+    # unreachable there anyway, error 125).
+    gui_uid() {
+        local console_user="" uid=""
+        console_user=$(stat -f '%Su' /dev/console 2>/dev/null || true)
+        if [ -n "$console_user" ] && [ "$console_user" != "root" ]; then
+            uid=$(id -u "$console_user" 2>/dev/null || true)
+            if [ -n "$uid" ]; then
+                printf '%s' "$uid"
+                return 0
+            fi
+        fi
+        # Never fail the assignment under set -e when neither tool is
+        # available (e.g. an isolated test PATH): an empty uid degrades to
+        # the same "gui/" domain error the old code produced.
+        id -u 2>/dev/null || printf ''
+    }
+    GUI_UID="$(gui_uid)"
 
     # launchd addresses jobs by the Label key INSIDE the plist, not by the
     # plist filename. Legacy installs may carry a plist whose Label differs
@@ -139,17 +139,93 @@ if [ "$OS" = "darwin" ]; then
         fi
         printf '%s' "$label"
     }
-    SERVICE_LABEL=$(launchd_declared_label "$LAUNCHD_PLIST")
 
-    # Only the system domain needs root; a gui-domain job belongs to the
-    # caller's own login session.
-    launchd_as_root() {
-        if [ "$LAUNCHD_DOMAIN" = "system" ] && [ "$(id -u)" -ne 0 ]; then
+    launchd_domain_for() {
+        case "$1" in
+            */Library/LaunchDaemons/*) printf 'system' ;;
+            *)                         printf 'gui/%s' "$GUI_UID" ;;
+        esac
+    }
+    # Run launchctl in a domain: only the system domain needs sudo, and only
+    # when the caller is not already root.
+    launchd_run_in() {
+        local domain="$1"; shift
+        if [ "$domain" = "system" ] && [ "$(id -u)" -ne 0 ]; then
             sudo launchctl "$@"
         else
             launchctl "$@"
         fi
     }
+    launchd_as_root() { launchd_run_in "$LAUNCHD_DOMAIN" "$@"; }
+    # True when a job with this label is loaded in this domain — the ground
+    # truth for which domain the service actually runs in.
+    launchd_job_loaded() {
+        launchd_run_in "$1" print "$1/$2" >/dev/null 2>&1
+    }
+
+    LAUNCHD_PLIST=""
+    LAUNCHD_DOMAIN=""
+    # Pick the plist to manage. First preference: the domain whose job is
+    # ACTUALLY loaded (launchctl print). A machine can carry plists in both
+    # locations — e.g. a leftover LaunchDaemon from an earlier attempt while
+    # the service really runs as a user LaunchAgent (or vice versa after an
+    # agent→daemon migration). First-match-by-location would then manage the
+    # stale one: bootout/bootstrap the wrong job, report success because the
+    # stale job was just loaded, and leave the process serving traffic on the
+    # pre-update binary with no rollback and no warning. When neither job is
+    # loaded (fresh install, bootout in progress), fall back to the location
+    # heuristic — search order, system domain first.
+    for _pass in loaded first; do
+        for _plist in \
+            "${LAUNCHD_ROOT}Library/LaunchDaemons/${SERVICE_LABEL}.plist" \
+            "${LAUNCHD_ROOT}Library/LaunchAgents/${SERVICE_LABEL}.plist" \
+            "${HOME}/Library/LaunchAgents/${SERVICE_LABEL}.plist" \
+            "${LAUNCHD_ROOT}Library/LaunchDaemons/com.famclaw.plist" \
+            "${LAUNCHD_ROOT}Library/LaunchAgents/com.famclaw.plist" \
+            "${HOME}/Library/LaunchAgents/com.famclaw.plist"; do
+            [ -f "$_plist" ] || continue
+            if [ "$_pass" = loaded ]; then
+                launchd_job_loaded "$(launchd_domain_for "$_plist")" \
+                    "$(launchd_declared_label "$_plist")" || continue
+            fi
+            LAUNCHD_PLIST="$_plist"
+            LAUNCHD_DOMAIN="$(launchd_domain_for "$_plist")"
+            break 2
+        done
+    done
+
+    # A migration remnant (plists in BOTH locations) is exactly the condition
+    # under which the wrong-domain pick happens; warn so the stale one gets
+    # cleaned up instead of silently diverging from the live job.
+    if [ -n "$LAUNCHD_PLIST" ]; then
+        _has_daemon=0; _has_agent=0
+        for _plist in "${LAUNCHD_ROOT}Library/LaunchDaemons/${SERVICE_LABEL}.plist" \
+                      "${LAUNCHD_ROOT}Library/LaunchDaemons/com.famclaw.plist"; do
+            [ -f "$_plist" ] && _has_daemon=1
+        done
+        for _plist in "${LAUNCHD_ROOT}Library/LaunchAgents/${SERVICE_LABEL}.plist" \
+                      "${LAUNCHD_ROOT}Library/LaunchAgents/com.famclaw.plist" \
+                      "${HOME}/Library/LaunchAgents/${SERVICE_LABEL}.plist" \
+                      "${HOME}/Library/LaunchAgents/com.famclaw.plist"; do
+            [ -f "$_plist" ] && _has_agent=1
+        done
+        if [ "$_has_daemon" = 1 ] && [ "$_has_agent" = 1 ]; then
+            echo "  ⚠ plists exist in BOTH LaunchDaemons and LaunchAgents (migration remnant?);" >&2
+            echo "    managing the ${LAUNCHD_DOMAIN} domain — the other location's job is left untouched." >&2
+        fi
+    fi
+
+    if [ -z "$LAUNCHD_PLIST" ]; then
+        echo "ERROR: launchd plist for ${SERVICE_LABEL} not found (checked ${LAUNCHD_ROOT}Library/LaunchDaemons/, ${LAUNCHD_ROOT}Library/LaunchAgents/ and ${HOME}/Library/LaunchAgents/)" >&2
+        echo "       Install it with 'make install-launchd' (substitutes FAMCLAW_DIR + CURRENT_USER in scripts/com.famclaw.plist)" >&2
+        echo "       or move an existing ~/Library/LaunchAgents/com.famclaw.plist to ${SERVICE_LABEL}.plist." >&2
+        exit 3
+    fi
+
+    # Re-derive the service label from the plist we actually found (see
+    # launchd_declared_label above): launchd addresses jobs by the Label key
+    # INSIDE the plist, and legacy installs may declare a different label.
+    SERVICE_LABEL=$(launchd_declared_label "$LAUNCHD_PLIST")
 
     service_stop()   { launchd_as_root bootout "${LAUNCHD_DOMAIN}/${SERVICE_LABEL}" 2>/dev/null || true; }
     service_start()  { launchd_as_root bootstrap "$LAUNCHD_DOMAIN" "$LAUNCHD_PLIST"; }
