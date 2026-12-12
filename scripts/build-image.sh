@@ -78,6 +78,18 @@ device_present() {
   blockdev --getsize64 "$1" >/dev/null 2>&1
 }
 
+# Classify a block-device tool failure message. ENOENT-class errors ("No such
+# file or directory", "No such device", "Input/output error") indicate the
+# udev vanish/recreate race and are worth retrying; anything else (bad
+# superblock, wrong fs type, missing mount point) is deterministic and must
+# fail closed instead of burning the retry budget.
+is_transient_device_error() {
+  case "$1" in
+    *"No such file or directory"*|*"No such device"*|*"Input/output error"*) return 0 ;;
+  esac
+  return 1
+}
+
 dump_block_diagnostics() {
   echo "── diagnostics: loop device state ──" >&2
   losetup -l >&2 || true
@@ -133,18 +145,29 @@ read_device_size() {
 
 # Bounded, fail-closed read of a filesystem's block count. The dumpe2fs read
 # touches the loop partition node directly; if udev removes it mid-read the
-# output is empty and a bare regex guard would abort under set -e with no
-# ERROR line. Retry wait+read within DEVICE_WAIT_TIMEOUT wall-seconds and
-# fail explicitly (diagnostics + ERROR) if the count stays unreadable.
+# failure is ENOENT-class and the read is retried within DEVICE_WAIT_TIMEOUT
+# wall-seconds. Deterministic failures (bad superblock, unparseable output
+# while the node exists) are not retried: they fail closed immediately,
+# surfacing dumpe2fs's own message instead of stalling the budget and masking
+# the real cause.
 read_block_count() {
-  local dev="$1" desc="$2" blocks waited=0 t0 elapsed
+  local dev="$1" desc="$2" blocks dump_out dump_status waited=0 t0 elapsed
   while :; do
     t0=$SECONDS
-    if wait_for_device "$dev" "$desc" &&
-      blocks=$(dumpe2fs -h "$dev" 2>/dev/null | awk '/^Block count:/ {print $3}') &&
-      [[ "$blocks" =~ ^[0-9]+$ ]]; then
+    settle_udev
+    dump_out=$(dumpe2fs -h "$dev" 2>&1) && dump_status=0 || dump_status=$?
+    blocks=
+    if (( dump_status == 0 )); then
+      blocks=$(printf '%s\n' "$dump_out" | awk '/^Block count:/ {print $3}')
+    fi
+    if [[ "$blocks" =~ ^[0-9]+$ ]]; then
       printf '%s' "$blocks"
       return 0
+    fi
+    if ! is_transient_device_error "$dump_out"; then
+      dump_block_diagnostics
+      echo "ERROR: dumpe2fs cannot read block count of $desc ($dev) (status $dump_status)${dump_out:+: $dump_out}" >&2
+      return 1
     fi
     elapsed=$(( SECONDS - t0 ))
     if (( elapsed < 1 )); then elapsed=1; fi
@@ -155,24 +178,31 @@ read_block_count() {
       return 1
     fi
     sleep 1
-    settle_udev
   done
 }
 
-# Bounded, fail-closed mount. wait_for_device only proves the node exists at
-# one instant; udev can remove it again before mount runs, so retry the
-# wait+mount pair within DEVICE_WAIT_TIMEOUT wall-seconds. Returns mount's
-# last failure status (or 1 when the device never became available) so the
+# Bounded, fail-closed mount. The node-existence check only proves presence at
+# one instant; udev can remove it again before or during mount, so ENOENT-class
+# mount failures are retried within DEVICE_WAIT_TIMEOUT wall-seconds. Any other
+# mount failure (bad superblock, wrong fs type, missing mount point) is
+# deterministic and fails closed immediately with mount's own message, rather
+# than burning the availability budget and implying a transient vanish.
+# Returns mount's failure status (or 1 when the node never appeared) so the
 # caller's exit code stays meaningful.
 mount_device() {
-  local dev="$1" target="$2" desc="$3" status t0 elapsed waited=0
+  local dev="$1" target="$2" desc="$3" status mount_out waited=0 t0 elapsed
   while :; do
     t0=$SECONDS
-    if wait_for_device "$dev" "$desc"; then
-      if mount "$dev" "$target"; then
+    settle_udev
+    if device_present "$dev"; then
+      mount_out=$(mount "$dev" "$target" 2>&1) && status=0 || status=$?
+      if (( status == 0 )); then
         return 0
-      else
-        status=$?
+      fi
+      if ! is_transient_device_error "$mount_out"; then
+        dump_block_diagnostics
+        echo "ERROR: could not mount $desc ($dev) on $target (mount status $status)${mount_out:+: $mount_out}" >&2
+        return "$status"
       fi
     else
       status=1
@@ -186,7 +216,6 @@ mount_device() {
       return "$status"
     fi
     sleep 1
-    settle_udev
   done
 }
 

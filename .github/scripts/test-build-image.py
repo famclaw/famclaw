@@ -33,10 +33,11 @@ elif n=='e2fsck':
   if c==0:sys.exit(8)
  sys.exit(int(os.environ['FS_STATUS']))
 elif n=='dumpe2fs':
- if case=='dumpe_never':sys.exit(1)
+ if case=='dumpe_never':sys.stderr.write('dumpe2fs: No such file or directory while trying to open\n');sys.exit(1)
+ if case=='dumpe_corrupt':sys.stderr.write('dumpe2fs: Bad magic number in super-block while trying to open\n');sys.exit(1)
  if case=='dumpe_first_lost':
   c=int((root/'dumpe-calls').read_text()) if (root/'dumpe-calls').exists() else 0;(root/'dumpe-calls').write_text(str(c+1))
-  if c==0:sys.exit(1)
+  if c==0:sys.stderr.write('dumpe2fs: No such file or directory while trying to open\n');sys.exit(1)
  if case=='resize_never':(root/'lost').touch()
  print('Block count: '+('invalid' if case=='invalid_fs' and (root/'resized').exists() else ('200' if (root/'resized').exists() and case!='no_fs_growth' else '100')))
 elif n=='resize2fs':
@@ -48,7 +49,8 @@ elif n=='install' and case=='after_bootmount':sys.exit(37)
 elif n=='umount' and case=='cleanup_failure':sys.exit(37)
 elif n=='mount':
  target=Path(a[-1]);isroot=target.name=='root'
- if case=='mount_once_lost' and isroot and not (root/'mnt-once').exists():(root/'mnt-once').touch();sys.exit(37)
+ if case=='mount_once_lost' and isroot and not (root/'mnt-once').exists():(root/'mnt-once').touch();sys.stderr.write('mount: mount system call failed: No such file or directory\n');sys.exit(37)
+ if case=='mount_bad_fs' and isroot:sys.stderr.write('mount: wrong fs type, bad option, bad superblock on /dev/loop-testp2\n');sys.exit(32)
  if (case=='rootmount' and isroot) or (case=='bootmount' and not isroot):sys.exit(37)
  if isroot:
   for p in ['etc/systemd/system','usr/local/bin']: (target/p).mkdir(parents=True,exist_ok=True)
@@ -131,12 +133,26 @@ class BuilderMocks(unittest.TestCase):
   self.assertIn('could not read block count',r.stderr)
   self.assertFalse(any(x[0]=='mount' for x in e))
   self.assertTrue(any(x[0]=='losetup' and x[1:]==['-d','/dev/loop-test'] for x in e))
+ def test_dumpe2fs_deterministic_failure_fails_fast(self):
+  r,e=self.run_case('dumpe_corrupt')
+  self.assertEqual(r.returncode,1)
+  names=[x[0] for x in e]
+  self.assertEqual(names.count('dumpe2fs'),1)
+  self.assertIn('Bad magic number',r.stderr)
+  self.assertFalse(any(x[0]=='mount' for x in e))
  def test_mount_retries_transient_failure(self):
   r,e=self.run_case('mount_once_lost')
   self.assertEqual(r.returncode,0,r.stderr)
   names=[x[0] for x in e]
   self.assertEqual(names.count('mount'),3)
   self.assertEqual([x[-1].split('/')[-1] for x in e if x[0]=='umount'],['boot','root'])
+ def test_mount_deterministic_failure_fails_fast(self):
+  r,e=self.run_case('mount_bad_fs')
+  self.assertEqual(r.returncode,32)
+  names=[x[0] for x in e]
+  self.assertEqual(names.count('mount'),1)
+  self.assertIn('bad superblock',r.stderr)
+  self.assertFalse(any(x[0]=='umount' for x in e))
  def test_baseline_size_read_fails_closed(self):
   r,e=self.run_case('baseline_lost')
   self.assertEqual(r.returncode,1)
