@@ -353,6 +353,76 @@ func TestRecordMissedOccurrences(t *testing.T) {
 	}
 }
 
+func TestClearPendingCancelledOccurrencesUnblocksClaim(t *testing.T) {
+	db, cleanup := newTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	s := testSchedule(now.Add(time.Hour))
+	if err := db.CreateSchedule(ctx, s, now); err != nil {
+		t.Fatalf("CreateSchedule: %v", err)
+	}
+	occAt := now.Add(time.Hour)
+
+	if err := db.RecordMissedOccurrences(ctx, s.ID, []time.Time{occAt}, OccurrenceStateCancelled, "cancelled_by_owner", now); err != nil {
+		t.Fatalf("RecordMissedOccurrences: %v", err)
+	}
+	r := &Reminder{Message: "water the plants"}
+	if err := db.ClaimAndFireOccurrence(ctx, s, occAt, r, now); !errors.Is(err, ErrOccurrenceExists) {
+		t.Fatalf("claim against cancelled occurrence err = %v, want ErrOccurrenceExists", err)
+	}
+
+	if err := db.ClearPendingCancelledOccurrences(ctx, s.ID); err != nil {
+		t.Fatalf("ClearPendingCancelledOccurrences: %v", err)
+	}
+	if err := db.ClearPendingCancelledOccurrences(ctx, s.ID); err != nil {
+		t.Fatalf("ClearPendingCancelledOccurrences (no cancelled rows): %v", err)
+	}
+	if err := db.ClaimAndFireOccurrence(ctx, s, occAt, r, now); err != nil {
+		t.Fatalf("claim after clearing cancelled rows: %v", err)
+	}
+	ledger, err := db.OccurrenceLedger(ctx, s.ID)
+	if err != nil {
+		t.Fatalf("OccurrenceLedger: %v", err)
+	}
+	if ledger.Counts[OccurrenceStateCancelled] != 0 || ledger.Counts[OccurrenceStateFired] != 1 {
+		t.Fatalf("counts = %v, want cancelled=0 fired=1", ledger.Counts)
+	}
+}
+
+func TestRecordMissedOccurrencesBatchInOneTransaction(t *testing.T) {
+	db, cleanup := newTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	s := testSchedule(now.Add(-400 * time.Hour))
+	if err := db.CreateSchedule(ctx, s, now); err != nil {
+		t.Fatalf("CreateSchedule: %v", err)
+	}
+	instants := make([]time.Time, 400)
+	for i := range instants {
+		instants[i] = now.Add(time.Duration(-400+i) * time.Hour)
+	}
+	if err := db.RecordMissedOccurrences(ctx, s.ID, instants, OccurrenceStateMissed, "past_catchup_bound", now); err != nil {
+		t.Fatalf("batch RecordMissedOccurrences: %v", err)
+	}
+	ledger, err := db.OccurrenceLedger(ctx, s.ID)
+	if err != nil {
+		t.Fatalf("OccurrenceLedger: %v", err)
+	}
+	if ledger.Counts[OccurrenceStateMissed] != 400 || len(ledger.Rows) != 400 {
+		t.Fatalf("missed count = %d, rows = %d, want 400/400", ledger.Counts[OccurrenceStateMissed], len(ledger.Rows))
+	}
+	// Re-running the batch must not duplicate rows (INSERT OR IGNORE in tx).
+	if err := db.RecordMissedOccurrences(ctx, s.ID, instants, OccurrenceStateMissed, "past_catchup_bound", now); err != nil {
+		t.Fatalf("re-record batch: %v", err)
+	}
+	ledger, _ = db.OccurrenceLedger(ctx, s.ID)
+	if ledger.Counts[OccurrenceStateMissed] != 400 {
+		t.Fatalf("missed count after re-record = %d, want 400", ledger.Counts[OccurrenceStateMissed])
+	}
+}
+
 func TestOccurrenceLedgerDeliveryTruth(t *testing.T) {
 	db, cleanup := newTestDB(t)
 	defer cleanup()

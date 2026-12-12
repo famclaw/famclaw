@@ -31,6 +31,7 @@ import (
 // ("olivia") so the honest delivery-target error has a victim.
 type schedulesFixture struct {
 	ts           *httptest.Server
+	db           *store.DB
 	parentCookie string
 	emmaCookie   string
 }
@@ -80,7 +81,7 @@ func newSchedulesFixture(t *testing.T) *schedulesFixture {
 	if err != nil {
 		t.Fatalf("sessions.Create(emma): %v", err)
 	}
-	return &schedulesFixture{ts: ts, parentCookie: parentCookie, emmaCookie: emmaCookie}
+	return &schedulesFixture{ts: ts, db: db, parentCookie: parentCookie, emmaCookie: emmaCookie}
 }
 
 // do issues a request against the fixture's live server, optionally with a
@@ -341,5 +342,53 @@ func TestSchedulesCancelRecordsTruthfulLedger(t *testing.T) {
 	}
 	if status, body := f.do(t, f.parentCookie, http.MethodGet, "/api/schedules/abc/occurrences", nil); status != http.StatusBadRequest || !strings.Contains(body, "invalid schedule id") {
 		t.Fatalf("bad-id ledger: status %d body %s", status, body)
+	}
+}
+
+// TestSchedulesResumeAfterCancelUnblocksOccurrence pins the cancel/resume
+// contract: the cancelled ledger row exists only while the cancellation
+// stands, and resuming clears it so the occurrence can fire again instead of
+// being silently blocked by the no-double-fire guard.
+func TestSchedulesResumeAfterCancelUnblocksOccurrence(t *testing.T) {
+	f := newSchedulesFixture(t)
+	_, body := f.do(t, f.emmaCookie, http.MethodPost, "/api/schedules",
+		map[string]string{"recurrence": "every day at 6:00", "message": "take meds", "timezone": "UTC"})
+	var sch store.Schedule
+	if err := json.Unmarshal([]byte(body), &sch); err != nil {
+		t.Fatalf("decode created schedule: %v (body: %s)", err, body)
+	}
+	id := "/api/schedules/" + strconv.FormatInt(sch.ID, 10)
+
+	if status, b := f.do(t, f.emmaCookie, http.MethodPatch, id, map[string]string{"status": "cancelled"}); status != http.StatusOK {
+		t.Fatalf("cancel: status %d body %s", status, b)
+	}
+	ledger, err := f.db.OccurrenceLedger(context.Background(), sch.ID)
+	if err != nil {
+		t.Fatalf("ledger: %v", err)
+	}
+	if ledger.Counts["cancelled"] != 1 {
+		t.Fatalf("ledger counts = %v, want cancelled=1", ledger.Counts)
+	}
+
+	if status, b := f.do(t, f.emmaCookie, http.MethodPatch, id, map[string]string{"status": "active"}); status != http.StatusOK {
+		t.Fatalf("resume: status %d body %s", status, b)
+	}
+	ledger, err = f.db.OccurrenceLedger(context.Background(), sch.ID)
+	if err != nil {
+		t.Fatalf("ledger after resume: %v", err)
+	}
+	if ledger.Counts["cancelled"] != 0 {
+		t.Fatalf("cancelled row survived resume: %v", ledger.Counts)
+	}
+	if ledger.NextScheduled == nil {
+		t.Fatal("resumed schedule advertises no next_scheduled")
+	}
+	got, err := f.db.GetSchedule(context.Background(), sch.ID)
+	if err != nil {
+		t.Fatalf("GetSchedule: %v", err)
+	}
+	r := &store.Reminder{Message: "take meds"}
+	if err := f.db.ClaimAndFireOccurrence(context.Background(), got, got.NextFireAt, r, time.Now()); err != nil {
+		t.Fatalf("claim after resume: %v", err)
 	}
 }

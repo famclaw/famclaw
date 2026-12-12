@@ -19,6 +19,10 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	// Embedded IANA tz database: the scratch-based Docker image ships no
+	// /usr/share/zoneinfo, so time.LoadLocation must resolve IANA zones from
+	// inside the binary or IANA-timezone schedules die with bad_timezone.
+	_ "time/tzdata"
 
 	"github.com/elastic/go-seccomp-bpf"
 	landlock "github.com/landlock-lsm/go-landlock/landlock"

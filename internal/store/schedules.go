@@ -343,18 +343,45 @@ func (d *DB) ClaimAndFireOccurrence(ctx context.Context, s *Schedule, occurrence
 // instants that will NOT fire (e.g. older than the catch-up bound, or
 // cancelled), each with the given state and reason. Rows that already
 // exist are left untouched (INSERT OR IGNORE): the ledger records what
-// happened, never overwrites it.
+// happened, never overwrites it. All rows commit in a single transaction so
+// a large catch-up batch (e.g. a year of downtime) costs one fsync, not one
+// per instant.
 func (d *DB) RecordMissedOccurrences(ctx context.Context, scheduleID int64, instants []time.Time, state, reason string, now time.Time) error {
 	if state != OccurrenceStateMissed && state != OccurrenceStateSkipped && state != OccurrenceStateCancelled {
 		return fmt.Errorf("recording occurrences: state must be missed/skipped/cancelled, got %q", state)
 	}
+	if len(instants) == 0 {
+		return nil
+	}
+	tx, err := d.sql.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin occurrence tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
 	for _, at := range instants {
-		if _, err := d.sql.ExecContext(ctx, `
+		if _, err := tx.ExecContext(ctx, `
 			INSERT OR IGNORE INTO occurrences (schedule_id, occurrence_at, state, skip_reason)
 			VALUES (?, ?, ?, ?)`,
 			scheduleID, at.UTC().Format(time.RFC3339), state, reason); err != nil {
 			return fmt.Errorf("recording occurrence: %w", err)
 		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit occurrence tx: %w", err)
+	}
+	return nil
+}
+
+// ClearPendingCancelledOccurrences removes the cancelled ledger rows of one
+// schedule so a resumed schedule can claim those instants again. The rows
+// only stand while the cancellation does; leaving them in place after resume
+// would make ClaimAndFireOccurrence hit its no-double-fire guard and the
+// occurrence would vanish silently.
+func (d *DB) ClearPendingCancelledOccurrences(ctx context.Context, scheduleID int64) error {
+	if _, err := d.sql.ExecContext(ctx, `
+		DELETE FROM occurrences WHERE schedule_id = ? AND state = ?`,
+		scheduleID, OccurrenceStateCancelled); err != nil {
+		return fmt.Errorf("clearing cancelled occurrences: %w", err)
 	}
 	return nil
 }

@@ -229,19 +229,35 @@ func (s *Server) handleUpdateSchedule(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if req.Status != nil {
-		// Cancelling records the schedule's pending occurrence truthfully in
-		// the ledger instead of letting it vanish ("1 cancelled"). The store
-		// INSERT OR IGNOREs, so an instant the scheduler already claimed is
-		// never overwritten.
+		// The status flips FIRST: the cancelled ledger row is only truthful
+		// once the cancellation is committed. Writing the row first could
+		// leave an ACTIVE schedule whose pending occurrence is silently
+		// skipped when the claim hits the no-double-fire guard. Both writes
+		// are idempotent, so a failure in between is retried by the client.
+		if err := s.db.SetScheduleStatus(r.Context(), id, *req.Status, now); err != nil {
+			jsonErr(w, err, http.StatusInternalServerError)
+			return
+		}
 		if *req.Status == store.ScheduleStatusCancelled && !sch.NextFireAt.IsZero() {
+			// Record the schedule's pending occurrence truthfully in the
+			// ledger instead of letting it vanish ("1 cancelled"). The store
+			// INSERT OR IGNOREs, so an instant the scheduler already claimed
+			// is never overwritten.
 			if cerr := s.db.RecordMissedOccurrences(r.Context(), id, []time.Time{sch.NextFireAt}, store.OccurrenceStateCancelled, "cancelled_by_owner", now); cerr != nil {
 				jsonErr(w, cerr, http.StatusInternalServerError)
 				return
 			}
 		}
-		if err := s.db.SetScheduleStatus(r.Context(), id, *req.Status, now); err != nil {
-			jsonErr(w, err, http.StatusInternalServerError)
-			return
+		if *req.Status == store.ScheduleStatusActive {
+			// Resuming clears the pending cancelled rows FIRST: left in
+			// place they would block ClaimAndFireOccurrence's no-double-fire
+			// guard and the occurrence would vanish silently. Clear-first
+			// keeps a failure in between retryable (still cancelled, row
+			// gone) instead of losing an occurrence on an active schedule.
+			if cerr := s.db.ClearPendingCancelledOccurrences(r.Context(), id); cerr != nil {
+				jsonErr(w, cerr, http.StatusInternalServerError)
+				return
+			}
 		}
 	}
 
