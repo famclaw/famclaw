@@ -34,6 +34,12 @@ func TestClassify_Table(t *testing.T) {
 		{name: "invalid api key", err: errors.New("invalid api key supplied"), want: ClassAuth},
 		{name: "unreachable 502", err: errors.New("upstream returned 502 bad gateway"), want: ClassUnavailable},
 		{name: "no such host", err: errors.New("lookup mcp.local: no such host"), want: ClassUnavailable},
+		{name: "status keyword 401", err: errors.New("upstream responded with status 401"), want: ClassAuth},
+		{name: "status keyword 429", err: errors.New("status: 429"), want: ClassRateLimited},
+		{name: "http form 503", err: errors.New("gateway said HTTP/1.1 503"), want: ClassUnavailable},
+		{name: "parenthesized 403", err: errors.New("unexpected response (403)"), want: ClassAuth},
+		{name: "prose number is not a status code", err: errors.New("call failed after 4030ms"), want: ClassUnknown},
+		{name: "digits without status context", err: errors.New("job 4041 finished"), want: ClassUnknown},
 		{name: "unknown", err: errors.New("something truly weird happened"), want: ClassUnknown},
 	}
 	for _, tt := range tests {

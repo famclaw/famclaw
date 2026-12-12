@@ -37,6 +37,12 @@ type ServerCallStats struct {
 	LastErrorClass      string     `json:"last_error_class,omitempty"`
 }
 
+// serverTotals are monotonic per-server call counters kept alongside the
+// bounded ring. Unlike the ring they are never evicted, so Calls and
+// Failures reported by ServerStats are lifetime totals (since process
+// start) rather than a trailing-window sample that silently undercounts.
+type serverTotals struct{ calls, failures int }
+
 // Tracer is a thread-safe bounded ring of MCP call outcomes feeding the
 // tool health dashboard and the diag_report admin tool. It implements the
 // mcp.CallTracer interface (structurally — the mcp package declares the
@@ -44,6 +50,7 @@ type ServerCallStats struct {
 type Tracer struct {
 	mu      sync.Mutex
 	records []CallRecord
+	totals  map[string]*serverTotals
 	cap     int
 	nowFn   func() time.Time
 }
@@ -57,7 +64,7 @@ func NewTracer(capacity int, nowFn func() time.Time) *Tracer {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
-	return &Tracer{cap: capacity, nowFn: nowFn}
+	return &Tracer{cap: capacity, totals: make(map[string]*serverTotals), nowFn: nowFn}
 }
 
 // RecordMCPCall stores one call outcome. err may be nil (success); its
@@ -77,6 +84,15 @@ func (t *Tracer) RecordMCPCall(server, tool string, duration time.Duration, err 
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	tt := t.totals[server]
+	if tt == nil {
+		tt = &serverTotals{}
+		t.totals[server] = tt
+	}
+	tt.calls++
+	if err != nil {
+		tt.failures++
+	}
 	t.records = append(t.records, rec)
 	if over := len(t.records) - t.cap; over > 0 {
 		t.records = append(t.records[:0], t.records[over:]...)
@@ -98,12 +114,14 @@ func (t *Tracer) Recent(limit int) []CallRecord {
 	return out
 }
 
-// ServerStats aggregates the held records per server, sorted by name.
-// ConsecutiveFailures counts the trailing run of failed calls (0 after a
-// success), and LastErrorClass is trailing-scoped as well: a success
-// after a failure clears it, so a recovered server carries no failure
-// explanation. This is what the dashboard uses to flag a degrading
-// server.
+// ServerStats aggregates calls per server, sorted by name. Calls and
+// Failures are lifetime totals since process start: they come from the
+// monotonic per-server counters and survive ring eviction, so a busy
+// server is never reported as quieter than it is. ConsecutiveFailures
+// counts the trailing run of failed calls in the held window (0 after a
+// success), and LastErrorClass is trailing-scoped as well: a success after
+// a failure clears it, so a recovered server carries no failure
+// explanation. This is what the dashboard uses to flag a degrading server.
 func (t *Tracer) ServerStats() []ServerCallStats {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -112,14 +130,16 @@ func (t *Tracer) ServerStats() []ServerCallStats {
 		last                    time.Time
 		lastClass               string
 	}
-	byServer := make(map[string]*agg, 8)
+	byServer := make(map[string]*agg, len(t.totals))
+	for name, tt := range t.totals {
+		byServer[name] = &agg{calls: tt.calls, failures: tt.failures}
+	}
 	for _, r := range t.records {
 		a := byServer[r.Server]
 		if a == nil {
 			a = &agg{}
 			byServer[r.Server] = a
 		}
-		a.calls++
 		if r.OK {
 			a.consec = 0
 			a.last = r.Time
@@ -128,7 +148,6 @@ func (t *Tracer) ServerStats() []ServerCallStats {
 			a.lastClass = ""
 			continue
 		}
-		a.failures++
 		a.consec++
 		a.last = r.Time
 		a.lastClass = r.ErrorClass

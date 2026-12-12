@@ -238,6 +238,29 @@ func TestTracer_ServerStats_Table(t *testing.T) {
 	}
 }
 
+func TestTracer_ServerStatsSurviveEviction(t *testing.T) {
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	tr := NewTracer(4, func() time.Time { return base })
+	for i := 0; i < 10; i++ {
+		var err error
+		if i%2 == 0 {
+			err = errors.New("boom")
+		}
+		tr.RecordMCPCall("srv", "tool", time.Millisecond, err)
+	}
+	stats := tr.ServerStats()
+	if len(stats) != 1 {
+		t.Fatalf("ServerStats() = %+v, want one entry", stats)
+	}
+	st := stats[0]
+	if st.Calls != 10 || st.Failures != 5 {
+		t.Errorf("stats = %+v, want lifetime calls=10 failures=5 despite a 4-record ring", st)
+	}
+	if got := len(tr.Recent(0)); got != 4 {
+		t.Errorf("ring held %d records, want 4", got)
+	}
+}
+
 func TestTracer_ConcurrentRecords(t *testing.T) {
 	tr := NewTracer(0, nil)
 	var wg sync.WaitGroup
