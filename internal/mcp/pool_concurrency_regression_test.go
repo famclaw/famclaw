@@ -66,6 +66,21 @@ func TestPoolConcurrentAccessFindingRegression(t *testing.T) {
 					t.Fatal("Close did not start")
 				}
 
+				// Deterministic precondition: StopAll replaces the client in
+				// place and holds the lifecycle fence until the transport
+				// Close returns, so a queued removal cannot complete before
+				// release. Assert the fence is held explicitly instead of
+				// relying on scheduling, which makes the queued-update check
+				// below a deterministic regression guard rather than a timing
+				// race.
+				life := p.lifecycle("server")
+				life.mu.Lock()
+				fenced := life.closing != nil
+				life.mu.Unlock()
+				if !fenced {
+					t.Fatal("precondition: lifecycle fence not held during blocked Close")
+				}
+
 				for i := 0; i < 5; i++ {
 					lookup := make(chan bool, 1)
 					go func() { lookup <- p.HasTool("server") }()
@@ -76,6 +91,9 @@ func TestPoolConcurrentAccessFindingRegression(t *testing.T) {
 					}
 				}
 
+				// With the fence verified held above, the update must queue
+				// behind it; completing before release would mean the
+				// fence-wait regressed into lock-held or skipped waiting.
 				updateDone := make(chan struct{})
 				go func() { p.UpdateFromConfig(nil, nil); close(updateDone) }()
 				select {
