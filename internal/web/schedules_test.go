@@ -66,7 +66,7 @@ func newSchedulesFixture(t *testing.T) *schedulesFixture {
 	}
 	notifier := notify.NewMultiNotifier(cfg, ids, func(ctx context.Context, _, _, _ string) error { return nil })
 	lifetime, cancel := context.WithCancel(context.Background())
-	s := NewServer(lifetime, cfg, "", db, sessions, nil, ids, ev, classifier.New(), notifier, nil, nil, nil)
+	s := NewServer(lifetime, cfg, "", db, sessions, nil, ids, ev, classifier.New(), notifier, nil, nil)
 	ts := httptest.NewServer(s.Handler())
 	t.Cleanup(func() {
 		cancel()
