@@ -3,6 +3,7 @@ package diag
 import (
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestLogRing_Table(t *testing.T) {
@@ -79,6 +80,44 @@ func TestLogRing_Table(t *testing.T) {
 				}
 				if len(line) != maxLogLineChars+len("…") {
 					t.Errorf("line length = %d bytes, want %d", len(line), maxLogLineChars+len("…"))
+				}
+			},
+		},
+		{
+			name:    "huge partial write capped before newline",
+			cap:     0,
+			writes:  []string{strings.Repeat("x", maxLogLineChars+5000), "\n"},
+			limit:   0,
+			wantLen: 1,
+			check: func(t *testing.T, lines []string) {
+				t.Helper()
+				line := lines[0]
+				// The partial buffer is capped at the line cap, so the
+				// flush yields exactly that many bytes with no ellipsis
+				// (an ellipsis would mean the full oversized line
+				// reached appendLine unbounded).
+				if len(line) != maxLogLineChars {
+					t.Errorf("flushed line = %d bytes, want exactly %d", len(line), maxLogLineChars)
+				}
+				if !strings.HasPrefix(line, strings.Repeat("x", 100)) {
+					t.Errorf("capped line lost its prefix: %q", line[:40])
+				}
+			},
+		},
+		{
+			name:    "capped partial cut at rune boundary",
+			cap:     0,
+			writes:  []string{"a" + strings.Repeat("é", maxLogLineChars/2+100), "\n"},
+			limit:   0,
+			wantLen: 1,
+			check: func(t *testing.T, lines []string) {
+				t.Helper()
+				line := lines[0]
+				if !utf8.ValidString(line) {
+					t.Errorf("flushed line is not valid UTF-8: %q", line[:40])
+				}
+				if len(line) > maxLogLineChars {
+					t.Errorf("flushed line = %d bytes, want <= %d", len(line), maxLogLineChars)
 				}
 			},
 		},

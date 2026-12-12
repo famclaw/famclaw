@@ -161,6 +161,7 @@ func TestTracer_ServerStats_Table(t *testing.T) {
 		wantConsec   int
 		wantClass    string
 		wantLastCall bool
+		noLastClass  bool
 	}{
 		{name: "no calls", calls: nil, wantStatsLen: 0},
 		{
@@ -189,6 +190,16 @@ func TestTracer_ServerStats_Table(t *testing.T) {
 			wantClass:    ClassUnknown,
 			wantLastCall: true,
 		},
+		{
+			name:         "success after failure clears last error class",
+			calls:        []error{errors.New("boom"), errors.New("boom"), nil},
+			wantStatsLen: 1,
+			wantCalls:    3,
+			wantFailures: 2,
+			wantConsec:   0,
+			noLastClass:  true,
+			wantLastCall: true,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -215,6 +226,9 @@ func TestTracer_ServerStats_Table(t *testing.T) {
 			}
 			if tt.wantClass != "" && st.LastErrorClass != tt.wantClass {
 				t.Errorf("LastErrorClass = %q, want %q", st.LastErrorClass, tt.wantClass)
+			}
+			if tt.noLastClass && st.LastErrorClass != "" {
+				t.Errorf("LastErrorClass = %q, want empty after recovery", st.LastErrorClass)
 			}
 			if tt.wantLastCall && st.LastCall == nil {
 				t.Error("LastCall = nil, want timestamp")

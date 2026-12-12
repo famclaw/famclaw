@@ -89,6 +89,30 @@ func TestHandleDiagReport_ArgsClamped(t *testing.T) {
 	}
 }
 
+func TestHandleDiagReport_LogBytesBudget(t *testing.T) {
+	const lineLen = 1900 // under diag's per-line cap, so every line survives the ring
+	ring := diag.NewLogRing(0)
+	for i := 0; i < 40; i++ {
+		ring.Write([]byte(strings.Repeat("z", lineLen) + "\n"))
+	}
+	svc := diag.NewService(nil, ring, nil, nil)
+	out, err := HandleDiagReport(context.Background(), Deps{Diag: svc}, map[string]any{
+		"log_lines": float64(100),
+	})
+	if err != nil {
+		t.Fatalf("HandleDiagReport: %v", err)
+	}
+	// 40 × 1900 = 76000 bytes exceed the budget: only the lines that
+	// fit may render, and the excerpt must say it was truncated.
+	want := maxDiagLogBytes / lineLen
+	if got := strings.Count(out, strings.Repeat("z", lineLen)); got != want {
+		t.Errorf("rendered %d log lines, want %d within the %d-byte budget", got, want, maxDiagLogBytes)
+	}
+	if !strings.Contains(out, "truncated") {
+		t.Errorf("budget-exceeded excerpt should say so:\n%s", out)
+	}
+}
+
 func TestDiagReportDefinition_Shape(t *testing.T) {
 	def := DiagReportDefinition()
 	if def.Name != toolNameDiagReport {

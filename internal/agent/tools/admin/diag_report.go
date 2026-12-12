@@ -12,11 +12,15 @@ import (
 
 const toolNameDiagReport = "builtin__diag_report"
 
-// maxDiagLogLines / maxDiagCalls bound what a chat-invoked report may
-// return, so a huge log excerpt cannot blow up the model context.
+// maxDiagLogLines / maxDiagCalls / maxDiagLogBytes bound what a
+// chat-invoked report may return, so a huge log excerpt cannot blow up
+// the model context. maxDiagLogBytes caps the TOTAL rendered excerpt:
+// the per-line cap in diag.LogRing bounds one record, but 100 lines ×
+// ~2KB could still be ~200KB (~50k tokens) in a single tool result.
 const (
 	maxDiagLogLines = 100
 	maxDiagCalls    = 50
+	maxDiagLogBytes = 32 * 1024
 )
 
 // DiagReportDefinition returns the parent-only self-diagnostics tool:
@@ -110,8 +114,18 @@ func HandleDiagReport(ctx context.Context, deps Deps, args map[string]any) (stri
 	if len(rep.RecentLogs) == 0 {
 		b.WriteString("  (no log lines captured)\n")
 	}
+	used, included := 0, 0
 	for _, line := range rep.RecentLogs {
+		if used+len(line) > maxDiagLogBytes {
+			break
+		}
 		b.WriteString("  " + line + "\n")
+		used += len(line)
+		included++
+	}
+	if included < len(rep.RecentLogs) {
+		b.WriteString(fmt.Sprintf("  … excerpt truncated: %d of %d lines fit the %d-byte budget\n",
+			included, len(rep.RecentLogs), maxDiagLogBytes))
 	}
 
 	return b.String(), nil

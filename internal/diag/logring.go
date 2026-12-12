@@ -3,6 +3,7 @@ package diag
 import (
 	"bytes"
 	"sync"
+	"unicode/utf8"
 )
 
 // maxLogLineChars bounds the length of a single captured log line, so one
@@ -53,6 +54,17 @@ func (l *LogRing) Write(p []byte) (int, error) {
 		data = data[i+1:]
 	}
 	l.partial = append(l.partial[:0], data...)
+	// Cap the partial-line buffer: a single write with no newline (a
+	// dumped payload via log.Print rather than log.Println) must not pin
+	// unbounded memory until its newline arrives. The retained prefix is
+	// cut at a rune boundary so the flushed line stays valid UTF-8.
+	if len(l.partial) > maxLogLineChars {
+		cut := maxLogLineChars
+		for cut > 0 && !utf8.RuneStart(l.partial[cut]) {
+			cut--
+		}
+		l.partial = l.partial[:cut]
+	}
 	return len(p), nil
 }
 

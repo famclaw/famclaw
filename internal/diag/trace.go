@@ -100,7 +100,10 @@ func (t *Tracer) Recent(limit int) []CallRecord {
 
 // ServerStats aggregates the held records per server, sorted by name.
 // ConsecutiveFailures counts the trailing run of failed calls (0 after a
-// success), which is what the dashboard uses to flag a degrading server.
+// success), and LastErrorClass is trailing-scoped as well: a success
+// after a failure clears it, so a recovered server carries no failure
+// explanation. This is what the dashboard uses to flag a degrading
+// server.
 func (t *Tracer) ServerStats() []ServerCallStats {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -120,6 +123,9 @@ func (t *Tracer) ServerStats() []ServerCallStats {
 		if r.OK {
 			a.consec = 0
 			a.last = r.Time
+			// A success ends the trailing failure run: clear the class
+			// so a recovered server carries no failure explanation.
+			a.lastClass = ""
 			continue
 		}
 		a.failures++

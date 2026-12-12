@@ -22,16 +22,17 @@ func TestService_NilSafe(t *testing.T) {
 func TestService_Report_Table(t *testing.T) {
 	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 	tests := []struct {
-		name            string
-		recordErr       error
-		recordSuccesses int
-		statesFn        func() []ServerSnapshot
-		logLines        int
-		callLimit       int
-		nLogs           int
-		wantServers     int
-		wantCalls       int
-		wantLogs        int
+		name              string
+		recordErr         error
+		recordSuccesses   int
+		successesAfterErr int
+		statesFn          func() []ServerSnapshot
+		logLines          int
+		callLimit         int
+		nLogs             int
+		wantServers       int
+		wantCalls         int
+		wantLogs          int
 		// assertions on the first server row when wantServers > 0
 		checkServer func(t *testing.T, h ServerHealth)
 	}{
@@ -123,6 +124,26 @@ func TestService_Report_Table(t *testing.T) {
 				}
 			},
 		},
+		{
+			name:              "recovered server carries no failure explanation",
+			recordErr:         errors.New("connection refused"),
+			successesAfterErr: 1,
+			statesFn: func() []ServerSnapshot {
+				return []ServerSnapshot{{Name: "cal", Transport: "stdio", Status: "started", Tools: 3}}
+			},
+			wantServers: 1,
+			wantCalls:   2,
+			checkServer: func(t *testing.T, h ServerHealth) {
+				t.Helper()
+				if h.ConsecutiveFailures != 0 {
+					t.Errorf("recovered server stats wrong: %+v", h)
+				}
+				if h.LastErrorClass != "" || h.Explanation != "" {
+					t.Errorf("recovered server must not carry a failure explanation: class=%q explanation=%q",
+						h.LastErrorClass, h.Explanation)
+				}
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -132,6 +153,9 @@ func TestService_Report_Table(t *testing.T) {
 			}
 			if tt.recordErr != nil {
 				tr.RecordMCPCall("cal", "list", time.Millisecond, tt.recordErr)
+			}
+			for i := 0; i < tt.successesAfterErr; i++ {
+				tr.RecordMCPCall("cal", "list", time.Millisecond, nil)
 			}
 			var ring *LogRing
 			if tt.nLogs > 0 || tt.wantLogs > 0 {
