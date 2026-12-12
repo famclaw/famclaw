@@ -534,3 +534,84 @@ func TestSchedulesCancelRejectsCombinedDefinitionEdit(t *testing.T) {
 		t.Errorf("cancelled rows = %d, want 0", ledger.Counts["cancelled"])
 	}
 }
+
+// TestSchedulesEditAllowedOnExhaustedSchedule pins the reviewer fix: a
+// schedule whose rule is exhausted (COUNT reached / UNTIL passed — status
+// completed, next_fire_at at the fired terminal instant) still accepts
+// harmless message/timezone edits. The edit persists against the existing
+// terminal grid point; nothing is rescheduled or written to the ledger.
+func TestSchedulesEditAllowedOnExhaustedSchedule(t *testing.T) {
+	f := newSchedulesFixture(t)
+	_, body := f.do(t, f.emmaCookie, http.MethodPost, "/api/schedules",
+		map[string]string{"recurrence": "every day at 6:00", "message": "take meds", "timezone": "UTC"})
+	var sch store.Schedule
+	if err := json.Unmarshal([]byte(body), &sch); err != nil {
+		t.Fatalf("decode: %v (body: %s)", err, body)
+	}
+	if sch.ID == 0 {
+		t.Fatalf("created schedule has no id (body: %s)", body)
+	}
+	id := "/api/schedules/" + strconv.FormatInt(sch.ID, 10)
+
+	// Simulate exhaustion the way fireSchedule leaves it: the stored rule
+	// can no longer produce a future occurrence (COUNT=1 whose only grid
+	// point is in the past), and the schedule sits completed at the fired
+	// terminal instant.
+	now := time.Now().UTC().Truncate(time.Second)
+	firedAt := time.Date(2026, 1, 1, 6, 0, 0, 0, time.UTC)
+	exhaustedRule := "DTSTART=20260101T060000;FREQ=DAILY;COUNT=1"
+	patch := store.SchedulePatch{Definition: &store.ScheduleDefinition{
+		Message: "take meds", Timezone: "UTC", Recurrence: exhaustedRule, NextFireAt: firedAt,
+	}}
+	if err := f.db.ApplySchedulePatch(context.Background(), sch.ID, patch, now); err != nil {
+		t.Fatalf("install exhausted rule: %v", err)
+	}
+	if err := f.db.SetScheduleNextFire(context.Background(), sch.ID, firedAt, store.ScheduleStatusCompleted, now); err != nil {
+		t.Fatalf("simulate exhaustion: %v", err)
+	}
+
+	// Message-only edit: applied, with the terminal grid point, recurrence,
+	// and completed status untouched — and no ledger row written.
+	if status, b := f.do(t, f.emmaCookie, http.MethodPatch, id, map[string]string{"message": "vitamins"}); status != http.StatusOK {
+		t.Fatalf("message edit: status %d body %s", status, b)
+	}
+	got, err := f.db.GetSchedule(context.Background(), sch.ID)
+	if err != nil {
+		t.Fatalf("GetSchedule: %v", err)
+	}
+	if got.Message != "vitamins" {
+		t.Errorf("message = %q, want vitamins", got.Message)
+	}
+	if got.Status != store.ScheduleStatusCompleted {
+		t.Errorf("status = %q, want completed", got.Status)
+	}
+	if !got.NextFireAt.Equal(firedAt) {
+		t.Errorf("next_fire_at = %v, want the terminal instant %v", got.NextFireAt, firedAt)
+	}
+	if got.Recurrence != exhaustedRule {
+		t.Errorf("recurrence changed by a message edit: %q", got.Recurrence)
+	}
+	ledger, err := f.db.OccurrenceLedger(context.Background(), sch.ID)
+	if err != nil {
+		t.Fatalf("ledger: %v", err)
+	}
+	if len(ledger.Rows) != 0 {
+		t.Errorf("message edit wrote ledger rows: %+v", ledger.Rows)
+	}
+
+	// Timezone-only edit: normalized and applied against the same terminal
+	// grid point.
+	if status, b := f.do(t, f.emmaCookie, http.MethodPatch, id, map[string]string{"timezone": "America/Denver"}); status != http.StatusOK {
+		t.Fatalf("timezone edit: status %d body %s", status, b)
+	}
+	got, err = f.db.GetSchedule(context.Background(), sch.ID)
+	if err != nil {
+		t.Fatalf("GetSchedule: %v", err)
+	}
+	if got.Timezone != "America/Denver" {
+		t.Errorf("timezone = %q, want America/Denver", got.Timezone)
+	}
+	if !got.NextFireAt.Equal(firedAt) {
+		t.Errorf("next_fire_at = %v, want the terminal instant %v", got.NextFireAt, firedAt)
+	}
+}

@@ -196,6 +196,7 @@ func (s *Server) handleUpdateSchedule(w http.ResponseWriter, r *http.Request) {
 	// half-applying (status landed while the definition was rejected).
 	var edited store.Schedule
 	defEdit := false
+	preserveGrid := false
 	var ruleStr, tzName string
 	var nextFire time.Time
 	if req.Status != nil {
@@ -231,8 +232,26 @@ func (s *Server) handleUpdateSchedule(w http.ResponseWriter, r *http.Request) {
 		var err error
 		ruleStr, tzName, nextFire, err = reminder.InterpretRecurrence(edited.Recurrence, "", edited.Timezone, now)
 		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-			return
+			// An exhausted rule (COUNT met / UNTIL past) can never yield a
+			// future first occurrence, but a message/timezone-only edit is
+			// still honest: keep the stored rule and its terminal grid
+			// point instead of rejecting the PATCH. An explicit recurrence
+			// edit stays rejected — there is no future occurrence to land
+			// on.
+			if req.Recurrence == nil && errors.Is(err, reminder.ErrNoFutureOccurrence) {
+				ruleStr = sch.Recurrence
+				normalizedTZ, tzErr := reminder.TimezoneName(edited.Timezone)
+				if tzErr != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": tzErr.Error()})
+					return
+				}
+				tzName = normalizedTZ
+				nextFire = sch.NextFireAt
+				preserveGrid = true
+			} else {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
 		}
 		defEdit = true
 	}
@@ -264,7 +283,11 @@ func (s *Server) handleUpdateSchedule(w http.ResponseWriter, r *http.Request) {
 	}
 	if defEdit {
 		next := nextFire
-		if !sch.NextFireAt.IsZero() && !sch.NextFireAt.After(now) {
+		// preserveGrid: the rule is exhausted and the schedule sits at its
+		// terminal (already-fired) instant. That instant already has its
+		// honest ledger row, so an edit neither consumes nor reschedules
+		// it — the grid point persists untouched.
+		if !preserveGrid && !sch.NextFireAt.IsZero() && !sch.NextFireAt.After(now) {
 			// A pending occurrence is already due. When the re-interpreted
 			// grid still contains that instant, preserve it — the next tick
 			// fires it via catch-up. Otherwise the edit rescheduled it away

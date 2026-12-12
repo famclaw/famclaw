@@ -91,6 +91,28 @@ func localZoneName() string {
 	return tz
 }
 
+// ErrNoFutureOccurrence reports that a recurrence's grid is exhausted:
+// every occurrence is at or before "now" (a COUNT bound met, or an UNTIL
+// already past). Callers that edit an existing schedule match it with
+// errors.Is: a harmless field edit (message, timezone) must not be
+// rejected just because the rule can never fire again.
+var ErrNoFutureOccurrence = errors.New("produces no future occurrence")
+
+// TimezoneName normalizes a user-supplied timezone string to the name the
+// schedule persists: a loadable IANA name resolves to itself, while "" and
+// "Local" resolve to the stable name localZoneName derives from the host.
+// An unloadable name is an error.
+func TimezoneName(timezone string) (string, error) {
+	loc, err := loadScheduleLocation(timezone)
+	if err != nil {
+		return "", fmt.Errorf("invalid timezone %q: %w", timezone, err)
+	}
+	if loc != time.Local {
+		return loc.String(), nil
+	}
+	return localZoneName(), nil
+}
+
 // InterpretRecurrence normalizes a recurrence input — a natural-language
 // phrase ("every wed at 5") plus an optional bound phrase ("for 10 times"),
 // or a raw "FREQ=..." RRULE subset — into its stored form: the RRULE-subset
@@ -99,14 +121,12 @@ func localZoneName() string {
 // CreateRecurringSchedule and the web edit path share this so an edited
 // schedule always shows its re-interpreted first occurrence.
 func InterpretRecurrence(recurrence, bound, timezone string, now time.Time) (ruleStr, tzName string, nextFire time.Time, err error) {
+	if tzName, err = TimezoneName(timezone); err != nil {
+		return "", "", time.Time{}, err
+	}
 	loc, err := loadScheduleLocation(timezone)
 	if err != nil {
-		return "", "", time.Time{}, fmt.Errorf("invalid timezone %q: %w", timezone, err)
-	}
-	if loc != time.Local {
-		tzName = loc.String()
-	} else {
-		tzName = localZoneName()
+		return "", "", time.Time{}, err
 	}
 	ruleStr, err = buildRuleString(recurrence, bound, loc, now)
 	if err != nil {
@@ -118,7 +138,7 @@ func InterpretRecurrence(recurrence, bound, timezone string, now time.Time) (rul
 	}
 	nextFire, ok := rule.Next(now)
 	if !ok {
-		return "", "", time.Time{}, fmt.Errorf("recurrence %q produces no future occurrence", recurrence)
+		return "", "", time.Time{}, fmt.Errorf("recurrence %q %w", recurrence, ErrNoFutureOccurrence)
 	}
 	return ruleStr, tzName, nextFire, nil
 }

@@ -8,7 +8,9 @@ package reminder
 
 import (
 	"context"
+	"errors"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -721,3 +723,21 @@ func TestInterpretRecurrencePinsHostZone(t *testing.T) {
 }
 
 func ptr(s string) *string { return &s }
+
+// TestInterpretRecurrenceExhaustedSentinel pins the error contract the web
+// edit path matches: an exhausted rule (COUNT reached / UNTIL passed) fails
+// InterpretRecurrence with the ErrNoFutureOccurrence sentinel — while the
+// rendered message stays stable for API clients.
+func TestInterpretRecurrenceExhaustedSentinel(t *testing.T) {
+	rule := "DTSTART=20260101T090000;FREQ=DAILY;UNTIL=20260102T090000"
+	_, _, _, err := InterpretRecurrence(rule, "", "UTC", time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+	if err == nil {
+		t.Fatal("err = nil, want the exhaustion error")
+	}
+	if !errors.Is(err, ErrNoFutureOccurrence) {
+		t.Errorf("err = %v, want ErrNoFutureOccurrence", err)
+	}
+	if !strings.Contains(err.Error(), "produces no future occurrence") {
+		t.Errorf("err = %v, want the stable rendered message", err)
+	}
+}
