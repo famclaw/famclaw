@@ -47,12 +47,15 @@ var _ ScheduleStore = (*store.DB)(nil)
 const ReasonPastCatchupBound = "past_catchup_bound"
 
 // maxCatchupLedgerRows bounds how many individual missed-ledger rows one
-// catch-up burst writes: a long outage must not enumerate hundreds of rows
-// in a single tick. When more occurrences were missed, the older remainder
-// is aggregated into ONE honest row anchored at the oldest dropped instant
-// (distinct from every kept instant, so the ledger's UNIQUE
-// (schedule_id, occurrence_at) guard stays meaningful); the most recent
-// maxCatchupLedgerRows are recorded individually.
+// catch-up burst writes: a long outage must not materialize hundreds of
+// rows in a single tick. The enumeration itself is bounded too —
+// RRule.recentOccurrencesIn walks at most maxCatchupLedgerRows+1 instants
+// backward from the most recent missed one, O(log n + bound) index steps
+// regardless of the outage's age. When more occurrences were missed, the
+// older remainder is aggregated into ONE honest row anchored at the oldest
+// dropped instant (distinct from every kept instant, so the ledger's
+// UNIQUE (schedule_id, occurrence_at) guard stays meaningful); the most
+// recent maxCatchupLedgerRows are recorded individually.
 const maxCatchupLedgerRows = 64
 
 // loadScheduleLocation resolves a schedule's wall-clock timezone. The empty
@@ -243,17 +246,24 @@ func (s *Scheduler) fireSchedule(ctx context.Context, rs ScheduleStore, sch *sto
 		fireAt = sch.NextFireAt
 	}
 
-	if missed := elapsedOccurrences(rule, sch.NextFireAt, fireAt); len(missed) > 0 {
-		// Bound the burst (see maxCatchupLedgerRows): the oldest dropped
-		// remainder becomes one aggregate row, the recent instants are
-		// recorded individually.
+	// Bounded catch-up (D5): enumerate at most maxCatchupLedgerRows+1
+	// missed instants BACKWARD from fireAt — O(log n + bound) index steps
+	// regardless of how old next_fire_at is, so a schedule resumed after a
+	// long outage cannot stall the tick thread. The older remainder
+	// collapses into ONE aggregate row anchored at the oldest dropped
+	// instant (sch.NextFireAt); the most recent maxCatchupLedgerRows are
+	// recorded individually.
+	missed := rule.recentOccurrencesIn(sch.NextFireAt, fireAt, maxCatchupLedgerRows+1)
+	if len(missed) > 0 {
 		if len(missed) > maxCatchupLedgerRows {
-			agg := []time.Time{missed[0]}
+			agg := []time.Time{sch.NextFireAt}
 			if rerr := rs.RecordMissedOccurrences(ctx, sch.ID, agg, store.OccurrenceStateMissed, ReasonPastCatchupBound, now); rerr != nil {
 				log.Printf("[reminder] event=schedule_missed_aggregate schedule_id=%d recorded=false detail=%v", sch.ID, redactErr(rerr))
 			} else {
-				log.Printf("[reminder] event=schedule_catchup_aggregated schedule_id=%d aggregated=%d oldest=%s",
-					sch.ID, len(missed)-maxCatchupLedgerRows, missed[0].UTC().Format(time.RFC3339))
+				// The bounded enumeration cannot know how many instants the
+				// aggregate row stands in for — log the anchor, never a count.
+				log.Printf("[reminder] event=schedule_catchup_aggregated schedule_id=%d oldest=%s detail=older remainder aggregated into one row",
+					sch.ID, sch.NextFireAt.UTC().Format(time.RFC3339))
 			}
 			missed = missed[len(missed)-maxCatchupLedgerRows:]
 		}
@@ -268,7 +278,16 @@ func (s *Scheduler) fireSchedule(ctx context.Context, rs ScheduleStore, sch *sto
 		}
 	}
 
-	rem := &store.Reminder{Message: sch.Message}
+	// Setter provenance: the occurrence-materialized reminder records the
+	// schedule's gateway identity as its setter — for a self-scheduled
+	// reminder that is the owner's own account (created_by still names the
+	// human creator) — mirroring the one-shot path so the audit trail never
+	// loses who made the occurrence due.
+	rem := &store.Reminder{
+		Message:          sch.Message,
+		SetterGateway:    sch.Gateway,
+		SetterExternalID: sch.ExternalID,
+	}
 	if cerr := rs.ClaimAndFireOccurrence(ctx, sch, fireAt, rem, now); cerr != nil {
 		if !errors.Is(cerr, store.ErrOccurrenceExists) {
 			log.Printf("[reminder] event=schedule_fire_failed schedule_id=%d detail=%v", sch.ID, redactErr(cerr))
@@ -305,23 +324,4 @@ func (s *Scheduler) pauseSchedule(ctx context.Context, rs ScheduleStore, sch *st
 	if perr := rs.SetScheduleStatus(ctx, sch.ID, store.ScheduleStatusPaused, now); perr != nil {
 		log.Printf("[reminder] event=schedule_pause_failed schedule_id=%d reason=%s detail=%v", sch.ID, reason, redactErr(perr))
 	}
-}
-
-// elapsedOccurrences enumerates the on-grid instants in [since, upTo) —
-// occurrences that came due while the service was down. The most recent one
-// (upTo itself) fires per the catch-up bound; everything older is returned
-// for the missed ledger. since is assumed to be on-grid (it is a stored
-// next_fire_at produced by this same rule).
-func elapsedOccurrences(rule *RRule, since, upTo time.Time) []time.Time {
-	var out []time.Time
-	cur := since
-	for cur.Before(upTo) {
-		out = append(out, cur)
-		next, ok := rule.Next(cur)
-		if !ok || !next.Before(upTo) {
-			break
-		}
-		cur = next
-	}
-	return out
 }

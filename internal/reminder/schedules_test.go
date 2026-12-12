@@ -17,10 +17,13 @@ import (
 	"github.com/famclaw/famclaw/internal/store"
 )
 
-// claimedOccurrence records one ClaimAndFireOccurrence call.
+// claimedOccurrence records one ClaimAndFireOccurrence call, including the
+// setter provenance the fired reminder carries.
 type claimedOccurrence struct {
-	scheduleID int64
-	at         time.Time
+	scheduleID       int64
+	at               time.Time
+	setterGateway    string
+	setterExternalID string
 }
 
 // missedRecord records one RecordMissedOccurrences call.
@@ -78,7 +81,10 @@ func (m *mockScheduleStore) ClaimAndFireOccurrence(ctx context.Context, s *store
 			return store.ErrOccurrenceExists
 		}
 	}
-	m.claimed = append(m.claimed, claimedOccurrence{scheduleID: s.ID, at: occurrenceAt})
+	m.claimed = append(m.claimed, claimedOccurrence{
+		scheduleID: s.ID, at: occurrenceAt,
+		setterGateway: r.SetterGateway, setterExternalID: r.SetterExternalID,
+	})
 	if m.db != nil {
 		// Mirror the real store: the reminder row's delivery target comes
 		// from the schedule, not from the passed reminder.
@@ -370,25 +376,74 @@ func TestReschedulePendingFiresDueSchedules(t *testing.T) {
 	}
 }
 
-func TestElapsedOccurrences(t *testing.T) {
+func TestRecentOccurrencesIn(t *testing.T) {
 	rule, err := ParseRRule("FREQ=DAILY;DTSTART=20261201T120000", time.UTC)
 	if err != nil {
 		t.Fatalf("ParseRRule: %v", err)
 	}
 	since := schedTime(t, "2026-12-05T12:00:00Z")
+	// The newest 65 instants of a 200-day outage window, ascending:
+	// since+135d ... since+199d.
+	boundedWant := make([]time.Time, 65)
+	for i := range boundedWant {
+		boundedWant[i] = since.Add(time.Duration(135+i) * 24 * time.Hour)
+	}
 	tests := []struct {
-		name string
-		upTo time.Time
-		want []time.Time
+		name  string
+		r     *RRule
+		lo    time.Time
+		hi    time.Time
+		limit int
+		want  []time.Time
 	}{
-		{name: "nothing missed", upTo: since, want: nil},
-		{name: "upTo before since", upTo: since.Add(-time.Hour), want: nil},
-		{name: "one missed", upTo: since.Add(24 * time.Hour), want: []time.Time{since}},
-		{name: "three missed", upTo: since.Add(72 * time.Hour), want: []time.Time{since, since.Add(24 * time.Hour), since.Add(48 * time.Hour)}},
+		{name: "nothing missed", r: rule, lo: since, hi: since, limit: 65},
+		{name: "hi before lo", r: rule, lo: since, hi: since.Add(-time.Hour), limit: 65},
+		{name: "limit zero", r: rule, lo: since, hi: since.Add(24 * time.Hour), limit: 0},
+		{name: "one missed", r: rule, lo: since, hi: since.Add(24 * time.Hour), limit: 65, want: []time.Time{since}},
+		{name: "three missed", r: rule, lo: since, hi: since.Add(72 * time.Hour), limit: 65,
+			want: []time.Time{since, since.Add(24 * time.Hour), since.Add(48 * time.Hour)}},
+		// Bounded enumeration: a 200-day outage yields exactly `limit`
+		// instants — the newest ones — regardless of the window's age.
+		{name: "huge outage bounded to limit", r: rule,
+			lo: since.Add(-199 * 24 * time.Hour), hi: since.Add(200 * 24 * time.Hour), limit: 65,
+			want: boundedWant},
+		// BYMONTHDAY clamping collapses Feb 29/30 onto Feb 28 in a
+		// non-leap year; the backward walk must dedupe those to one row.
+		{name: "clamped duplicates deduped",
+			r:  mustRule(t, "DTSTART=20270201T090000;FREQ=MONTHLY;BYMONTHDAY=28,29,30", time.UTC),
+			lo: schedTime(t, "2027-02-01T00:00:00Z"), hi: schedTime(t, "2027-04-01T00:00:00Z"), limit: 65,
+			want: []time.Time{
+				schedTime(t, "2027-02-28T09:00:00Z"),
+				schedTime(t, "2027-03-28T09:00:00Z"),
+				schedTime(t, "2027-03-29T09:00:00Z"),
+				schedTime(t, "2027-03-30T09:00:00Z"),
+			}},
+		// hi is exclusive even when clamped duplicates land exactly on it.
+		{name: "hi excludes equal instants",
+			r:  mustRule(t, "DTSTART=20270201T090000;FREQ=MONTHLY;BYMONTHDAY=28,29,30", time.UTC),
+			lo: schedTime(t, "2027-02-01T00:00:00Z"), hi: schedTime(t, "2027-02-28T09:00:00Z"), limit: 65},
+		// COUNT bounds the walkable prefix: only Dec 1-3 exist even though
+		// the window reaches Dec 9 — the backward walk must not enumerate
+		// past the COUNT clamp.
+		{name: "count bound respected",
+			r:  mustRule(t, "FREQ=DAILY;COUNT=3;DTSTART=20261201T120000", time.UTC),
+			lo: since.Add(-4 * 24 * time.Hour), hi: since.Add(4 * 24 * time.Hour), limit: 65,
+			want: []time.Time{since.Add(-4 * 24 * time.Hour), since.Add(-3 * 24 * time.Hour), since.Add(-2 * 24 * time.Hour)}},
+		// Backward walk across the DST spring-forward gap keeps absolute
+		// time order: Mar 14's corrected instant (the 09:00Z transition)
+		// sits between Mar 13 09:30Z and Mar 15 08:30Z.
+		{name: "dst gap window ordered",
+			r:  mustRule(t, "DTSTART=20270313T023000;FREQ=DAILY", denver(t)),
+			lo: schedTime(t, "2027-03-13T00:00:00Z"), hi: schedTime(t, "2027-03-16T00:00:00Z"), limit: 65,
+			want: []time.Time{
+				schedTime(t, "2027-03-13T09:30:00Z"),
+				schedTime(t, "2027-03-14T09:00:00Z"),
+				schedTime(t, "2027-03-15T08:30:00Z"),
+			}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := elapsedOccurrences(rule, since, tt.upTo)
+			got := tt.r.recentOccurrencesIn(tt.lo, tt.hi, tt.limit)
 			if len(got) != len(tt.want) {
 				t.Fatalf("got %d instants %v, want %d %v", len(got), got, len(tt.want), tt.want)
 			}
@@ -398,6 +453,37 @@ func TestElapsedOccurrences(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestFireScheduleCarriesSetterProvenance(t *testing.T) {
+	// The occurrence-materialized reminder must carry setter provenance:
+	// the schedule's gateway identity — for a self-scheduled reminder that
+	// is the creator's own account (created_by still names the human
+	// creator) — mirroring the one-shot reminder path, so the audit trail
+	// never loses who made the occurrence due.
+	now := schedTime(t, "2026-12-11T12:00:00Z")
+	sch := &store.Schedule{
+		ID: 7, OwnerUser: "alice", Timezone: "UTC",
+		Recurrence: "FREQ=DAILY;DTSTART=20261211T120000",
+		Message:    "feed the fish",
+		Gateway:    "telegram",
+		ExternalID: "123",
+		NextFireAt: now,
+		CreatedBy:  "alice",
+	}
+	ms := &mockSender{}
+	mss := &mockScheduleStore{due: []*store.Schedule{sch}}
+	s := newScheduleTestScheduler(t, mss, ms, now)
+
+	s.processDue(context.Background())
+
+	if len(mss.claimed) != 1 {
+		t.Fatalf("claimed = %+v, want exactly one", mss.claimed)
+	}
+	if mss.claimed[0].setterGateway != "telegram" || mss.claimed[0].setterExternalID != "123" {
+		t.Errorf("setter provenance = (%q, %q), want (telegram, 123)",
+			mss.claimed[0].setterGateway, mss.claimed[0].setterExternalID)
 	}
 }
 

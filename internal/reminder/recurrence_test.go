@@ -484,6 +484,11 @@ func TestParseRecurrencePhrase(t *testing.T) {
 	}{
 		{name: "every wed at 5", phrase: "every wed at 5", wantFreq: "WEEKLY", wantByDay: []string{"WE"}, interval: 1, hour: 5, min: 0, hasTime: true},
 		{name: "every wednesday at 5 pm", phrase: "every wednesday at 5 pm", wantFreq: "WEEKLY", wantByDay: []string{"WE"}, interval: 1, hour: 17, min: 0, hasTime: true},
+		// The intake regex captures dotted/singleton meridiem forms
+		// ("5 pm.", "1 pm."); each must land on the 12-hour clock, not
+		// fall through to the 24-hour default.
+		{name: "dotted meridiem pm.", phrase: "every wed at 5 pm.", wantFreq: "WEEKLY", wantByDay: []string{"WE"}, interval: 1, hour: 17, min: 0, hasTime: true},
+		{name: "dotted meridiem 1 pm.", phrase: "every mon at 1 pm.", wantFreq: "WEEKLY", wantByDay: []string{"MO"}, interval: 1, hour: 13, min: 0, hasTime: true},
 		{name: "multi day list", phrase: "every mon, wed and fri at 8:30", wantFreq: "WEEKLY", wantByDay: []string{"MO", "WE", "FR"}, interval: 1, hour: 8, min: 30, hasTime: true},
 		{name: "day list unordered input normalized", phrase: "every fri, mon at 8:30", wantFreq: "WEEKLY", wantByDay: []string{"MO", "FR"}, interval: 1, hour: 8, min: 30, hasTime: true},
 		{name: "every day at 9:00", phrase: "every day at 9:00", wantFreq: "DAILY", interval: 1, hour: 9, min: 0, hasTime: true},
@@ -613,4 +618,81 @@ func intsToStrings(in []int) []string {
 		out[i] = strconv.Itoa(v)
 	}
 	return out
+}
+
+func TestParseHourTokenMeridiemForms(t *testing.T) {
+	// The intake regexes capture (a\.?m\.?|p\.?m\.?), so every form below
+	// reaches parseHourToken. Each must map through the 12-hour clock, not
+	// fall through to the 24-hour default — which would silently fire
+	// "at 5 pm." twelve hours early (and "at 5 p." five hours late).
+	tests := []struct {
+		tok      string
+		meridiem string
+		want     int
+		valid    bool
+	}{
+		{"5", "", 5, true},
+		{"23", "", 23, true},
+		{"24", "", 0, false},
+		{"5", "pm", 17, true},
+		{"5", "pm.", 17, true},
+		{"5", "p.m.", 17, true},
+		{"5", "p_m", 17, true},
+		{"5", "p.", 17, true},
+		{"5", "p", 17, true},
+		{"12", "pm", 12, true},
+		{"12", "pm.", 12, true},
+		{"13", "pm.", 0, false},
+		{"0", "pm.", 0, false},
+		{"5", "am", 5, true},
+		{"5", "am.", 5, true},
+		{"5", "a.m.", 5, true},
+		{"5", "a_m", 5, true},
+		{"5", "a.", 5, true},
+		{"5", "a", 5, true},
+		{"12", "am", 0, true},
+		{"12", "am.", 0, true},
+		{"13", "am.", 0, false},
+		{"0", "am.", 0, false},
+	}
+	for _, tt := range tests {
+		h, valid := parseHourToken(tt.tok, tt.meridiem)
+		if valid != tt.valid || (valid && h != tt.want) {
+			t.Errorf("parseHourToken(%q, %q) = (%d, %v), want (%d, %v)",
+				tt.tok, tt.meridiem, h, valid, tt.want, tt.valid)
+		}
+	}
+}
+
+func TestInstantMonotonicAcrossDstGap(t *testing.T) {
+	// firstIndexAfter's binary search (and the bounded backward catch-up
+	// walk) require the candidate sequence to be non-decreasing in
+	// ABSOLUTE time. Across the 2027-03-14 spring-forward gap the
+	// corrected gap-day instant (the 09:00Z transition, 02:00 MST) has a
+	// SMALLER time-of-day than the next day's 02:30 MDT (08:30Z) but sits
+	// a full day later in absolute terms — the sequence stays monotonic.
+	// Pin that directly so the ordering assumption cannot regress.
+	loc := denver(t)
+	r := mustRule(t, "DTSTART=20270313T023000;FREQ=DAILY", loc)
+	prev, ok := r.instant(0)
+	if !ok {
+		t.Fatal("instant(0) not ok")
+	}
+	if got := prev.UTC().Format(time.RFC3339); got != "2027-03-13T09:30:00Z" {
+		t.Fatalf("instant(0) = %s, want 2027-03-13T09:30:00Z", got)
+	}
+	for i := 1; i <= 5; i++ {
+		cur, ok := r.instant(i)
+		if !ok {
+			t.Fatalf("instant(%d) not ok", i)
+		}
+		if cur.Before(prev) {
+			t.Fatalf("instant(%d)=%s is before instant(%d)=%s — candidate sequence not monotonic; binary search would return wrong instants",
+				i, cur.UTC().Format(time.RFC3339), i-1, prev.UTC().Format(time.RFC3339))
+		}
+		prev = cur
+	}
+	if got := prev.UTC().Format(time.RFC3339); got != "2027-03-18T08:30:00Z" {
+		t.Fatalf("instant(5) = %s, want 2027-03-18T08:30:00Z", got)
+	}
 }

@@ -263,16 +263,21 @@ func TestClaimAndFireOccurrence(t *testing.T) {
 	if r.ID == 0 {
 		t.Fatal("ClaimAndFireOccurrence did not populate reminder ID")
 	}
-	// The materialized reminder must carry the schedule's delivery target.
-	var userName, gateway, dueStr, state string
+	// The materialized reminder must carry the schedule's delivery target
+	// AND the setter provenance it was created with (who made the
+	// occurrence due — never silently empty).
+	var userName, gateway, dueStr, state, setterGateway, setterExternalID string
 	if err := db.sql.QueryRowContext(ctx,
-		`SELECT user_name, gateway, due_at, delivery_state FROM reminders WHERE id = ?`, r.ID).
-		Scan(&userName, &gateway, &dueStr, &state); err != nil {
+		`SELECT user_name, gateway, due_at, delivery_state, setter_gateway, setter_external_id FROM reminders WHERE id = ?`, r.ID).
+		Scan(&userName, &gateway, &dueStr, &state, &setterGateway, &setterExternalID); err != nil {
 		t.Fatalf("re-read materialized reminder: %v", err)
 	}
 	dueAt, _ := time.Parse(time.RFC3339, dueStr)
 	if state != ReminderStatePending || userName != "alice" || gateway != "telegram" || !dueAt.Equal(occAt) {
 		t.Errorf("materialized reminder: user=%q gw=%q due=%v state=%q", userName, gateway, dueAt, state)
+	}
+	if setterGateway != "telegram" || setterExternalID != "alice" {
+		t.Errorf("setter provenance = (%q, %q), want (telegram, alice)", setterGateway, setterExternalID)
 	}
 
 	ledger, err := db.OccurrenceLedger(ctx, s.ID)

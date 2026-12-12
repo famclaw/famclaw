@@ -249,9 +249,23 @@ func (r *RRule) Next(after time.Time) (time.Time, bool) {
 // and whether one exists. Used by the bounded catch-up pass to find the
 // most recent missed occurrence after downtime.
 func (r *RRule) LatestAtOrBefore(t time.Time) (time.Time, bool) {
-	// The walkable prefix is bounded by COUNT, UNTIL, and the first
-	// candidate strictly after t; the answer is the last index of that
-	// prefix.
+	// The answer is the last index of the walkable prefix bounded by
+	// walkLimit.
+	limit := r.walkLimit(t)
+	if limit <= 0 {
+		return time.Time{}, false
+	}
+	inst, ok := r.instant(limit - 1)
+	if !ok {
+		return time.Time{}, false
+	}
+	return inst, true
+}
+
+// walkLimit returns the number of walkable candidate indices: the prefix
+// bounded by COUNT, UNTIL, and the first candidate strictly after t. Both
+// LatestAtOrBefore and recentOccurrencesIn index into this prefix.
+func (r *RRule) walkLimit(t time.Time) int {
 	limit := maxRuleIterations
 	if r.Count > 0 && r.Count < limit {
 		limit = r.Count
@@ -264,14 +278,51 @@ func (r *RRule) LatestAtOrBefore(t time.Time) (time.Time, bool) {
 	if j := r.firstIndexAfter(t); j >= 0 && j < limit {
 		limit = j
 	}
+	if limit < 0 {
+		limit = 0
+	}
+	return limit
+}
+
+// recentOccurrencesIn returns up to limit on-grid instants in [lo, hi),
+// ascending — the bounded catch-up enumeration. Walking the prefix
+// BACKWARD from its newest index costs O(log n + limit) index steps no
+// matter how old lo is, so a schedule resumed after a months-long outage
+// (or a corrupted next_fire_at) cannot stall the tick thread by
+// enumerating every elapsed grid point. Whatever does not fit is the
+// caller's to aggregate; this never materializes more than limit instants.
+//
+// The candidate sequence is non-decreasing in the index — the same property
+// firstIndexAfter's binary search relies on — so the backward walk stops at
+// the first instant below lo. BYMONTHDAY clamping can place several indices
+// on one instant (Feb 29/30 collapse onto Feb 28); duplicates are collapsed.
+func (r *RRule) recentOccurrencesIn(lo, hi time.Time, limit int) []time.Time {
 	if limit <= 0 {
-		return time.Time{}, false
+		return nil
 	}
-	inst, ok := r.instant(limit - 1)
-	if !ok {
-		return time.Time{}, false
+	out := make([]time.Time, 0, limit)
+	for i := r.walkLimit(hi) - 1; i >= 0 && len(out) < limit; i-- {
+		inst, ok := r.instant(i)
+		if !ok {
+			break
+		}
+		if !inst.Before(hi) {
+			// On-grid duplicates clamped onto hi itself: hi is exclusive.
+			continue
+		}
+		if inst.Before(lo) {
+			// Non-decreasing sequence: every older index is at or below
+			// this instant, hence also before lo.
+			break
+		}
+		if len(out) == 0 || !inst.Equal(out[len(out)-1]) {
+			out = append(out, inst)
+		}
 	}
-	return inst, true
+	for l, rr := 0, len(out)-1; l < rr; l, rr = l+1, rr-1 {
+		out[l], out[rr] = out[rr], out[l]
+	}
+	return out
 }
 
 // firstIndexAfter binary-searches the smallest candidate index whose
@@ -801,8 +852,11 @@ func parseHourToken(tok, meridiem string) (h int, valid bool) {
 	if err != nil {
 		return 0, false
 	}
+	// The intake regexes capture (a\.?m\.?|p\.?m\.?), so every dotted and
+	// singleton form below is producible input; an unlisted form would fall
+	// to the 24-hour default and silently mis-time "at 5 pm." as 05:00.
 	switch meridiem {
-	case "pm", "p.m", "p.m.", "p_m":
+	case "pm", "pm.", "p.m", "p.m.", "p_m", "p.", "p":
 		if hh < 1 || hh > 12 {
 			return 0, false
 		}
@@ -810,7 +864,7 @@ func parseHourToken(tok, meridiem string) (h int, valid bool) {
 			return 12, true
 		}
 		return hh + 12, true
-	case "am", "a.m", "a.m.", "a_m":
+	case "am", "am.", "a.m", "a.m.", "a_m", "a.", "a":
 		if hh < 1 || hh > 12 {
 			return 0, false
 		}
