@@ -22,15 +22,16 @@ func TestService_NilSafe(t *testing.T) {
 func TestService_Report_Table(t *testing.T) {
 	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 	tests := []struct {
-		name        string
-		recordErr   error
-		statesFn    func() []ServerSnapshot
-		logLines    int
-		callLimit   int
-		nLogs       int
-		wantServers int
-		wantCalls   int
-		wantLogs    int
+		name            string
+		recordErr       error
+		recordSuccesses int
+		statesFn        func() []ServerSnapshot
+		logLines        int
+		callLimit       int
+		nLogs           int
+		wantServers     int
+		wantCalls       int
+		wantLogs        int
 		// assertions on the first server row when wantServers > 0
 		checkServer func(t *testing.T, h ServerHealth)
 	}{
@@ -93,23 +94,41 @@ func TestService_Report_Table(t *testing.T) {
 			wantLogs:  20,
 		},
 		{
-			name:      "default call excerpt capped at 10",
+			name:            "default call excerpt capped at 10",
+			recordErr:       nil,
+			recordSuccesses: 12,
+			statesFn:        func() []ServerSnapshot { return nil },
+			logLines:        0,
+			callLimit:       0,
+			nLogs:           0,
+			wantCalls:       10,
+		},
+		{
+			name:      "healthy server carries no failure explanation",
 			recordErr: nil,
-			statesFn:  func() []ServerSnapshot { return nil },
-			logLines:  0,
-			callLimit: 0,
-			nLogs:     0,
-			wantCalls: 1,
+			statesFn: func() []ServerSnapshot {
+				return []ServerSnapshot{{Name: "cal", Transport: "stdio", Status: "started", Tools: 3}}
+			},
+			recordSuccesses: 1,
+			wantServers:     1,
+			wantCalls:       1,
+			checkServer: func(t *testing.T, h ServerHealth) {
+				t.Helper()
+				if h.Calls != 1 || h.Failures != 0 || h.ConsecutiveFailures != 0 {
+					t.Errorf("healthy server stats wrong: %+v", h)
+				}
+				if h.LastErrorClass != "" || h.Explanation != "" {
+					t.Errorf("healthy server must not carry a failure explanation: class=%q explanation=%q",
+						h.LastErrorClass, h.Explanation)
+				}
+			},
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			tr := NewTracer(0, func() time.Time { return base })
-			if tt.name == "default call excerpt capped at 10" {
-				for i := 0; i < 12; i++ {
-					tr.RecordMCPCall("srv", "tool", time.Millisecond, nil)
-				}
-				tt.wantCalls = 10
+			for i := 0; i < tt.recordSuccesses; i++ {
+				tr.RecordMCPCall("cal", "list", time.Millisecond, nil)
 			}
 			if tt.recordErr != nil {
 				tr.RecordMCPCall("cal", "list", time.Millisecond, tt.recordErr)

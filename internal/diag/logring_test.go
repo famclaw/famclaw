@@ -13,6 +13,7 @@ func TestLogRing_Table(t *testing.T) {
 		limit   int
 		want    []string // newest first; nil means "check length only"
 		wantLen int
+		check   func(t *testing.T, lines []string)
 	}{
 		{
 			name:    "lines newest first",
@@ -61,6 +62,26 @@ func TestLogRing_Table(t *testing.T) {
 			limit:   0,
 			wantLen: 1,
 		},
+		{
+			name:    "oversized line truncated to per-line cap",
+			cap:     0,
+			writes:  []string{strings.Repeat("y", maxLogLineChars+500) + "\n"},
+			limit:   0,
+			wantLen: 1,
+			check: func(t *testing.T, lines []string) {
+				t.Helper()
+				line := lines[0]
+				if !strings.HasPrefix(line, strings.Repeat("y", 100)) {
+					t.Errorf("truncated line lost its prefix: %q", line[:40])
+				}
+				if !strings.HasSuffix(line, "…") {
+					t.Errorf("truncated line missing ellipsis suffix: %q", line[:40])
+				}
+				if len(line) != maxLogLineChars+len("…") {
+					t.Errorf("line length = %d bytes, want %d", len(line), maxLogLineChars+len("…"))
+				}
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -84,6 +105,9 @@ func TestLogRing_Table(t *testing.T) {
 						t.Errorf("line %d = %q, want %q", i, got[i], w)
 					}
 				}
+			}
+			if tt.check != nil {
+				tt.check(t, got)
 			}
 			if strings.Contains(tt.name, "redacted") {
 				line := got[0]

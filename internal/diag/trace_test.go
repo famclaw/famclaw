@@ -7,6 +7,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestTracer_RecordAndRecent_Table(t *testing.T) {
@@ -76,6 +77,28 @@ func TestTracer_RecordAndRecent_Table(t *testing.T) {
 				}
 				if len(rec.ErrorDetail) != maxErrorDetailChars+len("…") {
 					t.Errorf("detail length = %d, want %d bytes", len(rec.ErrorDetail), maxErrorDetailChars+len("…"))
+				}
+			},
+		},
+		{
+			name: "truncation backs off to rune boundary",
+			// 199 ASCII bytes + é puts a UTF-8 continuation byte exactly
+			// at the 200-byte cut; a byte-cut would split the rune.
+			capacity:  0,
+			recordErr: errors.New(strings.Repeat("a", maxErrorDetailChars-1) + "é" + strings.Repeat("é", 50)),
+			limit:     10,
+			wantLen:   1,
+			wantOK:    false,
+			checkNewest: func(t *testing.T, rec CallRecord) {
+				t.Helper()
+				if !utf8.ValidString(rec.ErrorDetail) {
+					t.Errorf("detail is not valid UTF-8: %q", rec.ErrorDetail)
+				}
+				if !strings.HasSuffix(rec.ErrorDetail, "…") {
+					t.Errorf("detail missing ellipsis suffix: %q", rec.ErrorDetail)
+				}
+				if len(rec.ErrorDetail) != maxErrorDetailChars-1+len("…") {
+					t.Errorf("detail length = %d, want %d bytes", len(rec.ErrorDetail), maxErrorDetailChars-1+len("…"))
 				}
 			},
 		},

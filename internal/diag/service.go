@@ -114,8 +114,14 @@ func (s *Service) Report(logLines, callLimit int) Report {
 				h.Failures = st.Failures
 				h.ConsecutiveFailures = st.ConsecutiveFailures
 				h.LastCall = st.LastCall
-				h.LastErrorClass = st.LastErrorClass
-				h.Explanation = PlainExplanation(st.LastErrorClass)
+				// Only a server with a recorded failure carries a
+				// failure explanation: PlainExplanation("") would
+				// label healthy servers with the generic "something
+				// went wrong" sentence.
+				if st.LastErrorClass != "" {
+					h.LastErrorClass = st.LastErrorClass
+					h.Explanation = PlainExplanation(st.LastErrorClass)
+				}
 			}
 			rep.Servers = append(rep.Servers, h)
 		}

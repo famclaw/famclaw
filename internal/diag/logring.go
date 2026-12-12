@@ -5,13 +5,21 @@ import (
 	"sync"
 )
 
+// maxLogLineChars bounds the length of a single captured log line, so one
+// oversized record (dumped payload, long stack trace) cannot pin megabytes
+// of memory or be returned verbatim by diagnostic consumers.
+const maxLogLineChars = 2000
+
 // LogRing is an io.Writer that captures the most recent log lines in
 // memory so the diag_report admin tool and /api/diagnostics can show
 // recent application logs without touching the filesystem. main.go wires
 // it into the standard logger via io.MultiWriter(os.Stderr, ring), so
 // stderr output is unchanged. Lines are redacted at READ time: raw text
 // stays only in this process's memory, and every diagnostic consumer
-// sees Redact applied.
+// sees Redact applied. Redaction is pattern-based — content matching none
+// of the known secret shapes passes through — so captured logs are a
+// parent/admin convenience, not a guaranteed-safe channel for arbitrary
+// log output.
 type LogRing struct {
 	mu      sync.Mutex
 	lines   []string
@@ -64,7 +72,7 @@ func (l *LogRing) Lines(limit int) []string {
 }
 
 func (l *LogRing) appendLine(line string) {
-	l.lines = append(l.lines, line)
+	l.lines = append(l.lines, truncate(line, maxLogLineChars))
 	if over := len(l.lines) - l.cap; over > 0 {
 		l.lines = append(l.lines[:0], l.lines[over:]...)
 	}

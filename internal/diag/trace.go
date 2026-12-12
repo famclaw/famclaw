@@ -4,6 +4,7 @@ import (
 	"sort"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // MaxTraceRecords bounds the in-memory MCP call trace so a long-running
@@ -145,9 +146,15 @@ func (t *Tracer) ServerStats() []ServerCallStats {
 	return out
 }
 
+// truncate caps s at n bytes, backing off to the nearest rune boundary so
+// multi-byte UTF-8 is never split mid-rune (a byte-cut continuation would
+// serialize as invalid UTF-8 into the diagnostics JSON and chat report).
 func truncate(s string, n int) string {
 	if len(s) <= n {
 		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
 	}
 	return s[:n] + "…"
 }
