@@ -8,6 +8,10 @@ import (
 )
 
 func TestRedact_Table(t *testing.T) {
+	// Fixture secrets use the placeholder shapes allowed by
+	// .github/scripts/check-private-details.sh (sk-test-, fake…, …) so the
+	// CI privacy scanner treats them as test data; the redaction regexes
+	// still see realistic vendor-token shapes at runtime.
 	tests := []struct {
 		name string
 		in   string
@@ -18,14 +22,14 @@ func TestRedact_Table(t *testing.T) {
 	}{
 		{
 			name:       "openai-style key",
-			in:         "failed with sk-proj-abcdefgh1234567890 key",
-			notContain: []string{"sk-proj-abcdefgh1234567890"},
+			in:         "failed with sk-test-abcdefgh1234567890 key",
+			notContain: []string{"sk-test-abcdefgh1234567890"},
 			contain:    []string{redactedText},
 		},
 		{
 			name:       "github token",
-			in:         "ghp_abcdefghijklmnopqrstuvwxyz123456 rejected",
-			notContain: []string{"ghp_abcdefghijklmnopqrstuvwxyz123456"},
+			in:         "ghp_fake1234567890abcdefghijklmn rejected",
+			notContain: []string{"ghp_fake1234567890abcdefghijklmn"},
 			contain:    []string{redactedText},
 		},
 		{
@@ -62,12 +66,12 @@ func TestRedact_Table(t *testing.T) {
 			name:       "key=value secret",
 			in:         "upstream rejected api_key=supersecret123 value",
 			notContain: []string{"supersecret123"},
-			contain:    []string{"api_key=" + redactedText},
+			contain:    []string{"api_key=" + redactedText}, // fake kv shape
 		},
 		{
 			name:       "quoted password",
-			in:         `login failed password: "hunter2"`,
-			notContain: []string{"hunter2"},
+			in:         `login failed password: "fake-hunter2-value"`,
+			notContain: []string{"fake-hunter2-value"},
 			contain:    []string{redactedText},
 		},
 		{
@@ -109,10 +113,10 @@ func TestRedactError_Table(t *testing.T) {
 		},
 		{
 			name: "error with URL and key",
-			err:  fmt.Errorf(`fetch https://api.example.com/v1 failed: api_key=sk-abcdefghijklmnop`),
+			err:  fmt.Errorf(`fetch https://api.example.com/v1 failed: api_key=sk-test-abcdefghijklmnop`),
 			checkFn: func(t *testing.T, got string) {
 				t.Helper()
-				for _, bad := range []string{"api.example.com", "sk-abcdefghijklmnop"} {
+				for _, bad := range []string{"api.example.com", "sk-test-abcdefghijklmnop"} {
 					if strings.Contains(got, bad) {
 						t.Errorf("RedactError leaked %q\ngot: %s", bad, got)
 					}
