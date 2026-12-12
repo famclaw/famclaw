@@ -126,7 +126,13 @@ func buildRuleString(recurrence, bound string, loc *time.Location, now time.Time
 		}
 		return recurrence, nil
 	}
-	spec, err := ParseRecurrencePhrase(recurrence, now)
+	// Anchor everything at "now" as seen in the schedule's OWN zone:
+	// BuildRRule renders DTSTART from start's wall clock and
+	// InterpretRecurrence persists that zone as the schedule timezone, so
+	// taking Y/M/D (or the phrase defaults' weekday/hour) from the
+	// server-local now would shift every occurrence by the zone offset.
+	nowInLoc := now.In(loc)
+	spec, err := ParseRecurrencePhrase(recurrence, nowInLoc)
 	if err != nil {
 		return "", err
 	}
@@ -138,9 +144,9 @@ func buildRuleString(recurrence, bound string, loc *time.Location, now time.Time
 		spec.Count = count
 		spec.Until = until
 	}
-	start := now
+	start := nowInLoc
 	if spec.HasTime {
-		start = time.Date(now.Year(), now.Month(), now.Day(), spec.Hour, spec.Minute, 0, 0, loc)
+		start = time.Date(nowInLoc.Year(), nowInLoc.Month(), nowInLoc.Day(), spec.Hour, spec.Minute, 0, 0, loc)
 	}
 	return BuildRRule(spec, start), nil
 }

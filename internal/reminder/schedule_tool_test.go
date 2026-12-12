@@ -32,6 +32,7 @@ func TestCreateRecurringSchedule(t *testing.T) {
 	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
 	tests := []struct {
 		name        string
+		now         time.Time // zero = the table-wide now above
 		recurrence  string
 		bound       string
 		timezone    string
@@ -62,6 +63,29 @@ func TestCreateRecurringSchedule(t *testing.T) {
 			name: "raw RRULE passes through", recurrence: "FREQ=WEEKLY;BYDAY=WE", timezone: "UTC",
 			wantRuleHas: []string{"FREQ=WEEKLY", "BYDAY=WE"}, wantTZ: "UTC",
 		},
+		{
+			// Server zone ≠ schedule zone: a phrase without a time renders
+			// DTSTART at now's wall clock in the SCHEDULE's zone (12:00Z =
+			// 05:00 Denver), so the first Wednesday fires at 12:00Z — not
+			// at 12:00 Denver wall clock (19:00Z).
+			name: "timeless phrase anchors in the schedule zone", recurrence: "every wed", timezone: "America/Denver",
+			wantRuleHas: []string{"DTSTART=20261211T050000"}, wantNext: "2026-12-16T12:00:00Z", wantTZ: "America/Denver",
+		},
+		{
+			// At 00:30Z it is still Dec 11 in Denver: the anchor date is
+			// "today" in the schedule's zone, not the server's calendar date.
+			name: "date anchor uses schedule-zone date across midnight", recurrence: "every day at 9:00", timezone: "America/Denver",
+			now:         time.Date(2026, 12, 12, 0, 30, 0, 0, time.UTC),
+			wantRuleHas: []string{"DTSTART=20261211T090000"}, wantNext: "2026-12-12T16:00:00Z", wantTZ: "America/Denver",
+		},
+		{
+			// "every at 5" defaults to now's weekday — read in the
+			// schedule's zone: Sat 06:00Z is Fri 23:00 in Denver, so the
+			// grid is Fridays (Dec 11 05:00 MST is past; next is Dec 18).
+			name: "time-of-day phrase uses schedule-zone weekday", recurrence: "every at 5", timezone: "America/Denver",
+			now:         time.Date(2026, 12, 12, 6, 0, 0, 0, time.UTC),
+			wantRuleHas: []string{"BYDAY=FR", "DTSTART=20261211T050000"}, wantNext: "2026-12-18T12:00:00Z", wantTZ: "America/Denver",
+		},
 		{name: "empty recurrence", recurrence: "  ", wantErr: "must not be empty"},
 		{name: "bad phrase", recurrence: "sometimes at 5", wantErr: "must start with"},
 		{name: "bad timezone", recurrence: "every day", timezone: "Not/AZone", wantErr: "invalid timezone"},
@@ -73,9 +97,13 @@ func TestCreateRecurringSchedule(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			caseNow := tt.now
+			if caseNow.IsZero() {
+				caseNow = now
+			}
 			db := newToolTestDB(t)
 			sch, err := CreateRecurringSchedule(context.Background(), db, "emma", "telegram", "emma-id", "", false, "emma",
-				tt.recurrence, "take meds", tt.timezone, tt.bound, now)
+				tt.recurrence, "take meds", tt.timezone, tt.bound, caseNow)
 			if tt.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 					t.Fatalf("err = %v, want containing %q", err, tt.wantErr)
