@@ -51,6 +51,8 @@ elif n=='mount':
  target=Path(a[-1]);isroot=target.name=='root'
  if case=='mount_once_lost' and isroot and not (root/'mnt-once').exists():(root/'mnt-once').touch();sys.stderr.write('mount: mount system call failed: No such file or directory\n');sys.exit(37)
  if case=='mount_bad_fs' and isroot:sys.stderr.write('mount: wrong fs type, bad option, bad superblock on /dev/loop-testp2\n');sys.exit(32)
+ if case=='mount_special_missing' and isroot and not (root/'mnt-special').exists():(root/'mnt-special').touch();sys.stderr.write('mount: special device /dev/loop-testp2 does not exist.\n');sys.exit(32)
+ if case=='mount_no_point' and isroot:sys.stderr.write('mount: mount point does not exist.\n');sys.exit(32)
  if (case=='rootmount' and isroot) or (case=='bootmount' and not isroot):sys.exit(37)
  if isroot:
   for p in ['etc/systemd/system','usr/local/bin']: (target/p).mkdir(parents=True,exist_ok=True)
@@ -152,6 +154,19 @@ class BuilderMocks(unittest.TestCase):
   names=[x[0] for x in e]
   self.assertEqual(names.count('mount'),1)
   self.assertIn('bad superblock',r.stderr)
+  self.assertFalse(any(x[0]=='umount' for x in e))
+ def test_mount_special_device_vanish_retries(self):
+  r,e=self.run_case('mount_special_missing')
+  self.assertEqual(r.returncode,0,r.stderr)
+  names=[x[0] for x in e]
+  self.assertEqual(names.count('mount'),3)
+  self.assertEqual([x[-1].split('/')[-1] for x in e if x[0]=='umount'],['boot','root'])
+ def test_mount_point_missing_fails_fast(self):
+  r,e=self.run_case('mount_no_point')
+  self.assertEqual(r.returncode,32)
+  names=[x[0] for x in e]
+  self.assertEqual(names.count('mount'),1)
+  self.assertIn('mount point does not exist',r.stderr)
   self.assertFalse(any(x[0]=='umount' for x in e))
  def test_baseline_size_read_fails_closed(self):
   r,e=self.run_case('baseline_lost')

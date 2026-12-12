@@ -79,13 +79,16 @@ device_present() {
 }
 
 # Classify a block-device tool failure message. ENOENT-class errors ("No such
-# file or directory", "No such device", "Input/output error") indicate the
-# udev vanish/recreate race and are worth retrying; anything else (bad
-# superblock, wrong fs type, missing mount point) is deterministic and must
-# fail closed instead of burning the retry budget.
+# file or directory", "No such device", "Input/output error") and util-linux's
+# "special device ... does not exist." (the node was already gone when mount
+# ran, because the device_present pre-check and mount are not atomic) indicate
+# the udev vanish/recreate race and are worth retrying. Anything else (bad
+# superblock, wrong fs type, "mount point does not exist") is deterministic
+# and must fail closed instead of burning the retry budget.
 is_transient_device_error() {
   case "$1" in
     *"No such file or directory"*|*"No such device"*|*"Input/output error"*) return 0 ;;
+    *"special device "*"does not exist"*) return 0 ;;
   esac
   return 1
 }
