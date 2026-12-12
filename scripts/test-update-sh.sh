@@ -24,7 +24,13 @@
 # tools (uname, launchctl, sudo, sha256sum/shasum) and fake HOME /
 # FAMCLAW_LAUNCHD_ROOT trees — no network, no root, and no real service is
 # ever touched. Stubs call python3/tr by absolute path so isolated-PATH cases
-# (S4, S5) work even when host tools of the same name exist.
+# (S4, S5, E1-E3) work even when host tools of the same name exist.
+#
+# Cases beyond the two original defects pin the review findings: E1-E3
+# (checksum gate fails closed on empty/malformed input; -c probe finds tools
+# without --version), D8 (sudo validated once up front, no false rollback),
+# D9-D10 (Label parsed from the plist, garbage never becomes the label), G3
+# (a leaked FAMCLAW_LAUNCHD_ROOT cannot redirect direct execution).
 #
 # Requires: bash, python3. Run: ./scripts/test-update-sh.sh
 #
@@ -197,9 +203,25 @@ chmod +x "$STUB_ROOT/base/launchctl"
 cat > "$STUB_ROOT/base/sudo" <<'STUB'
 #!/bin/sh
 echo "sudo $*" >> "${STUB_LOG:-/dev/null}"
+if [ "$1" = "-v" ]; then exit "${FAKE_SUDO_V_RC:-0}"; fi
 exec "$@"
 STUB
 chmod +x "$STUB_ROOT/base/sudo"
+
+# sha256sum variant that supports `-c` but NOT `--version` (exits 1 on
+# --version). The old --version-sniffing logic wrongly skipped such tools;
+# E3 proves the direct `-c` probe still uses them.
+mkdir -p "$STUB_ROOT/noversion"
+cat > "$STUB_ROOT/noversion/sha256sum" <<STUB
+#!/bin/sh
+echo "sha256sum \$*" >> "\${STUB_LOG:-/dev/null}"
+case "\$*" in
+  *--version*) exit 1 ;;
+  *-c*) "$REAL_PY" "$VERIFY_PY" ;;
+  *) echo "usage: sha256sum [-hbsv] [FILE]..." >&2; exit 1 ;;
+esac
+STUB
+chmod +x "$STUB_ROOT/noversion/sha256sum"
 
 # A payload file whose real SHA256 the tests compute with python3.
 ARTIFACT="$STUB_ROOT/artifact.bin"
@@ -276,6 +298,56 @@ err="$(
 )" || rc=$?
 assert_eq "S5: sha_verify fails without any tool" "1" "$rc"
 assert_msg_contains "S5: error explains no checksum tool" "no checksum tool available" "$err"
+
+# --- E1: empty checksum stream fails closed (no vacuous pass) ----------------
+# Both `sha256sum -c` and `shasum -a 256 -c` exit 0 on EMPTY stdin, so an
+# empty/truncated stream would pass the gate for a completely unverified
+# artifact. sha_verify must reject it before ever invoking a tool.
+echo ""
+echo "E1: empty checksum stream fails closed"
+rc=0
+err="$(
+  {
+    export PATH="$STUB_ROOT/gnu:$STUB_ROOT/base"
+    export STUB_LOG="$STUB_ROOT/e1.log"
+    FAMCLAW_UPDATE_SOURCE_ONLY=1 . "$UPDATE_SH"
+    printf '' | sha_verify
+  } 2>&1
+)" || rc=$?
+assert_eq "E1: empty stdin returns 1" "1" "$rc"
+assert_msg_contains "E1: error explains the empty stream" "no checksum entries" "$err"
+
+# --- E2: malformed checksum entry fails closed -------------------------------
+echo ""
+echo "E2: malformed checksum entry fails closed"
+rc=0
+err="$(
+  {
+    export PATH="$STUB_ROOT/gnu:$STUB_ROOT/base"
+    export STUB_LOG="$STUB_ROOT/e2.log"
+    FAMCLAW_UPDATE_SOURCE_ONLY=1 . "$UPDATE_SH"
+    printf 'deadbeef  %s\n' "$ARTIFACT" | sha_verify
+  } 2>&1
+)" || rc=$?
+assert_eq "E2: malformed entry returns 1" "1" "$rc"
+assert_msg_contains "E2: error explains no valid entries" "no checksum entries" "$err"
+
+# --- E3: -c-capable tool WITHOUT --version support is still used -------------
+# The old --version-sniffing logic skipped sha256sum variants that lack
+# --version (e.g. minimal/embedded builds) even when they support -c. The
+# direct probe (`printf '' | sha256sum -c`) must find them.
+echo ""
+echo "E3: sha256sum without --version support is used via direct -c probe"
+LOG="$STUB_ROOT/e3.log"; : > "$LOG"
+rc=0
+(
+  export PATH="$STUB_ROOT/noversion:$STUB_ROOT/base"
+  export STUB_LOG="$LOG"
+  FAMCLAW_UPDATE_SOURCE_ONLY=1 . "$UPDATE_SH"
+  printf '%s  %s\n' "$GOOD_HASH" "$ARTIFACT" | sha_verify
+) || rc=$?
+assert_zero "E3: good checksum verifies via the -c-capable tool" "$rc"
+assert_contains "E3: sha256sum -c was used" "^sha256sum -c" "$LOG"
 
 # --- D1: system LaunchDaemon detected → bootstrap system via sudo ------------
 echo ""
@@ -426,6 +498,104 @@ assert_contains "D7: bootout targeted the declared label com.famclaw" "launchctl
 assert_contains "D7: the active check queried the declared label" "launchctl print gui/$(id -u)/com.famclaw$" "$LOG"
 assert_not_contains "D7: nothing addressed the hardcoded label" "com.famclaw.famclaw" "$LOG"
 
+# --- D8: sudo pre-check fails honestly instead of rolling back a good update --
+# The verification loop spawns sudo per poll; an expired timestamp cache or no
+# tty (cron) would fail EVERY poll and misclassify a running update as
+# "failed to become active". ensure_sudo_access validates sudo ONCE up front
+# and, when unavailable, reports honestly without rolling back.
+echo ""
+echo "D8: ensure_sudo_access reports unavailable sudo without rolling back"
+if [ "$(id -u)" -ne 0 ]; then
+  rc=0
+  err="$(
+    {
+      export PATH="$STUB_ROOT/base:$PATH"
+      export FAKE_UNAME_S=Darwin STUB_LOG="$STUB_ROOT/d8.log" FAKE_SUDO_V_RC=1
+      export HOME="$STUB_ROOT/empty-home" FAMCLAW_LAUNCHD_ROOT="$FAKE_ROOT/"
+      FAMCLAW_UPDATE_SOURCE_ONLY=1 . "$UPDATE_SH"
+      ensure_sudo_access
+    } 2>&1
+  )" || rc=$?
+  assert_eq "D8: ensure_sudo_access returns 1 when sudo -v fails" "1" "$rc"
+  assert_msg_contains "D8: message says the binary was NOT rolled back" "NOT rolled back" "$err"
+  rc=0
+  (
+    export PATH="$STUB_ROOT/base:$PATH"
+    export FAKE_UNAME_S=Darwin STUB_LOG="$STUB_ROOT/d8b.log"
+    export HOME="$STUB_ROOT/empty-home" FAMCLAW_LAUNCHD_ROOT="$FAKE_ROOT/"
+    FAMCLAW_UPDATE_SOURCE_ONLY=1 . "$UPDATE_SH"
+    ensure_sudo_access
+  ) || rc=$?
+  assert_zero "D8: ensure_sudo_access passes when sudo works" "$rc"
+  assert_contains "D8: sudo -v was probed once" "^sudo -v$" "$STUB_ROOT/d8b.log"
+else
+  ok "D8: skipped (running as root — no sudo pre-check needed)"
+fi
+
+# --- D9: a Label declared on the FOLLOWING line is still parsed --------------
+echo ""
+echo "D9: multi-line plist Label is parsed from the next line"
+FAKE_HOME9="$STUB_ROOT/d9-home"
+mkdir -p "$FAKE_HOME9/Library/LaunchAgents"
+cat > "$FAKE_HOME9/Library/LaunchAgents/com.famclaw.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+  <dict>
+    <key>Label</key>
+    <string>com.famclaw.multi</string>
+    <key>ProgramArguments</key><array><string>/usr/local/bin/famclaw</string></array>
+    <key>RunAtLoad</key><true/>
+    <key>KeepAlive</key><true/>
+  </dict>
+</plist>
+PLIST
+LOG="$STUB_ROOT/d9.log"; : > "$LOG"
+rc=0
+(
+  export PATH="$STUB_ROOT/base:$PATH"
+  export FAKE_UNAME_S=Darwin STUB_LOG="$LOG"
+  export HOME="$FAKE_HOME9" FAMCLAW_LAUNCHD_ROOT="$STUB_ROOT/empty-root/"
+  FAMCLAW_UPDATE_SOURCE_ONLY=1 . "$UPDATE_SH"
+  service_stop
+  service_start
+) || rc=$?
+assert_zero "D9: service control succeeds for a multi-line-labeled agent" "$rc"
+assert_contains "D9: bootout targeted the declared label" "launchctl bootout gui/$(id -u)/com.famclaw.multi$" "$LOG"
+
+# --- D10: garbage after the Label key never becomes the service label --------
+# The awk fallback reads the line AFTER <key>Label</key>; if that line is not
+# a <string> element (malformed/odd plist), the label must fall back to the
+# filename convention instead of treating the garbage as the label.
+echo ""
+echo "D10: non-string element after Label falls back to the filename convention"
+FAKE_HOME10="$STUB_ROOT/d10-home"
+mkdir -p "$FAKE_HOME10/Library/LaunchAgents"
+cat > "$FAKE_HOME10/Library/LaunchAgents/com.famclaw.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+  <dict>
+    <key>Label</key>
+    <dict>
+    <key>ProgramArguments</key><array><string>/usr/local/bin/famclaw</string></array>
+    <key>RunAtLoad</key><true/>
+  </dict>
+</plist>
+PLIST
+LOG="$STUB_ROOT/d10.log"; : > "$LOG"
+rc=0
+(
+  export PATH="$STUB_ROOT/base:$PATH"
+  export FAKE_UNAME_S=Darwin STUB_LOG="$LOG"
+  export HOME="$FAKE_HOME10" FAMCLAW_LAUNCHD_ROOT="$STUB_ROOT/empty-root/"
+  FAMCLAW_UPDATE_SOURCE_ONLY=1 . "$UPDATE_SH"
+  service_stop
+) || rc=$?
+assert_zero "D10: service control succeeds via the filename convention" "$rc"
+assert_contains "D10: bootout targeted the basename label" "launchctl bootout gui/$(id -u)/com.famclaw$" "$LOG"
+assert_not_contains "D10: garbage <dict> never became the label" "<dict>" "$LOG"
+
 # --- G1: stdin execution (the documented `curl … | bash` path) runs the flow --
 echo ""
 echo "G1: stdin execution reaches the update flow — never a silent no-op"
@@ -470,6 +640,41 @@ if [ "$rc" -ne 0 ]; then
   ok "G2: the flow aborts loudly at its first missing tool (as in G1)"
 else
   bad "G2: direct run unexpectedly exited 0"
+fi
+
+# --- G3: a leaked FAMCLAW_LAUNCHD_ROOT must not redirect direct execution -----
+# The seam is honored ONLY in source-only mode. If an operator shell (or
+# `sudo -E`) leaks it into a real `bash scripts/update.sh`, the plist search
+# must use the REAL root — never a stray directory that could point sudo at an
+# attacker-chosen plist. On hosts without the real system plist installed the
+# run must exit 3 naming the real root; on hosts WITH it (a real Mac with
+# famclaw installed) the run proceeds and aborts at the first unstubbed tool,
+# so the redirect assertion is skipped there.
+echo ""
+echo "G3: leaked FAMCLAW_LAUNCHD_ROOT is ignored in direct execution"
+rc=0
+out="$(
+  {
+    export PATH="$STUB_ROOT/base"
+    export FAKE_UNAME_S=Darwin FAMCLAW_BIN="$STUB_ROOT/empty-home/famclaw"
+    export HOME="$STUB_ROOT/empty-home"
+    export FAMCLAW_UPDATE_SOURCE_ONLY=1 FAMCLAW_LAUNCHD_ROOT="$FAKE_ROOT/"
+    "$REAL_BASH" "$UPDATE_SH"
+  } 2>&1
+)" || rc=$?
+if [ -f /Library/LaunchDaemons/com.famclaw.famclaw.plist ]; then
+  if [ "$rc" -ne 0 ]; then
+    ok "G3: host has the real system plist; run aborts loudly at its first missing tool"
+  else
+    bad "G3: direct run unexpectedly exited 0"
+  fi
+else
+  assert_eq "G3: direct run exits 3 — the leaked seam was ignored" "3" "$rc"
+  assert_msg_contains "G3: error names the REAL root, not the seam" "checked /Library/LaunchDaemons/" "$out"
+  case "$out" in
+    *"$FAKE_ROOT"*) bad "G3: leaked FAMCLAW_LAUNCHD_ROOT surfaced in output" ;;
+    *) ok "G3: leaked FAMCLAW_LAUNCHD_ROOT never surfaced" ;;
+  esac
 fi
 
 # --- Summary ------------------------------------------------------------------

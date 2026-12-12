@@ -40,6 +40,18 @@ fi
 ARTIFACT_BASE="famclaw-${OS}-${ARCH}"
 ARTIFACT_ARCHIVE="${ARTIFACT_BASE}.tar.xz"
 
+# True only when this script is genuinely being sourced under the test
+# harness (FAMCLAW_UPDATE_SOURCE_ONLY=1 AND BASH_SOURCE[0] set and different
+# from $0). The source-only early return and the FAMCLAW_LAUNCHD_ROOT seam
+# below both gate on this, so a leaked env var in a real `curl … | bash` or
+# direct execution is inert: it can never skip the update or redirect which
+# plist gets sudo-loaded.
+SOURCE_ONLY=false
+if [ "${FAMCLAW_UPDATE_SOURCE_ONLY:-0}" = "1" ] \
+   && [ -n "${BASH_SOURCE[0]:-}" ] && [ "${BASH_SOURCE[0]}" != "$0" ]; then
+    SOURCE_ONLY=true
+fi
+
 # ── Platform-specific service control ────────────────────────────────────────
 if [ "$OS" = "darwin" ]; then
     SERVICE_LABEL="com.famclaw.famclaw"
@@ -55,11 +67,16 @@ if [ "$OS" = "darwin" ]; then
     # older installs have.
     #
     # FAMCLAW_LAUNCHD_ROOT is a test seam used by scripts/test-update-sh.sh
-    # to simulate the system domain without root; it defaults to "/". The
-    # value is normalized to end with exactly one slash, so a seam set
-    # without one (e.g. /opt/famclaw) cannot concatenate into a bogus
+    # to simulate the system domain without root. It is honored ONLY in
+    # source-only mode (see SOURCE_ONLY above), so an inherited value in a
+    # real invocation can never redirect which plist gets sudo-loaded as
+    # root. The value is normalized to end with exactly one slash, so a seam
+    # set without one (e.g. /opt/famclaw) cannot concatenate into a bogus
     # "/opt/famclawLibrary/..." path and silently miss an existing plist.
-    LAUNCHD_ROOT="${FAMCLAW_LAUNCHD_ROOT:-/}"
+    LAUNCHD_ROOT="/"
+    if [ "$SOURCE_ONLY" = true ]; then
+        LAUNCHD_ROOT="${FAMCLAW_LAUNCHD_ROOT:-/}"
+    fi
     LAUNCHD_ROOT="${LAUNCHD_ROOT%/}/"
     LAUNCHD_PLIST=""
     LAUNCHD_DOMAIN=""
@@ -109,12 +126,11 @@ if [ "$OS" = "darwin" ]; then
                         sub(/.*<string>/, "", line)
                         sub(/<\/string>.*/, "", line)
                         if (line != "") { print line; exit }
-                    } else if ((getline line) > 0) {
+                    } else if ((getline line) > 0 && line ~ /<string>/) {
                         sub(/.*<string>/, "", line)
                         sub(/<\/string>.*/, "", line)
                         gsub(/^[ \t]+|[ \t]+$/, "", line)
-                        print line
-                        exit
+                        if (line != "") { print line; exit }
                     }
                 }' "$plist" 2>/dev/null || true)
         fi
@@ -156,46 +172,72 @@ else
     service_restart_hint() { echo "    Manual restart: sudo systemctl start ${SERVICE}"; }
 fi
 
+# The startup-verification loop calls service_active up to TIMEOUT times, and
+# each call for the system domain spawns a fresh sudo. If sudo cannot
+# authenticate at that moment (expired timestamp cache, no tty under cron),
+# EVERY poll would fail and a running update would be misclassified as
+# "failed to become active" and rolled back. Validate sudo access ONCE before
+# the loop; when unavailable, report honestly and leave the (successfully
+# started) new binary in place instead of rolling back a good update.
+ensure_sudo_access() {
+    if [ "${LAUNCHD_DOMAIN:-}" = "system" ] && [ "$(id -u)" -ne 0 ]; then
+        if ! sudo -v 2>/dev/null; then
+            echo "  ⚠ sudo authentication unavailable — cannot verify the service became active." >&2
+            echo "    The new binary IS installed and was started; it was NOT rolled back." >&2
+            service_restart_hint >&2
+            return 1
+        fi
+    fi
+    return 0
+}
+
 # ── Checksum verifier selection ──────────────────────────────────────────────
 # macOS's /sbin/sha256sum is the BSD variant, which does NOT support `-c`
 # stdin verification (it prints usage and exits 1) — preferring it
 # unconditionally reported provably-good artifacts as "Checksum mismatch".
-# Use sha256sum only when it is the coreutils implementation (GNU or
-# uutils); otherwise fall back to shasum (ships with macOS, supports
-# `-a 256 -c`), and finally to any sha256sum that may support -c
-# (e.g. BusyBox).
+# Both `sha256sum -c` and `shasum -a 256 -c` also exit 0 on EMPTY stdin, so
+# an empty/truncated checksum stream would pass the gate for a completely
+# unverified artifact. sha_verify therefore (1) buffers stdin and fails
+# closed unless it holds at least one well-formed "<64-hex>  <file>" entry,
+# and (2) probes `-c` support directly — `printf '' | tool -c` exits 0
+# exactly when -c works — instead of sniffing `--version`, which wrongly
+# skips implementations that support -c but lack --version. Verifier output
+# is no longer discarded, so a mismatch reports which file failed.
 sha_verify() {
-    local ver=""
-    if command -v sha256sum >/dev/null 2>&1; then
-        ver=$(sha256sum --version 2>/dev/null || true)
+    local NL=$'\n' input="" line hash entries=0
+    while IFS= read -r line || [ -n "$line" ]; do
+        [ -n "$line" ] || continue
+        input="${input:+$input$NL}$line"
+        hash="${line%%[[:space:]]*}"
+        if [ "${#hash}" -eq 64 ] && [ "$hash" = "${hash//[!0-9a-fA-F]/}" ]; then
+            entries=$((entries + 1))
+        fi
+    done
+    if [ "$entries" -eq 0 ]; then
+        echo "error: no checksum entries to verify (empty or malformed checksum stream)" >&2
+        return 1
     fi
-    case "$ver" in
-        *coreutils*)
-            sha256sum -c >/dev/null 2>&1 ;;
-        *)
-            if command -v shasum >/dev/null 2>&1; then
-                shasum -a 256 -c >/dev/null 2>&1
-            elif [ -n "$ver" ]; then
-                sha256sum -c >/dev/null 2>&1
-            else
-                echo "error: no checksum tool available" >&2
-                return 1
-            fi ;;
-    esac
+    if command -v sha256sum >/dev/null 2>&1 && printf '' | sha256sum -c >/dev/null 2>&1; then
+        printf '%s\n' "$input" | sha256sum -c
+    elif command -v shasum >/dev/null 2>&1; then
+        printf '%s\n' "$input" | shasum -a 256 -c
+    else
+        echo "error: no checksum tool available (checked sha256sum -c and shasum -a 256 -c on PATH)" >&2
+        return 1
+    fi
 }
 
 # ── Source guard ─────────────────────────────────────────────────────────────
 # scripts/test-update-sh.sh sources this file to exercise the service-control
-# and checksum helpers; when sourced in source-only mode, stop here so the
-# update flow does not run. The skip fires ONLY when the env var is set AND
-# this file is genuinely being sourced (BASH_SOURCE[0] is set and differs from
-# $0). Both conditions are required: a mis-detected "sourced" state would skip
-# the entire update (the documented invocation is `curl … | bash`, whose stdin
-# scripts leave BASH_SOURCE unset), and a bare `return 0` under an inherited
-# env var would hard-error in a direct execution. Only the test harness sets
-# FAMCLAW_UPDATE_SOURCE_ONLY=1; a leaked value in a real invocation is inert.
-if [ "${FAMCLAW_UPDATE_SOURCE_ONLY:-0}" = "1" ] \
-   && [ -n "${BASH_SOURCE[0]:-}" ] && [ "${BASH_SOURCE[0]}" != "$0" ]; then
+# and checksum helpers; when sourced in source-only mode (SOURCE_ONLY, computed
+# at the top of this file), stop here so the update flow does not run. The
+# condition requires the env var AND a genuine source: a mis-detected "sourced"
+# state would skip the entire update (the documented invocation is
+# `curl … | bash`, whose stdin scripts leave BASH_SOURCE unset), and a bare
+# `return 0` under an inherited env var would hard-error in a direct execution.
+# Only the test harness sets FAMCLAW_UPDATE_SOURCE_ONLY=1; a leaked value in a
+# real invocation is inert.
+if [ "$SOURCE_ONLY" = true ]; then
     return 0
 fi
 
@@ -284,6 +326,9 @@ if ! service_start; then
 fi
 
 # ── Verify startup ───────────────────────────────────────────────────────────
+if ! ensure_sudo_access; then
+    exit 1
+fi
 echo "  Waiting up to ${TIMEOUT}s for service to become active..."
 STARTED=false
 for _ in $(seq 1 "$TIMEOUT"); do
