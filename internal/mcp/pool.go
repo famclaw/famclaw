@@ -275,6 +275,19 @@ func (p *Pool) updateFromConfig(servers map[string]config.MCPServerConfig, crede
 				!mapEqual(mc.cfg.Headers, newCfg.Headers) ||
 				!mapEqual(mc.env, credentials[name]) {
 
+				// Credential-only (identity-preserving) replacements carry over
+				// the previously discovered tool routes so a failed respawn
+				// surfaces an honest start error on the next call instead of
+				// silently dropping them. Identity changes (new Transport,
+				// Command, Args, URL, or Headers) deliberately drop the old
+				// surface: it described the previous backend. A successful
+				// handshake always re-lists and replaces the tool set.
+				identityPreserving := mc.cfg.Transport == newCfg.Transport &&
+					mc.cfg.Command == newCfg.Command &&
+					sliceEqual(mc.cfg.Args, newCfg.Args) &&
+					mc.cfg.URL == newCfg.URL &&
+					mapEqual(mc.cfg.Headers, newCfg.Headers)
+				carriedTools := mc.snapshotClient().Tools()
 				// Stop the existing client without racing a tool call or start.
 				retire(mc)
 
@@ -282,6 +295,9 @@ func (p *Pool) updateFromConfig(servers map[string]config.MCPServerConfig, crede
 				c := NewTransportClient(name, newCfg, p.SandboxRoot, p.Sandbox, p.AllowUnconfined)
 				if creds, ok := credentials[name]; ok {
 					c.env = creds
+				}
+				if identityPreserving {
+					c.tools = carriedTools
 				}
 				p.clients[name] = &managedClient{
 					client: c,
