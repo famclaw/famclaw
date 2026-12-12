@@ -14,6 +14,8 @@ CREATE INDEX idx_gateway_accounts_lookup ON gateway_accounts(gateway, external_i
 
 CREATE INDEX idx_messages_conv ON messages(conversation_id);
 
+CREATE INDEX idx_occurrences_schedule ON occurrences(schedule_id, occurrence_at);
+
 CREATE INDEX idx_receipts_user_conv ON receipts(user_name, conversation_id);
 
 CREATE INDEX idx_reminders_due_at ON reminders(due_at);
@@ -25,6 +27,10 @@ CREATE UNIQUE INDEX idx_research_tasks_pk ON research_tasks(user_name, agent_id)
 CREATE INDEX idx_research_tasks_status ON research_tasks(status);
 
 CREATE INDEX idx_research_tasks_user ON research_tasks(user_name);
+
+CREATE INDEX idx_schedules_due ON schedules(status, next_fire_at);
+
+CREATE INDEX idx_schedules_owner ON schedules(owner_user);
 
 CREATE INDEX idx_shared_tasks_accepted ON shared_tasks(accepted);
 
@@ -172,6 +178,17 @@ CREATE TABLE 'messages_fts_docsize'(id INTEGER PRIMARY KEY, sz BLOB);
 
 CREATE TABLE 'messages_fts_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID;
 
+CREATE TABLE occurrences (
+			id            INTEGER PRIMARY KEY AUTOINCREMENT,
+			schedule_id   INTEGER NOT NULL,
+			occurrence_at TEXT NOT NULL,
+			state         TEXT NOT NULL DEFAULT 'pending',
+			fired_at      TEXT,
+			reminder_id   INTEGER NOT NULL DEFAULT 0,
+			skip_reason   TEXT NOT NULL DEFAULT '',
+			UNIQUE(schedule_id, occurrence_at)
+		);
+
 CREATE TABLE quarantine (
 		scan_target  TEXT PRIMARY KEY,
 		tool_name    TEXT NOT NULL,
@@ -226,6 +243,23 @@ CREATE TABLE research_tasks (
 		started_at   INTEGER NOT NULL,               -- unix seconds
 		ended_at     INTEGER                         -- unix seconds; null while running
 	);
+
+CREATE TABLE schedules (
+			id           INTEGER PRIMARY KEY AUTOINCREMENT,
+			owner_user   TEXT NOT NULL,
+			timezone     TEXT NOT NULL,
+			recurrence   TEXT NOT NULL,
+			message      TEXT NOT NULL,
+			gateway      TEXT NOT NULL DEFAULT '',
+			external_id  TEXT NOT NULL DEFAULT '',
+			group_id     TEXT DEFAULT '',
+			is_group     INTEGER NOT NULL DEFAULT 0,
+			next_fire_at TEXT NOT NULL,
+			status       TEXT NOT NULL DEFAULT 'active',
+			created_by   TEXT NOT NULL DEFAULT '',
+			created_at   TEXT NOT NULL,
+			updated_at   TEXT NOT NULL
+		);
 
 CREATE TABLE seccheck_reports (
 		id          INTEGER PRIMARY KEY AUTOINCREMENT,

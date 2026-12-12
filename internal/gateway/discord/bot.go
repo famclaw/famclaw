@@ -20,6 +20,7 @@ import (
 	"github.com/famclaw/famclaw/internal/gateway"
 	"github.com/famclaw/famclaw/internal/imageutil"
 	"github.com/famclaw/famclaw/internal/notify"
+	"github.com/famclaw/famclaw/internal/sandboxpath"
 )
 
 // wrapInvalidChat upgrades a discordgo REST 404 (channel or user no longer
@@ -41,21 +42,28 @@ func wrapInvalidChat(chatID string, err error) error {
 
 // mimeToExtensions maps MIME types to allowed file extensions.
 var mimeToExtensions = map[string][]string{
-	"image/jpeg":      {`.jpg`, `.jpeg`},
-	"image/jpg":       {`.jpg`, `.jpeg`},
-	"image/png":       {`.png`},
-	"image/gif":       {`.gif`},
-	"image/webp":      {`.webp`},
-	"audio/ogg":       {`.ogg`},
-	"audio/mpeg":      {`.mp3`, `.mpga`},
-	"audio/mp3":       {`.mp3`},
-	"audio/wav":       {`.wav`, `.wave`},
-	"audio/webm":      {`.webm`},
-	"audio/opus":      {`.opus`},
-	"audio/mp4":       {`.m4a`, `.mp4`},
-	"text/plain":      {`.txt`},
-	"application/pdf": {`.pdf`},
-	"application/zip": {`.zip`},
+	"image/jpeg": {`.jpg`, `.jpeg`},
+	"image/jpg":  {`.jpg`, `.jpeg`},
+	"image/png":  {`.png`},
+	"image/gif":  {`.gif`},
+	"image/webp": {`.webp`},
+	"audio/ogg":  {`.ogg`},
+	"audio/mpeg": {`.mp3`, `.mpga`},
+	"audio/mp3":  {`.mp3`},
+	"audio/wav":  {`.wav`, `.wave`},
+	"audio/webm": {`.webm`},
+	"audio/opus": {`.opus`},
+	"audio/mp4":  {`.m4a`, `.mp4`},
+	"text/plain": {`.txt`},
+	// Discord reports .md uploads as text/markdown (with the legacy
+	// text/x-markdown variant); the sibling text types were missing too.
+	"text/markdown":    {`.md`, `.markdown`},
+	"text/x-markdown":  {`.md`, `.markdown`},
+	"text/html":        {`.html`, `.htm`},
+	"text/csv":         {`.csv`},
+	"application/json": {`.json`},
+	"application/pdf":  {`.pdf`},
+	"application/zip":  {`.zip`},
 	// Add more as needed
 }
 
@@ -88,6 +96,10 @@ type Bot struct {
 	token       string
 	session     *discordgo.Session
 	sandboxRoot string
+	// sandboxScope selects the partitioning for inbound file attachments:
+	// "global" writes into sandboxRoot directly, "" and "conversation"
+	// write into the per-conversation partition (see internal/sandboxpath).
+	sandboxScope string
 	// dmCache caches resolved DM channel IDs by recipient user ID so that
 	// proactive deliveries (e.g. reminder retries) don't re-open a DM channel
 	// — and burn a rate-limit slot — on every attempt. DM channels are stable
@@ -101,9 +113,12 @@ func New(token string) *Bot {
 	return &Bot{token: token}
 }
 
-// NewWithSandbox creates a Discord bot with the given token and sandbox root.
-func NewWithSandbox(token string, sandboxRoot string) *Bot {
-	return &Bot{token: token, sandboxRoot: sandboxRoot}
+// NewWithSandbox creates a Discord bot with the given token, sandbox base
+// root, and sandbox scope ("global" or "conversation"; "" defaults to
+// "conversation"). Inbound file attachments are written into the
+// per-conversation partition so the agent's file_* tools can resolve them.
+func NewWithSandbox(token string, sandboxRoot string, sandboxScope string) *Bot {
+	return &Bot{token: token, sandboxRoot: sandboxRoot, sandboxScope: sandboxScope}
 }
 
 func (b *Bot) Name() string { return "discord" }
@@ -135,8 +150,16 @@ func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg
 			groupID = m.ChannelID
 		}
 
-		// Process attachments
-		attachments, fileAttachmentNotes := b.processAttachments(ctx, m.Message.Attachments)
+		// Process attachments. msgCtx carries the conversation identity so
+		// file attachments land in the same per-conversation sandbox
+		// partition the agent's file_* tools are confined to.
+		msgCtx := gateway.MsgContext{
+			Gateway:    "discord",
+			ExternalID: m.Author.ID,
+			GroupID:    groupID,
+			IsGroup:    isGroup,
+		}
+		attachments, fileAttachmentNotes := b.processAttachments(ctx, msgCtx, m.Message.Attachments)
 
 		// Construct the message text with file attachment notes
 		var parts []string
@@ -222,9 +245,10 @@ func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg
 
 // processAttachments extracts gateway attachments and file notes from Discord
 // message attachments. Images become image attachments, audio becomes audio
-// attachments (transcribed by the agent), and other files are written to the
-// sandbox if configured.
-func (b *Bot) processAttachments(ctx context.Context, discordAttachments []*discordgo.MessageAttachment) ([]gateway.Attachment, []string) {
+// attachments (transcribed by the agent), and other files are written into
+// the sandbox root resolved from msgCtx (see internal/sandboxpath) if
+// configured.
+func (b *Bot) processAttachments(ctx context.Context, msgCtx gateway.MsgContext, discordAttachments []*discordgo.MessageAttachment) ([]gateway.Attachment, []string) {
 	var attachments []gateway.Attachment
 	var fileAttachmentNotes []string
 	if len(discordAttachments) > 0 {
@@ -294,9 +318,17 @@ func (b *Bot) processAttachments(ctx context.Context, discordAttachments []*disc
 				continue
 			}
 
-			// Write file to sandbox if sandbox is configured
+			// Write file to sandbox if sandbox is configured. The root is
+			// resolved per conversation so the file lands where the agent's
+			// file_* tools are confined — writing to the base root directly
+			// would make "Saved attachment: X" unresolvable for the model.
 			if b.sandboxRoot != "" {
-				relPath, err := writeAttachmentToFile(ctx, b.sandboxRoot, attachment.Filename, fileData)
+				root, err := sandboxpath.EffectiveRoot(b.sandboxRoot, b.sandboxScope, msgCtx)
+				if err != nil {
+					log.Printf("[discord] cannot resolve sandbox root for attachment: %v", err)
+					continue
+				}
+				relPath, err := writeAttachmentToFile(ctx, root, attachment.Filename, fileData)
 				if err != nil {
 					log.Printf("[discord] failed to write file to sandbox: %v", err)
 					continue

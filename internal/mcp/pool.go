@@ -519,17 +519,54 @@ func (p *Pool) refreshToolAliases() {
 	}
 }
 
+// Server lifecycle status values reported by ServerStates. Consumers compare
+// against these constants so status strings cannot drift between packages.
+const (
+	StatusPending = "pending"
+	StatusStarted = "started"
+	StatusFailed  = "failed"
+)
+
 // ServerState describes the connection state for a configured server.
 type ServerState struct {
-	Name      string `json:"name"`
-	Transport string `json:"transport"`
-	Status    string `json:"status"`
-	Tools     int    `json:"tools"`
-	Error     string `json:"error,omitempty"`
+	Name      string   `json:"name"`
+	Transport string   `json:"transport"`
+	Status    string   `json:"status"`
+	Tools     int      `json:"tools"`
+	Error     string   `json:"error,omitempty"`
+	Stderr    []string `json:"stderr,omitempty"` // child stderr tail (stdio only), for diagnosing init failures
+}
+
+// Health reports per-server liveness for the pool, with child stderr tails
+// and per-server error strings redacted. It is the provider-neutral
+// equivalent of an operator poking the pool: callers (e.g. the unauthenticated
+// /api/health endpoint) can surface which MCP servers are up and which failed
+// at boot, but not why. Both the raw stderr tail and the error string may
+// contain secrets echoed by a crashing child, so they are deliberately
+// withheld here; they remain available via ServerStates on the session-protected
+// /api/mcp endpoint. Withholding them up front (rather than copying the ring
+// and discarding it) also keeps the copy out of the read-lock path: a full
+// ring is up to maxStderrLines*maxStderrLineLen bytes per server, and a hot
+// poll must not pay for text the caller throws away or block write-lock
+// writers such as StartAll/StopAll.
+//
+// The method takes only the pool's read lock briefly; it never starts a server
+// or performs a live tool call, so it is safe to call from an HTTP handler at
+// any cadence.
+func (p *Pool) Health() []ServerState {
+	return p.serverStates(false)
 }
 
 // ServerStates returns sorted lifecycle snapshots without exposing credentials.
 func (p *Pool) ServerStates() []ServerState {
+	return p.serverStates(true)
+}
+
+// serverStates builds the sorted snapshot under the pool's read lock. When
+// withStderr is true it also copies each child's stderr ring and error string
+// (the expensive part); false skips them entirely so aggregate health polls
+// do not pay for diagnostics they discard.
+func (p *Pool) serverStates(withStderr bool) []ServerState {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	states := make([]ServerState, 0, len(p.clients))
@@ -538,14 +575,21 @@ func (p *Pool) ServerStates() []ServerState {
 			continue
 		}
 		c := mc.snapshotClient()
-		state := ServerState{Name: name, Transport: c.transportType, Status: "pending", Tools: len(c.Tools())}
+		state := ServerState{Name: name, Transport: c.transportType, Status: StatusPending, Tools: len(c.Tools())}
+		if withStderr {
+			if cap := c.stderrTail(); cap != nil {
+				state.Stderr = cap.snapshot()
+			}
+		}
 		if c.started() {
-			state.Status = "started"
+			state.Status = StatusStarted
 		} else {
 			mc.stateMu.Lock()
 			if mc.lastError != nil {
-				state.Status = "failed"
-				state.Error = mc.lastError.Error()
+				state.Status = StatusFailed
+				if withStderr {
+					state.Error = mc.lastError.Error()
+				}
 			}
 			mc.stateMu.Unlock()
 		}
@@ -553,6 +597,108 @@ func (p *Pool) ServerStates() []ServerState {
 	}
 	sort.Slice(states, func(i, j int) bool { return states[i].Name < states[j].Name })
 	return states
+}
+
+// HealthCheck probes every started MCP server for ACTUAL responsiveness and
+// returns the results keyed by server name. "Started" only means a transport
+// is attached; a server can be running and still not answer a protocol
+// round trip (misconfigured credentials, dead upstream, hung child). This
+// probe answers the question that matters for truthful tool-access claims:
+// is the server answering right now?
+//
+// timeout bounds each probe; a non-positive timeout uses the default of 5s.
+// Probes run concurrently, so a hung server costs one timeout, not one per
+// server. HealthCheck additionally caps its own wall-clock time at timeout
+// plus a small grace margin, so a transport whose Ping ignores context
+// cancellation cannot hang boot indefinitely; servers unfinished when the cap
+// fires get a clear timeout status. Probe results never mutate cached tools
+// or retire a transport.
+//
+// A transport that ignores cancellation leaves its probe goroutine blocked in
+// Probe until that call returns or the process exits; this is an accepted
+// tradeoff of keeping HealthCheck non-destructive, and callers must treat
+// HealthCheck as a single boot-time check, not a repeatedly invoked probe.
+func (p *Pool) HealthCheck(ctx context.Context, timeout time.Duration) map[string]Liveness {
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	p.mu.RLock()
+	clients := make([]*Client, 0, len(p.clients))
+	for name, mc := range p.clients {
+		if mc == nil || mc.name != name {
+			continue
+		}
+		c := mc.snapshotClient()
+		if !c.started() {
+			continue
+		}
+		clients = append(clients, c)
+	}
+	p.mu.RUnlock()
+
+	out := make(map[string]Liveness, len(clients))
+	if len(clients) == 0 {
+		return out
+	}
+
+	type probeResult struct {
+		idx int
+		l   Liveness
+	}
+	// Buffered so a probe that ignores ctx cancellation can never block the
+	// fan-out goroutine or race a later read of the results.
+	results := make(chan probeResult, len(clients))
+	done := make(chan struct{})
+	go func() {
+		var wg sync.WaitGroup
+		for i, c := range clients {
+			wg.Add(1)
+			go func(i int, c *Client) {
+				defer wg.Done()
+				results <- probeResult{idx: i, l: c.Probe(ctx, timeout)}
+			}(i, c)
+		}
+		wg.Wait()
+		close(done)
+	}()
+
+	grace := timeout / 10
+	if grace < 50*time.Millisecond {
+		grace = 50 * time.Millisecond
+	}
+	reason := "done"
+	select {
+	case <-done:
+	case <-ctx.Done():
+		reason = "cancelled"
+	case <-time.After(timeout + grace):
+		reason = "deadline"
+	}
+
+collect:
+	for {
+		select {
+		case r := <-results:
+			out[clients[r.idx].name] = r.l
+		default:
+			break collect
+		}
+	}
+	if reason == "done" {
+		return out
+	}
+	for _, c := range clients {
+		if _, ok := out[c.name]; ok {
+			continue
+		}
+		switch reason {
+		case "cancelled":
+			out[c.name] = Liveness{Tools: len(c.Tools()), Err: fmt.Sprintf("probe cancelled: %v", ctx.Err())}
+		case "deadline":
+			out[c.name] = Liveness{Tools: len(c.Tools()), Err: fmt.Sprintf("probe timed out after %s: transport ignored context cancellation", timeout)}
+		}
+	}
+	return out
 }
 
 // sliceEqual compares two slices for equality.

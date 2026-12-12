@@ -319,6 +319,27 @@ func (r *Registry) VisibleForRole(role string, skills []*Skill) []*Skill {
 	return out
 }
 
+// ResolverFor returns a function that re-reads the skill inventory from disk
+// on every call, honoring both the global enabled flag and role-specific
+// enablement. Chat wiring uses this instead of a startup-time snapshot so
+// runtime mutations (`skill install|enable|disable` via gateway commands or
+// the web dashboard) are reflected in the next message's prompt without a
+// restart. On inventory errors it logs and returns nil — a failed read
+// degrades to "no skills advertised", never to a stale inventory.
+func (r *Registry) ResolverFor(role string) func() []*Skill {
+	return func() []*Skill {
+		if r == nil {
+			return nil
+		}
+		skills, err := r.ListForRole(role)
+		if err != nil {
+			log.Printf("[skillbridge] WARNING: resolving skill inventory for role %q: %v", role, err)
+			return nil
+		}
+		return skills
+	}
+}
+
 // scan runs the honeybadger scanner against a skill source. It returns
 // ErrScannerUnavailable when the scanner is nil or not in PATH — the caller
 // MUST treat that as a refusal, not as a pass.

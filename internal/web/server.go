@@ -54,8 +54,7 @@ type Server struct {
 	evaluator     *policy.Evaluator
 	clf           *classifier.Classifier
 	notifier      *notify.MultiNotifier
-	skills        []*skillbridge.Skill  // injected into agent system prompt
-	skillRegistry *skillbridge.Registry // backs POST /api/skills/install + /remove
+	skillRegistry *skillbridge.Registry // backs POST /api/skills/install + /remove; ResolverFor feeds the agent prompt
 	pool          *mcp.Pool             // MCP tool pool for agent tool calls
 	mcpScanner    skillbridge.Scanner
 	familyState   *familystate.Store // Phase 3.3 — nil disables /api/family-state/*
@@ -87,7 +86,8 @@ type Server struct {
 	join           *JoinHandler // child join-code flow; shares auth's limiter
 	vaultMismatch  bool         // protected by vaultMu — true once a probe finds the on-disk vault was sealed by a different machine
 	vaultMu        sync.RWMutex
-	mcpSkipped     []string       // MCP servers skipped at boot, surfaced by /api/health
+	mcpSkipped     []string // MCP servers skipped at boot, protected by mcpSkippedMu, surfaced by /api/mcp
+	mcpSkippedMu   sync.RWMutex
 	seccheckStatus SecCheckStatus // scanner availability, surfaced by /api/health
 
 	// diag is the self-diagnostics service (MCP call traces, tool health,
@@ -153,7 +153,7 @@ func (s *Server) ReloadConfig(newCfg *config.Config) error {
 // NewServer creates a web server whose approval work is cancelled with lifetimeCtx.
 func NewServer(lifetimeCtx context.Context, cfg *config.Config, cfgPath string, db *store.DB, sessions *store.SessionStore, vault *credstore.Vault,
 	identStore *identity.Store, evaluator *policy.Evaluator, clf *classifier.Classifier, notifier *notify.MultiNotifier,
-	skills []*skillbridge.Skill, skillRegistry *skillbridge.Registry, pool *mcp.Pool) *Server {
+	skillRegistry *skillbridge.Registry, pool *mcp.Pool) *Server {
 	var fs *familystate.Store
 	if db != nil {
 		fs = familystate.NewStore(db)
@@ -170,7 +170,6 @@ func NewServer(lifetimeCtx context.Context, cfg *config.Config, cfgPath string, 
 		clf:           clf,
 		notifier:      notifier,
 		pool:          pool,
-		skills:        skills,
 		skillRegistry: skillRegistry,
 		familyState:   fs,
 		clients:       make(map[*websocket.Conn]*wsClient),
@@ -288,6 +287,15 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/api/unknown-accounts/dismiss", s.protectParent(s.handleUnknownAccountDismiss))
 	mux.Handle("/api/conversations", s.protectParent(s.handleConversations))
 	mux.Handle("/api/reminders/undelivered", s.protectParent(s.handleUndeliveredReminders))
+	// Recurring reminder schedules (design §4). The collection endpoint
+	// dispatches GET (parent-gated household listing, role check inside) and
+	// POST (owner create, identity check inside). Mutations verify
+	// owner-or-parent inside the handler; the occurrence ledger is a
+	// household-wide surface, so it sits behind protectParent like
+	// /api/reminders/undelivered.
+	mux.Handle("/api/schedules", s.protect(s.handleSchedulesCollection))
+	mux.Handle("/api/schedules/{id}", s.protect(s.handleUpdateSchedule))
+	mux.Handle("/api/schedules/{id}/occurrences", s.protectParent(s.handleScheduleOccurrences))
 	// F8: reads stay open to every household member (s.protect); the
 	// manager gate for POST/DELETE mutations lives inside the handlers
 	// (requireManager in familystate_handler.go) so a child's GET is not
@@ -485,11 +493,23 @@ func (s *Server) SetVaultMismatch(v bool) {
 	s.vaultMu.Unlock()
 }
 
-// SetMCPSkipped records the MCP servers that were skipped at boot so /api/health
-// can surface them. Operators otherwise have no way to see a misconfigured server:
-// the skip is only written to the log at startup and then lost.
+// SetMCPSkipped records the MCP servers that were skipped at boot so /api/mcp
+// can surface them. Operators otherwise have no way to see a misconfigured
+// server: the skip is only written to the log at startup and then lost. The
+// slice is replaced whole under mcpSkippedMu so concurrent readers always
+// observe a complete, immutable snapshot (mirrors vaultMismatch/vaultMu).
 func (s *Server) SetMCPSkipped(skipped []string) {
+	s.mcpSkippedMu.Lock()
 	s.mcpSkipped = skipped
+	s.mcpSkippedMu.Unlock()
+}
+
+// getMCPSkipped returns the current skip list. The stored slice is never
+// mutated in place, so sharing it after the lock is released is safe.
+func (s *Server) getMCPSkipped() []string {
+	s.mcpSkippedMu.RLock()
+	defer s.mcpSkippedMu.RUnlock()
+	return s.mcpSkipped
 }
 
 // SetDiagService installs the self-diagnostics service backing
@@ -588,6 +608,34 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 
 	log.Printf("[ws] %s connected", userCfg.DisplayName)
 
+	// Compute the conversation ID with the same idle-gap rule the gateway
+	// router applies per inbound message (reuse the stored ID while the
+	// gap since the user's last message is under ConversationIdleTimeout;
+	// otherwise mint a fresh one). Without this, every reconnect (page
+	// refresh, new tab, dropped socket) would fork a new conversation:
+	// the model would lose its history and any cross-turn mutation
+	// receipts keyed on the conversation would stop matching, allowing a
+	// replayed mutation. A DB error must not block the user: log it and
+	// use the caller's fallback, exactly like the router's cold start at
+	// connect time — but on an OPEN socket the fallback is the current ID,
+	// so a transient failure (e.g. "database is locked" under load) cannot
+	// silently fork a live conversation and defeat receipt-based replay
+	// suppression. Recomputed per inbound chat frame so a long-lived socket
+	// that crosses the idle boundary starts a new conversation instead of
+	// appending to a stale one.
+	conversationIDFor := func(name, fallback string) string {
+		lastConvID, lastMsg, hasLast, err := s.db.LastMessage(r.Context(), name)
+		if err != nil {
+			log.Printf("[ws] %s: LastMessage error: %v — keeping fallback conversation ID", name, err)
+			return fallback
+		}
+		return store.ConversationID(name, lastMsg, hasLast, lastConvID, time.Now().UTC())
+	}
+	// At connect time there is no live conversation to keep, so the
+	// fallback is a freshly minted cold-start ID.
+	convID := conversationIDFor(adjustedUser.Name,
+		store.ConversationID(adjustedUser.Name, time.Time{}, false, "", time.Now().UTC()))
+
 	var llmClient llm.Chatter
 	switch s.cfg.LLM.Provider {
 	case "claude_cli":
@@ -597,9 +645,9 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		llmClient = llm.NewClient(ep.BaseURL, ep.Model, ep.APIKey).WithTimeout(ep.Timeout).WithReasoningCache(s.reasoningCache)
 	}
 	a, err := agent.NewAgent(adjustedUser, s.cfg, llmClient, s.evaluator, s.clf, s.db, agent.AgentDeps{
-		Skills:                  s.skillRegistry.VisibleForRole(adjustedUser.Role, s.skills),
+		Skills:                  s.skillRegistry.ResolverFor(adjustedUser.Role),
 		Pool:                    s.pool,
-		MsgContext:              gateway.MsgContext{Gateway: "web", ExternalID: adjustedUser.Name},
+		MsgContext:              gateway.MsgContext{Gateway: "web", ExternalID: adjustedUser.Name, ConvID: convID},
 		ReasoningCache:          s.reasoningCache,
 		OnNewSuspiciousApproval: s.notifySuspiciousApproval,
 		LifetimeCtx:             s.lifetimeCtx,
@@ -637,14 +685,26 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		currentRole, currentAgeGroup := current.Role, current.AgeGroup
-		if currentRole != lastRole || currentAgeGroup != lastAgeGroup {
-			// Recreate agent with the new effective role/ageGroup.
-			// `current` is the fully resolved config (resolveUserRole is the
-			// single source of truth), so all fields are preserved.
+		// Recompute the conversation ID per inbound CHAT frame, matching
+		// the gateway router's per-message semantics: a socket left open
+		// across the idle boundary must start a new conversation, not
+		// append to the one minted at connect time. Non-chat frames
+		// (keepalive pings) skip the DB read entirely — the idle-gap
+		// transition is tied to actual user activity, so a keepalive can
+		// neither fork the conversation nor cost a round-trip per frame.
+		nextConvID := convID
+		if msg.Type == "chat" {
+			nextConvID = conversationIDFor(current.Name, convID)
+		}
+		if currentRole != lastRole || currentAgeGroup != lastAgeGroup || nextConvID != convID {
+			// Recreate agent with the new effective role/ageGroup and
+			// conversation. `current` is the fully resolved config
+			// (resolveUserRole is the single source of truth), so all
+			// fields are preserved.
 			a, err = agent.NewAgent(current, s.cfg, llmClient, s.evaluator, s.clf, s.db, agent.AgentDeps{
-				Skills:                  s.skillRegistry.VisibleForRole(current.Role, s.skills),
+				Skills:                  s.skillRegistry.ResolverFor(current.Role),
 				Pool:                    s.pool,
-				MsgContext:              gateway.MsgContext{Gateway: "web", ExternalID: current.Name},
+				MsgContext:              gateway.MsgContext{Gateway: "web", ExternalID: current.Name, ConvID: nextConvID},
 				ReasoningCache:          s.reasoningCache,
 				OnNewSuspiciousApproval: s.notifySuspiciousApproval,
 				LifetimeCtx:             s.lifetimeCtx,
@@ -657,6 +717,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			lastAgeGroup = currentAgeGroup
+			convID = nextConvID
 		}
 
 		switch msg.Type {
@@ -1012,7 +1073,14 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		result = append(result, state)
 	}
 	sort.Slice(result, func(i, j int) bool { return result[i].Name < result[j].Name })
-	jsonOK(w, map[string]any{"servers": result})
+	// The boot skip list moved here from the public /api/health endpoint:
+	// it is operator-facing detail and belongs on this session-protected
+	// surface. Serialize as [] rather than null when empty.
+	skipped := s.getMCPSkipped()
+	if skipped == nil {
+		skipped = []string{}
+	}
+	jsonOK(w, map[string]any{"servers": result, "skipped": skipped})
 }
 
 func (s *Server) handleMCPAdd(w http.ResponseWriter, r *http.Request) {
@@ -1145,17 +1213,44 @@ func (s *Server) handleMCPRemove(w http.ResponseWriter, r *http.Request) {
 	jsonOK(w, response)
 }
 
+// mcpHealthSummary is the non-sensitive MCP health projection exposed on the
+// public /api/health endpoint. Field order defines the JSON key order.
+type mcpHealthSummary struct {
+	Total   int  `json:"total"`
+	Started int  `json:"started"`
+	Failed  int  `json:"failed"`
+	Pending int  `json:"pending"`
+	Healthy bool `json:"healthy"`
+}
+
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	skipped := s.mcpSkipped
-	if skipped == nil {
-		skipped = []string{}
+	// Aggregate-only MCP view: /api/health is an always-public route, so it
+	// must never expose server names, transports, command paths, error
+	// strings, child stderr tails, or the boot skip list. Those live on the
+	// session-protected /api/mcp endpoint (see handleMCP). Provider-neutral:
+	// no calendar or MCP-specific semantics are encoded here.
+	summary := mcpHealthSummary{Healthy: true}
+	if s.pool != nil {
+		states := s.pool.Health()
+		summary.Total = len(states)
+		for _, state := range states {
+			switch state.Status {
+			case "started":
+				summary.Started++
+			case "failed":
+				summary.Failed++
+			default:
+				summary.Pending++
+			}
+		}
+		summary.Healthy = summary.Failed == 0 && summary.Pending == 0
 	}
 	jsonOK(w, map[string]any{
 		"status":      "ok",
 		"version":     "1.0.0",
 		"time":        time.Now().UTC(),
 		"needs_setup": s.NeedsSetup(),
-		"mcp_skipped": skipped,
+		"mcp":         summary,
 		"seccheck":    s.seccheckStatus,
 	})
 }

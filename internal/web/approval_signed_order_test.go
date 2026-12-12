@@ -71,7 +71,7 @@ func TestSignedLegacyDenyThenQualifiedApproval(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := &config.Config{Server: config.ServerConfig{Secret: "test-only-secret"}, Approval: config.ApprovalConfig{ExpiryHours: 24}}
-	server := NewServer(ctx, cfg, "", db, nil, nil, nil, evaluator, nil, nil, nil, nil, nil)
+	server := NewServer(ctx, cfg, "", db, nil, nil, nil, evaluator, nil, nil, nil, nil)
 	defer server.bgWG.Wait()
 	args := map[string]any{"path": "test.sh", "content": "#!/bin/sh\necho hi"}
 	legacyID := legacyApprovalTestID("kid", "file_write", args)
@@ -223,7 +223,7 @@ func TestSignedQualifiedApprovalAfterLegacyDatabaseMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := &config.Config{Server: config.ServerConfig{Secret: "test-only-secret"}, Approval: config.ApprovalConfig{ExpiryHours: 24}}
-	server := NewServer(ctx, cfg, "", db, nil, nil, nil, evaluator, nil, nil, nil, nil, nil)
+	server := NewServer(ctx, cfg, "", db, nil, nil, nil, evaluator, nil, nil, nil, nil)
 	defer server.bgWG.Wait()
 	rec := httptest.NewRecorder()
 	token := notify.GenerateToken(newID, "approve", cfg.Server.Secret)

@@ -22,6 +22,9 @@ import (
 	"github.com/famclaw/famclaw/internal/gateway"
 )
 
+// testDMCtx is the standard DM identity used by attachment-processing tests.
+var testDMCtx = gateway.MsgContext{Gateway: "discord", ExternalID: "123456789012345678"}
+
 func TestDownloadFile(t *testing.T) {
 	// Create a test server that serves a test file
 	testContent := "This is a test file content"
@@ -108,37 +111,181 @@ func TestWriteAttachmentToFileWithSubdir(t *testing.T) {
 func TestDiscordBotWithFileAttachments(t *testing.T) {
 	// This is a basic smoke test to ensure the bot can be created
 	// Real integration tests would require mocking the Discord API
-	bot := NewWithSandbox("fake-token", "/tmp/test_sandbox")
+	bot := NewWithSandbox("fake-token", "/tmp/test_sandbox", "conversation")
 	assert.NotNil(t, bot)
 	assert.Equal(t, "discord", bot.Name())
 }
 
 func ExampleNewWithSandbox() {
 	// Example of creating a Discord bot with sandbox root
-	bot := NewWithSandbox("your-discord-token", "/path/to/sandbox")
+	bot := NewWithSandbox("your-discord-token", "/path/to/sandbox", "conversation")
 	fmt.Println(bot.Name())
 	// Output: discord
 }
 
 func TestValidateMIMEExtension(t *testing.T) {
-	// Test matching MIME type and extension
-	assert.NoError(t, validateMIMEExtension("image/jpeg", "test.jpg"))
-	assert.NoError(t, validateMIMEExtension("image/jpeg", "test.jpeg"))
-	assert.NoError(t, validateMIMEExtension("image/png", "test.png"))
-	assert.NoError(t, validateMIMEExtension("image/gif", "test.gif"))
-	assert.NoError(t, validateMIMEExtension("image/webp", "test.webp"))
-	assert.NoError(t, validateMIMEExtension("text/plain", "test.txt"))
-	assert.NoError(t, validateMIMEExtension("application/pdf", "test.pdf"))
-	assert.NoError(t, validateMIMEExtension("application/zip", "test.zip"))
+	tests := []struct {
+		name     string
+		mimeType string
+		fileName string
+		wantErr  bool
+	}{
+		// Images: matching extension accepted, mismatch rejected.
+		{name: "jpeg as jpg", mimeType: "image/jpeg", fileName: "test.jpg"},
+		{name: "jpeg as jpeg", mimeType: "image/jpeg", fileName: "test.jpeg"},
+		{name: "png", mimeType: "image/png", fileName: "test.png"},
+		{name: "gif", mimeType: "image/gif", fileName: "test.gif"},
+		{name: "webp", mimeType: "image/webp", fileName: "test.webp"},
+		{name: "jpeg as png mismatch", mimeType: "image/jpeg", fileName: "test.png", wantErr: true},
+		{name: "png as jpg mismatch", mimeType: "image/png", fileName: "test.jpg", wantErr: true},
+		// Text documents. Regression: text/markdown was once absent from
+		// the map, so every .md upload failed closed with
+		// "unsupported MIME type". Sibling text types were added with it.
+		{name: "plain text", mimeType: "text/plain", fileName: "test.txt"},
+		{name: "plain text as pdf mismatch", mimeType: "text/plain", fileName: "test.pdf", wantErr: true},
+		{name: "markdown md", mimeType: "text/markdown", fileName: "report.md"},
+		{name: "markdown markdown extension", mimeType: "text/markdown", fileName: "notes.markdown"},
+		{name: "markdown as txt mismatch", mimeType: "text/markdown", fileName: "report.txt", wantErr: true},
+		{name: "x-markdown md", mimeType: "text/x-markdown", fileName: "report.md"},
+		{name: "html", mimeType: "text/html", fileName: "page.html"},
+		{name: "html htm", mimeType: "text/html", fileName: "page.htm"},
+		{name: "html as md mismatch", mimeType: "text/html", fileName: "page.md", wantErr: true},
+		{name: "csv", mimeType: "text/csv", fileName: "data.csv"},
+		{name: "json", mimeType: "application/json", fileName: "data.json"},
+		{name: "json as csv mismatch", mimeType: "application/json", fileName: "data.csv", wantErr: true},
+		{name: "pdf", mimeType: "application/pdf", fileName: "test.pdf"},
+		{name: "zip", mimeType: "application/zip", fileName: "test.zip"},
+		// Audio: voice messages and uploaded audio files.
+		{name: "ogg", mimeType: "audio/ogg", fileName: "voice.ogg"},
+		{name: "mpeg as mp3", mimeType: "audio/mpeg", fileName: "clip.mp3"},
+		{name: "mp3 mime", mimeType: "audio/mp3", fileName: "clip.mp3"},
+		{name: "wav", mimeType: "audio/wav", fileName: "sound.wav"},
+		{name: "webm", mimeType: "audio/webm", fileName: "voice.webm"},
+		{name: "opus", mimeType: "audio/opus", fileName: "voice.opus"},
+		{name: "mp4 as m4a", mimeType: "audio/mp4", fileName: "clip.m4a"},
+		{name: "ogg as mp3 mismatch", mimeType: "audio/ogg", fileName: "clip.mp3", wantErr: true},
+		{name: "mpeg as ogg mismatch", mimeType: "audio/mpeg", fileName: "voice.ogg", wantErr: true},
+		// Unsupported types stay rejected (fail closed).
+		{name: "octet-stream unsupported", mimeType: "application/octet-stream", fileName: "test.bin", wantErr: true},
+		{name: "unknown type", mimeType: "unknown/type", fileName: "test.xyz", wantErr: true},
+	}
 
-	// Test mismatched extension
-	assert.Error(t, validateMIMEExtension("image/jpeg", "test.png"))
-	assert.Error(t, validateMIMEExtension("image/png", "test.jpg"))
-	assert.Error(t, validateMIMEExtension("text/plain", "test.pdf"))
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateMIMEExtension(tt.mimeType, tt.fileName)
+			if tt.wantErr {
+				assert.Error(t, err)
+				return
+			}
+			assert.NoError(t, err)
+		})
+	}
+}
 
-	// Test unsupported MIME type
-	assert.Error(t, validateMIMEExtension("application/octet-stream", "test.bin"))
-	assert.Error(t, validateMIMEExtension("unknown/type", "test.xyz"))
+// TestProcessFileAttachments pins the inbound file-attachment contract:
+// files must (a) be accepted for text/markdown (and the sibling text types)
+// and (b) land in the same per-conversation partition the agent's file_*
+// tools are confined to, so the "Saved attachment: X" note is resolvable by
+// the model instead of pointing at the invisible base root.
+func TestProcessFileAttachments(t *testing.T) {
+	fileData := []byte("# Report\n\nfamily garden plan")
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write(fileData)
+	}))
+	defer ts.Close()
+
+	mdAtt := func(filename string) *discordgo.MessageAttachment {
+		return &discordgo.MessageAttachment{
+			ContentType: "text/markdown",
+			URL:         ts.URL,
+			Filename:    filename,
+			Size:        len(fileData),
+		}
+	}
+
+	tests := []struct {
+		name        string
+		scope       string
+		msgCtx      gateway.MsgContext
+		att         *discordgo.MessageAttachment
+		wantRelPath string // relative to the base sandbox root; "" = expect nothing written
+	}{
+		{
+			name:        "DM markdown lands in conversation partition",
+			scope:       "conversation",
+			msgCtx:      testDMCtx,
+			att:         mdAtt("report.md"),
+			wantRelPath: filepath.Join("conversations", "discord", "123456789012345678", "report.md"),
+		},
+		{
+			name:        "empty scope defaults to conversation partition",
+			scope:       "",
+			msgCtx:      testDMCtx,
+			att:         mdAtt("report.md"),
+			wantRelPath: filepath.Join("conversations", "discord", "123456789012345678", "report.md"),
+		},
+		{
+			name:        "markdown file with .markdown extension",
+			scope:       "conversation",
+			msgCtx:      testDMCtx,
+			att:         mdAtt("notes.markdown"),
+			wantRelPath: filepath.Join("conversations", "discord", "123456789012345678", "notes.markdown"),
+		},
+		{
+			name:        "group message partitions by channel not sender",
+			scope:       "conversation",
+			msgCtx:      gateway.MsgContext{Gateway: "discord", ExternalID: "123456789012345678", GroupID: "987654321098765432", IsGroup: true},
+			att:         mdAtt("report.md"),
+			wantRelPath: filepath.Join("conversations", "discord", "987654321098765432", "report.md"),
+		},
+		{
+			name:        "global scope writes to base root",
+			scope:       "global",
+			msgCtx:      testDMCtx,
+			att:         mdAtt("report.md"),
+			wantRelPath: "report.md",
+		},
+		{
+			name:        "MIME-extension mismatch rejected",
+			scope:       "conversation",
+			msgCtx:      testDMCtx,
+			att:         &discordgo.MessageAttachment{ContentType: "text/markdown", URL: ts.URL, Filename: "report.txt", Size: len(fileData)},
+			wantRelPath: "",
+		},
+		{
+			name:        "unsupported MIME rejected",
+			scope:       "conversation",
+			msgCtx:      testDMCtx,
+			att:         &discordgo.MessageAttachment{ContentType: "application/octet-stream", URL: ts.URL, Filename: "report.bin", Size: len(fileData)},
+			wantRelPath: "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			base := t.TempDir()
+			bot := NewWithSandbox("fake-token", base, tt.scope)
+			ctx := context.Background()
+
+			attachments, notes := bot.processAttachments(ctx, tt.msgCtx, []*discordgo.MessageAttachment{tt.att})
+
+			if tt.wantRelPath == "" {
+				assert.Empty(t, attachments)
+				assert.Empty(t, notes, "no note should be emitted when the attachment is rejected")
+				_, statErr := os.Stat(filepath.Join(base, "conversations"))
+				assert.True(t, os.IsNotExist(statErr), "nothing should be written under the base root when rejected")
+				return
+			}
+
+			assert.Empty(t, attachments, "file attachments produce a note, not a gateway attachment")
+			assert.Len(t, notes, 1)
+			assert.Equal(t, "Saved attachment: "+filepath.Base(tt.att.Filename), notes[0])
+
+			got, err := os.ReadFile(filepath.Join(base, tt.wantRelPath))
+			assert.NoError(t, err, "file must land at %s — the root the agent's file_* tools are confined to", tt.wantRelPath)
+			assert.Equal(t, fileData, got)
+		})
+	}
 }
 
 func TestWriteAttachmentToFilePathTraversalRejected(t *testing.T) {
@@ -184,7 +331,7 @@ func TestProcessAudioAttachment(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	bot := NewWithSandbox("fake-token", t.TempDir())
+	bot := NewWithSandbox("fake-token", t.TempDir(), "conversation")
 	ctx := context.Background()
 
 	atts := []*discordgo.MessageAttachment{
@@ -196,7 +343,7 @@ func TestProcessAudioAttachment(t *testing.T) {
 		},
 	}
 
-	attachments, notes := bot.processAttachments(ctx, atts)
+	attachments, notes := bot.processAttachments(ctx, testDMCtx, atts)
 
 	assert.Len(t, attachments, 1)
 	assert.Empty(t, notes)
@@ -213,7 +360,7 @@ func TestProcessAudioAttachment(t *testing.T) {
 // TestProcessAudioAttachmentOversized verifies that an audio attachment
 // exceeding the size cap is skipped (not silently downloaded).
 func TestProcessAudioAttachmentOversized(t *testing.T) {
-	bot := NewWithSandbox("fake-token", t.TempDir())
+	bot := NewWithSandbox("fake-token", t.TempDir(), "conversation")
 	ctx := context.Background()
 
 	atts := []*discordgo.MessageAttachment{
@@ -225,7 +372,7 @@ func TestProcessAudioAttachmentOversized(t *testing.T) {
 		},
 	}
 
-	attachments, notes := bot.processAttachments(ctx, atts)
+	attachments, notes := bot.processAttachments(ctx, testDMCtx, atts)
 
 	assert.Empty(t, attachments)
 	assert.Empty(t, notes)
@@ -249,7 +396,7 @@ func TestProcessImageAndAudioCoexist(t *testing.T) {
 	}))
 	defer audioTs.Close()
 
-	bot := NewWithSandbox("fake-token", t.TempDir())
+	bot := NewWithSandbox("fake-token", t.TempDir(), "conversation")
 	ctx := context.Background()
 
 	atts := []*discordgo.MessageAttachment{
@@ -267,7 +414,7 @@ func TestProcessImageAndAudioCoexist(t *testing.T) {
 		},
 	}
 
-	attachments, _ := bot.processAttachments(ctx, atts)
+	attachments, _ := bot.processAttachments(ctx, testDMCtx, atts)
 
 	assert.Len(t, attachments, 2)
 	var hasAudio, hasImage bool
@@ -285,27 +432,11 @@ func TestProcessImageAndAudioCoexist(t *testing.T) {
 	assert.True(t, hasImage, "expected an image attachment")
 }
 
-// TestValidateMIMEExtensionAudio verifies that audio MIME types are now
-// accepted by the extension validator.
-func TestValidateMIMEExtensionAudio(t *testing.T) {
-	assert.NoError(t, validateMIMEExtension("audio/ogg", "voice.ogg"))
-	assert.NoError(t, validateMIMEExtension("audio/mpeg", "clip.mp3"))
-	assert.NoError(t, validateMIMEExtension("audio/mp3", "clip.mp3"))
-	assert.NoError(t, validateMIMEExtension("audio/wav", "sound.wav"))
-	assert.NoError(t, validateMIMEExtension("audio/webm", "voice.webm"))
-	assert.NoError(t, validateMIMEExtension("audio/opus", "voice.opus"))
-	assert.NoError(t, validateMIMEExtension("audio/mp4", "clip.m4a"))
-
-	// Mismatched extension still rejected
-	assert.Error(t, validateMIMEExtension("audio/ogg", "clip.mp3"))
-	assert.Error(t, validateMIMEExtension("audio/mpeg", "voice.ogg"))
-}
-
 // TestProcessAudioAttachmentDownloadFailure verifies that when the audio
 // file cannot be downloaded, the error is surfaced via log (not silently
 // dropped) and no audio attachment is produced.
 func TestProcessAudioAttachmentDownloadFailure(t *testing.T) {
-	bot := NewWithSandbox("fake-token", t.TempDir())
+	bot := NewWithSandbox("fake-token", t.TempDir(), "conversation")
 	ctx := context.Background()
 
 	atts := []*discordgo.MessageAttachment{
@@ -317,7 +448,7 @@ func TestProcessAudioAttachmentDownloadFailure(t *testing.T) {
 		},
 	}
 
-	attachments, _ := bot.processAttachments(ctx, atts)
+	attachments, _ := bot.processAttachments(ctx, testDMCtx, atts)
 	assert.Empty(t, attachments)
 }
 

@@ -425,6 +425,47 @@ func (d *DB) migrate() error {
 			created_at      TEXT NOT NULL
 		);
 		CREATE INDEX IF NOT EXISTS idx_receipts_user_conv ON receipts(user_name, conversation_id);
+
+		-- Phase 5 — recurring schedules and their occurrence ledger.
+		-- schedules holds the recurrence definition; next_fire_at is
+		-- precomputed in UTC by the reminder layer
+		-- (internal/reminder/recurrence.go). occurrences is the truthful
+		-- ledger: scheduled vs fired vs missed, never fabricated. Delivery
+		-- truth lives in reminders.delivery_state and is JOINed for the
+		-- ledger — occurrence.state never conflates "fired" with "delivered".
+		CREATE TABLE IF NOT EXISTS schedules (
+			id           INTEGER PRIMARY KEY AUTOINCREMENT,
+			owner_user   TEXT NOT NULL,
+			timezone     TEXT NOT NULL,
+			recurrence   TEXT NOT NULL,
+			message      TEXT NOT NULL,
+			gateway      TEXT NOT NULL DEFAULT '',
+			external_id  TEXT NOT NULL DEFAULT '',
+			group_id     TEXT DEFAULT '',
+			is_group     INTEGER NOT NULL DEFAULT 0,
+			next_fire_at TEXT NOT NULL,
+			status       TEXT NOT NULL DEFAULT 'active',
+			created_by   TEXT NOT NULL DEFAULT '',
+			created_at   TEXT NOT NULL,
+			updated_at   TEXT NOT NULL
+		);
+		CREATE INDEX IF NOT EXISTS idx_schedules_owner ON schedules(owner_user);
+		CREATE INDEX IF NOT EXISTS idx_schedules_due ON schedules(status, next_fire_at);
+
+		-- UNIQUE(schedule_id, occurrence_at) is the no-double-fire guard: a
+		-- backward clock jump (or a restart re-encountering an old instant)
+		-- can never materialize the same occurrence twice.
+		CREATE TABLE IF NOT EXISTS occurrences (
+			id            INTEGER PRIMARY KEY AUTOINCREMENT,
+			schedule_id   INTEGER NOT NULL,
+			occurrence_at TEXT NOT NULL,
+			state         TEXT NOT NULL DEFAULT 'pending',
+			fired_at      TEXT,
+			reminder_id   INTEGER NOT NULL DEFAULT 0,
+			skip_reason   TEXT NOT NULL DEFAULT '',
+			UNIQUE(schedule_id, occurrence_at)
+		);
+		CREATE INDEX IF NOT EXISTS idx_occurrences_schedule ON occurrences(schedule_id, occurrence_at);
 		`)
 	if err != nil {
 		return err

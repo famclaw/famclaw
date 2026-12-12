@@ -20,6 +20,10 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	// Embedded IANA tz database: the scratch-based Docker image ships no
+	// /usr/share/zoneinfo, so time.LoadLocation must resolve IANA zones from
+	// inside the binary or IANA-timezone schedules die with bad_timezone.
+	_ "time/tzdata"
 
 	"github.com/elastic/go-seccomp-bpf"
 	landlock "github.com/landlock-lsm/go-landlock/landlock"
@@ -293,10 +297,111 @@ func initMCPPool(ctx context.Context, cfg *config.Config, sandboxRoot, cfgPath s
 		tools := pool.ListTools()
 		log.Printf("MCP: %d servers configured, %d tools available", len(cfg.Skills.MCPServers), len(tools))
 
+		// Startup health check: a started process is not proof of a
+		// responding server. Probe each started server with a protocol
+		// round trip and log, per server, whether it is actually answering.
+		checkMCPResponsiveness(ctx, pool)
+
 		// Tool-count regression alert: compare failed-server set to last boot.
 		checkMCPBootRegression(pool, cfg, cfgPath)
 	}
 	return pool, skippedMCPs, nil
+}
+
+// mcpProbeTimeout bounds a single startup responsiveness probe.
+const mcpProbeTimeout = 5 * time.Second
+
+// mcpProbeRetryDelay is the pause before one retry pass for servers that did
+// not answer the first probe. A slow-starting server (credential exchange,
+// cold init) can miss a single probe window and become healthy moments later;
+// the retry keeps transient slowness from producing ERROR alerts, so ERROR
+// means the server failed two consecutive probe passes.
+const mcpProbeRetryDelay = 2 * time.Second
+
+// mcpProber is the pool surface checkMCPResponsivenessDelay consumes.
+// *mcp.Pool satisfies it; tests inject a fake.
+type mcpProber interface {
+	ServerStates() []mcp.ServerState
+	HealthCheck(ctx context.Context, timeout time.Duration) map[string]mcp.Liveness
+}
+
+// checkMCPResponsiveness probes every started MCP server for actual
+// responsiveness at boot. Lifecycle state says a transport is attached; this
+// says whether the server answers. Servers that are configured but not
+// answering are logged as ERROR so an operator does not read "started" as
+// "tools work". Never fatal: a non-responding server degrades that server
+// only.
+func checkMCPResponsiveness(ctx context.Context, pool *mcp.Pool) {
+	checkMCPResponsivenessDelay(ctx, pool, mcpProbeRetryDelay)
+}
+
+func checkMCPResponsivenessDelay(ctx context.Context, pool mcpProber, retryDelay time.Duration) {
+	if ctx.Err() != nil {
+		log.Printf("[mcp-health] skipping startup responsiveness check: boot context already cancelled")
+		return
+	}
+	states := pool.ServerStates()
+	started := make(map[string]bool)
+	for _, st := range states {
+		if st.Status == mcp.StatusStarted {
+			started[st.Name] = true
+		}
+	}
+	if len(started) == 0 {
+		return
+	}
+	liveness := pool.HealthCheck(ctx, mcpProbeTimeout)
+	if anyNonResponding(liveness) {
+		select {
+		case <-time.After(retryDelay):
+			second := pool.HealthCheck(ctx, mcpProbeTimeout)
+			// Merge only first-pass failures: a retry must never downgrade a
+			// truthful success into an ERROR, and a server omitted from the
+			// second pass keeps its first-pass result.
+			for name, first := range liveness {
+				if first.Responding {
+					continue
+				}
+				if s, ok := second[name]; ok {
+					liveness[name] = s
+				}
+			}
+		case <-ctx.Done():
+		}
+	}
+	for _, name := range sortedServerNames(started) {
+		live, ok := liveness[name]
+		switch {
+		case !ok:
+			log.Printf("ERROR [mcp-health] server %q reports started but has no transport", name)
+		case live.Responding:
+			log.Printf("[mcp-health] server %q responding (%d tools)", name, live.Tools)
+		case ctx.Err() != nil:
+			log.Printf("[mcp-health] server %q probe interrupted by shutdown: %s", name, live.Err)
+		default:
+			log.Printf("ERROR [mcp-health] server %q is running but NOT responding: %s. Its tools remain registered and calls to them will fail until the server answers again.", name, live.Err)
+		}
+	}
+}
+
+// anyNonResponding reports whether any probed server failed to answer.
+func anyNonResponding(liveness map[string]mcp.Liveness) bool {
+	for _, l := range liveness {
+		if !l.Responding {
+			return true
+		}
+	}
+	return false
+}
+
+// sortedServerNames returns the set's members in sorted order.
+func sortedServerNames(set map[string]bool) []string {
+	names := make([]string, 0, len(set))
+	for name := range set {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
 }
 
 // mcpBootState is the persisted "last good" MCP boot state used for
@@ -315,11 +420,19 @@ func mcpBootStatePath(cfgPath string) string {
 // checkMCPBootRegression compares the current set of failed MCP servers
 // against the last persisted boot state. If the failure count increased,
 // it logs an ERROR with a clear operator-facing message.
+//
+// The persisted set tracks transport-lifecycle failures only: servers whose
+// process or transport could not start. Servers that start but do not answer
+// are reported per boot by checkMCPResponsiveness and are deliberately not
+// persisted here. Responsiveness is a point-in-time observation; folding it
+// into the cross-boot baseline would conflate two failure modes and make the
+// regression alert (which points at commands, PATH, and env declarations)
+// misleading for a hung server.
 func checkMCPBootRegression(pool *mcp.Pool, cfg *config.Config, cfgPath string) {
 	states := pool.ServerStates()
 	failed := make([]string, 0, len(states))
 	for _, s := range states {
-		if s.Status == "failed" {
+		if s.Status == mcp.StatusFailed {
 			failed = append(failed, s.Name)
 		}
 	}
@@ -694,12 +807,13 @@ func main() {
 		BlockOnFail:  cfg.SecCheck.BlockOnFail,
 		Paranoia:     cfg.SecCheck.Paranoia,
 	}, cfg.Skills.RoleEnablement).WithReporter(db)
-	var enabledSkills []*skillbridge.Skill
-	// Fallback to global enabled skills (no user context at startup).
+	// Boot-time log of globally enabled skills. The prompt inventory is NOT
+	// snapshotted here: chat wiring resolves it fresh per message via
+	// reg.ResolverFor so runtime install/enable/disable is reflected without
+	// a restart (FAC-42).
 	if skills, err := reg.List(); err == nil {
 		for _, sk := range skills {
 			if reg.IsEnabled(sk.Name) {
-				enabledSkills = append(enabledSkills, sk)
 				log.Printf("Skill: %s v%s", sk.Name, sk.Version)
 			}
 		}
@@ -787,6 +901,11 @@ func main() {
 	// (parents can set reminders for any family member; children for themselves).
 	builtinTools = append(builtinTools, reminder.Tool())
 	registered = append(registered, "add_reminder")
+
+	// Recurring reminder tool — same policy surface as add_reminder; the
+	// scheduler claims and fires occurrences through the schedule store.
+	builtinTools = append(builtinTools, reminder.RecurringTool())
+	registered = append(registered, "add_recurring_reminder")
 
 	// Phase 4 — user memory tools (remember/recall/forget) available to all roles.
 	builtinTools = append(builtinTools,
@@ -906,10 +1025,12 @@ func main() {
 		}
 		a, err := agent.NewAgent(user, cfg, llmClient, evaluator, clf, db, agent.AgentDeps{
 			Pool: mcpPool,
-			// Honor role-specific installed-skill visibility: hand the agent
-			// only the skills permitted for this user's role so restricted
-			// skills are never surfaced to roles that should not see them.
-			Skills:             reg.VisibleForRole(user.Role, enabledSkills),
+			// Honor role-specific installed-skill visibility: resolve the
+			// inventory fresh per message, limited to the skills permitted
+			// for this user's role, so runtime install/enable/disable is
+			// reflected without a restart and restricted skills are never
+			// surfaced to roles that should not see them.
+			Skills:             reg.ResolverFor(user.Role),
 			Quarantine:         quarantine,
 			Scanner:            hbScanner,
 			Scheduler:          agentScheduler,
@@ -945,7 +1066,7 @@ func main() {
 		log.Printf("Gateway: Telegram enabled")
 	}
 	if cfg.Gateways.Discord.Enabled && cfg.Gateways.Discord.Token != "" {
-		gateways = append(gateways, discord.NewWithSandbox(cfg.Gateways.Discord.Token, sandboxRoot))
+		gateways = append(gateways, discord.NewWithSandbox(cfg.Gateways.Discord.Token, sandboxRoot, cfg.Tools.SandboxScope))
 		log.Printf("Gateway: Discord enabled")
 	}
 	stopGateways := func() {}
@@ -980,6 +1101,10 @@ func main() {
 	// another gateway, they get a notice there (e.g. a dead Discord
 	// channel goes out over Telegram).
 	reminderScheduler.SetUndeliveredStore(db)
+	// Recurring schedules: the same scheduler tick claims due occurrences and
+	// materializes their reminders through the hardened one-shot pipeline
+	// (design P1-C/D7). No-op until a schedule exists.
+	reminderScheduler.SetRecurrenceStore(db)
 	if len(senderRegistry) > 0 {
 		reminderScheduler.SetFallback(&reminderFallback{db: db, senders: senderRegistry})
 	}
@@ -1035,7 +1160,7 @@ func main() {
 	}
 
 	// Web server
-	srv := web.NewServer(gwCtx, cfg, *cfgPath, db, sessions, vault, identStore, evaluator, clf, notifier, enabledSkills, reg, mcpPool)
+	srv := web.NewServer(gwCtx, cfg, *cfgPath, db, sessions, vault, identStore, evaluator, clf, notifier, reg, mcpPool)
 	srv.SetMCPScanner(hbScanner)
 	srv.SetVaultMismatch(vaultMismatch)
 	srv.SetMCPSkipped(skippedMCPs)
