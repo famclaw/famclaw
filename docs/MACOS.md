@@ -93,3 +93,70 @@ If it still dies, probe per the exit-137 section of
 
 `make install-launchd` installs a launchd agent from a source checkout (see
 the Makefile); `scripts/update.sh` finds and restarts it on upgrades.
+
+The updater supports two launchd domains: a **system LaunchDaemon**
+(`/Library/LaunchDaemons/com.famclaw.famclaw.plist`, what headless installs
+use — service control there needs `sudo`) and a **per-user LaunchAgent**
+(`~/Library/LaunchAgents/…`, needs an active console login session). It
+detects which one owns the label from the plist location instead of
+assuming the user agent; over plain SSH on a headless Mac the `gui/<uid>`
+domain is inaccessible and `bootstrap` fails with error 125.
+
+## Dry-running an update before touching the live service
+
+Run these in order; steps 1–3 change nothing on the machine.
+
+1. **Regression tests** (no network, no root, no service contact):
+
+   ```sh
+   ./scripts/test-update-sh.sh
+   ```
+
+   Covers both historical defects: the BSD `sha256sum` checksum gate
+   (falls back to `shasum -a 256 -c`) and launchd domain detection
+   (system daemon vs. user agent, error-125 propagation, missing-plist
+   guidance).
+
+2. **Checksum gate only** — fetch the latest artifact and verify it the way
+   the updater does, including a tampered-hash negative case:
+
+   ```sh
+   TMP=$(mktemp -d)
+   curl -fsSL https://github.com/famclaw/famclaw/releases/latest/download/famclaw-darwin-arm64.tar.xz -o "$TMP/artifact.tar.xz"
+   curl -fsSL https://github.com/famclaw/famclaw/releases/latest/download/checksums.txt -o "$TMP/checksums.txt"
+   ( cd "$TMP" && awk -v f=famclaw-darwin-arm64.tar.xz '$NF == f' checksums.txt | shasum -a 256 -c )   # expect: OK
+   ( cd "$TMP" && awk -v f=famclaw-darwin-arm64.tar.xz '$NF == f' checksums.txt | sed 's/^[0-9a-fA-F]\{8\}/00000000/' | shasum -a 256 -c )   # expect: FAILED
+   rm -rf "$TMP"
+   ```
+
+   Use `sha256sum -c` instead of `shasum` only if `sha256sum --version`
+   reports coreutils (GNU/uutils); macOS's BSD `/sbin/sha256sum` rejects `-c`.
+
+3. **Read-only domain inspection** — confirm which domain owns the service
+   before running the updater:
+
+   ```sh
+   ls -l /Library/LaunchDaemons/com.famclaw.famclaw.plist ~/Library/LaunchAgents/com.famclaw.famclaw.plist 2>&1
+   sudo launchctl print system/com.famclaw.famclaw 2>&1 | head -5
+   launchctl print "gui/$(id -u)/com.famclaw.famclaw" 2>&1 | head -5
+   ```
+
+   A `Could not find service` from the gui domain over SSH on a headless Mac
+   is expected — that is exactly the error-125 trap the updater now avoids.
+
+4. **Full dry run (operator discretion — this restarts the service)** — point
+   the updater at a scratch binary copy so the live install is untouched,
+   with a short startup timeout:
+
+   ```sh
+   mkdir -p "$HOME/.famclaw-dryrun"
+   cp /usr/local/bin/famclaw "$HOME/.famclaw-dryrun/famclaw"   # or: sudo cp ...
+   FAMCLAW_BIN="$HOME/.famclaw-dryrun/famclaw" TIMEOUT=10 ./scripts/update.sh
+   "$HOME/.famclaw-dryrun/famclaw" --version
+   ```
+
+   Note: the launchd restart step still targets the real service label (the
+   plist's `ProgramArguments` path is whatever was installed), so run this
+   when a brief service restart is acceptable. If the start fails, the
+   updater prints an actionable restart hint and exits 1 instead of
+   aborting silently.

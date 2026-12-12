@@ -58,7 +58,7 @@ func TestApprovalSurvivesChatDisconnect(t *testing.T) {
 		return nil
 	})
 	lifetime, cancel := context.WithCancel(context.Background())
-	s := NewServer(lifetime, cfg, "", db, sessions, nil, ids, ev, classifier.New(), notifier, nil, nil, nil)
+	s := NewServer(lifetime, cfg, "", db, sessions, nil, ids, ev, classifier.New(), notifier, nil, nil)
 	t.Cleanup(func() {
 		cancel()
 		waitApprovalCleanup(t, s)
@@ -151,7 +151,7 @@ func TestApprovalServerShutdown(t *testing.T) {
 		lifetime, cancel := context.WithCancel(context.Background())
 		t.Cleanup(cancel)
 		cfg := &config.Config{Users: []config.UserConfig{{Name: "emma", Role: "child"}}}
-		s := NewServer(lifetime, cfg, "", db, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+		s := NewServer(lifetime, cfg, "", db, nil, nil, nil, nil, nil, nil, nil, nil)
 		t.Cleanup(func() { cancel(); _ = held.Close(); waitApprovalCleanup(t, s) })
 		s.runApprovalInBackground(&cfg.Users[0], "social_media", "question", nil)
 		deadline := time.Now().Add(3 * time.Second)
@@ -206,7 +206,7 @@ func TestApprovalServerShutdown(t *testing.T) {
 		})
 		lifetime, cancel := context.WithCancel(context.Background())
 		t.Cleanup(cancel)
-		s := NewServer(lifetime, cfg, "", db, nil, nil, ids, nil, nil, notifier, nil, nil, nil)
+		s := NewServer(lifetime, cfg, "", db, nil, nil, ids, nil, nil, notifier, nil, nil)
 		t.Cleanup(func() { cancel(); waitApprovalCleanup(t, s) })
 		s.runApprovalInBackground(&cfg.Users[1], "social_media", "question", nil)
 		select {

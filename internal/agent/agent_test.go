@@ -26,7 +26,6 @@ import (
 	"github.com/famclaw/famclaw/internal/gateway"
 	"github.com/famclaw/famclaw/internal/llm"
 	"github.com/famclaw/famclaw/internal/policy"
-	"github.com/famclaw/famclaw/internal/skillbridge"
 	"github.com/famclaw/famclaw/internal/store"
 	"github.com/famclaw/famclaw/internal/subagent"
 	"github.com/famclaw/famclaw/internal/usermemory"
@@ -2059,11 +2058,11 @@ func TestBuildMessagesContextWindow(t *testing.T) {
 	}
 	// Create an agent with minimal dependencies.
 	agent := &Agent{
-		cfg:          cfg,
-		user:         user,
-		skills:       []*skillbridge.Skill{}, // empty
-		builtinTools: []agentcore.Tool{},     // empty
-		evaluator:    nil,                    // nil to avoid nil pointer in skillbridge calls
+		cfg:           cfg,
+		user:          user,
+		skillResolver: nil,                // no skills
+		builtinTools:  []agentcore.Tool{}, // empty
+		evaluator:     nil,                // nil to avoid nil pointer in skillbridge calls
 		// Other fields are not used in buildMessages.
 	}
 

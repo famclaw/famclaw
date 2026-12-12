@@ -315,7 +315,7 @@ func dispatchSubagentTool(
 		out, err := deps.BuiltinHandler(ctx, name, tc.Function.Arguments)
 		duration := time.Since(start)
 		if err != nil {
-			log.Printf("[subagent] builtin tool reported an error (%s)", duration)
+			log.Printf("[subagent] builtin tool %s reported an error (%s)", name, duration)
 			return agentcore.ToolErrorDisplayWithCause(name, deps.BuiltinReadOnly[name], out, err), true, false
 		}
 		log.Printf("[subagent] tool_ok: %s (%s)", name, duration)
@@ -329,7 +329,7 @@ func dispatchSubagentTool(
 		result, err := deps.Pool.CallTool(ctx, name, tc.Function.Arguments)
 		duration := time.Since(start)
 		if err != nil || result == nil {
-			log.Printf("[subagent] tool outcome uncertain (%s)", duration)
+			log.Printf("[subagent] tool %s outcome uncertain (%s)", name, duration)
 			cause := ""
 			if err != nil {
 				cause = agentcore.MCPUncertainCauseSuffix(err)
@@ -340,7 +340,7 @@ func dispatchSubagentTool(
 			return fmt.Sprintf("Tool %q outcome uncertain; some changes may have occurred. Verify before trying again.%s", name, cause), true, false
 		}
 		if result.IsError {
-			log.Printf("[subagent] tool reported an error (%s)", duration)
+			log.Printf("[subagent] tool %s reported an error (%s)", name, duration)
 			// This branch dispatched an MCP tool, so only its own metadata applies.
 			return agentcore.ToolErrorDisplay(name, mcpReadOnly[name], ""), true, false
 		}

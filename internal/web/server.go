@@ -53,8 +53,7 @@ type Server struct {
 	evaluator     *policy.Evaluator
 	clf           *classifier.Classifier
 	notifier      *notify.MultiNotifier
-	skills        []*skillbridge.Skill  // injected into agent system prompt
-	skillRegistry *skillbridge.Registry // backs POST /api/skills/install + /remove
+	skillRegistry *skillbridge.Registry // backs POST /api/skills/install + /remove; ResolverFor feeds the agent prompt
 	pool          *mcp.Pool             // MCP tool pool for agent tool calls
 	mcpScanner    skillbridge.Scanner
 	familyState   *familystate.Store // Phase 3.3 — nil disables /api/family-state/*
@@ -148,7 +147,7 @@ func (s *Server) ReloadConfig(newCfg *config.Config) error {
 // NewServer creates a web server whose approval work is cancelled with lifetimeCtx.
 func NewServer(lifetimeCtx context.Context, cfg *config.Config, cfgPath string, db *store.DB, sessions *store.SessionStore, vault *credstore.Vault,
 	identStore *identity.Store, evaluator *policy.Evaluator, clf *classifier.Classifier, notifier *notify.MultiNotifier,
-	skills []*skillbridge.Skill, skillRegistry *skillbridge.Registry, pool *mcp.Pool) *Server {
+	skillRegistry *skillbridge.Registry, pool *mcp.Pool) *Server {
 	var fs *familystate.Store
 	if db != nil {
 		fs = familystate.NewStore(db)
@@ -165,7 +164,6 @@ func NewServer(lifetimeCtx context.Context, cfg *config.Config, cfgPath string, 
 		clf:           clf,
 		notifier:      notifier,
 		pool:          pool,
-		skills:        skills,
 		skillRegistry: skillRegistry,
 		familyState:   fs,
 		clients:       make(map[*websocket.Conn]*wsClient),
@@ -633,7 +631,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		llmClient = llm.NewClient(ep.BaseURL, ep.Model, ep.APIKey).WithTimeout(ep.Timeout).WithReasoningCache(s.reasoningCache)
 	}
 	a, err := agent.NewAgent(adjustedUser, s.cfg, llmClient, s.evaluator, s.clf, s.db, agent.AgentDeps{
-		Skills:                  s.skillRegistry.VisibleForRole(adjustedUser.Role, s.skills),
+		Skills:                  s.skillRegistry.ResolverFor(adjustedUser.Role),
 		Pool:                    s.pool,
 		MsgContext:              gateway.MsgContext{Gateway: "web", ExternalID: adjustedUser.Name, ConvID: convID},
 		ReasoningCache:          s.reasoningCache,
@@ -689,7 +687,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			// (resolveUserRole is the single source of truth), so all
 			// fields are preserved.
 			a, err = agent.NewAgent(current, s.cfg, llmClient, s.evaluator, s.clf, s.db, agent.AgentDeps{
-				Skills:                  s.skillRegistry.VisibleForRole(current.Role, s.skills),
+				Skills:                  s.skillRegistry.ResolverFor(current.Role),
 				Pool:                    s.pool,
 				MsgContext:              gateway.MsgContext{Gateway: "web", ExternalID: current.Name, ConvID: nextConvID},
 				ReasoningCache:          s.reasoningCache,

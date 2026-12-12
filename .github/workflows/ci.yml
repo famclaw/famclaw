@@ -75,8 +75,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends shellcheck
-          shellcheck -x scripts/install-rpi.sh scripts/test-install-rpi.sh scripts/install-macos-dev.sh .github/scripts/check-private-details.sh .github/scripts/test-check-private-details.sh
+          shellcheck -x scripts/install-rpi.sh scripts/test-install-rpi.sh scripts/install-macos-dev.sh scripts/update.sh scripts/test-update-sh.sh .github/scripts/check-private-details.sh .github/scripts/test-check-private-details.sh
           ./scripts/test-install-rpi.sh
+          ./scripts/test-update-sh.sh
           .github/scripts/test-check-private-details.sh
 
       - name: SD image builder regression tests

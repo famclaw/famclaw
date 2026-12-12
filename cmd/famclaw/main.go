@@ -776,12 +776,13 @@ func main() {
 		BlockOnFail:  cfg.SecCheck.BlockOnFail,
 		Paranoia:     cfg.SecCheck.Paranoia,
 	}, cfg.Skills.RoleEnablement).WithReporter(db)
-	var enabledSkills []*skillbridge.Skill
-	// Fallback to global enabled skills (no user context at startup).
+	// Boot-time log of globally enabled skills. The prompt inventory is NOT
+	// snapshotted here: chat wiring resolves it fresh per message via
+	// reg.ResolverFor so runtime install/enable/disable is reflected without
+	// a restart (FAC-42).
 	if skills, err := reg.List(); err == nil {
 		for _, sk := range skills {
 			if reg.IsEnabled(sk.Name) {
-				enabledSkills = append(enabledSkills, sk)
 				log.Printf("Skill: %s v%s", sk.Name, sk.Version)
 			}
 		}
@@ -993,10 +994,12 @@ func main() {
 		}
 		a, err := agent.NewAgent(user, cfg, llmClient, evaluator, clf, db, agent.AgentDeps{
 			Pool: mcpPool,
-			// Honor role-specific installed-skill visibility: hand the agent
-			// only the skills permitted for this user's role so restricted
-			// skills are never surfaced to roles that should not see them.
-			Skills:             reg.VisibleForRole(user.Role, enabledSkills),
+			// Honor role-specific installed-skill visibility: resolve the
+			// inventory fresh per message, limited to the skills permitted
+			// for this user's role, so runtime install/enable/disable is
+			// reflected without a restart and restricted skills are never
+			// surfaced to roles that should not see them.
+			Skills:             reg.ResolverFor(user.Role),
 			Quarantine:         quarantine,
 			Scanner:            hbScanner,
 			Scheduler:          agentScheduler,
@@ -1031,7 +1034,7 @@ func main() {
 		log.Printf("Gateway: Telegram enabled")
 	}
 	if cfg.Gateways.Discord.Enabled && cfg.Gateways.Discord.Token != "" {
-		gateways = append(gateways, discord.NewWithSandbox(cfg.Gateways.Discord.Token, sandboxRoot))
+		gateways = append(gateways, discord.NewWithSandbox(cfg.Gateways.Discord.Token, sandboxRoot, cfg.Tools.SandboxScope))
 		log.Printf("Gateway: Discord enabled")
 	}
 	stopGateways := func() {}
@@ -1125,7 +1128,7 @@ func main() {
 	}
 
 	// Web server
-	srv := web.NewServer(gwCtx, cfg, *cfgPath, db, sessions, vault, identStore, evaluator, clf, notifier, enabledSkills, reg, mcpPool)
+	srv := web.NewServer(gwCtx, cfg, *cfgPath, db, sessions, vault, identStore, evaluator, clf, notifier, reg, mcpPool)
 	srv.SetMCPScanner(hbScanner)
 	srv.SetVaultMismatch(vaultMismatch)
 	srv.SetMCPSkipped(skippedMCPs)
