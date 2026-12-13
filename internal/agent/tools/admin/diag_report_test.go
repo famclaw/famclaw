@@ -22,7 +22,9 @@ func newWiredDiag(t *testing.T, logLines int, calls []error) *diag.Service {
 	}
 	ring := diag.NewLogRing(0)
 	for i := 0; i < logLines; i++ {
-		ring.Write([]byte("line one\n"))
+		if _, err := ring.Write([]byte("line one\n")); err != nil {
+			t.Fatalf("writing test log line: %v", err)
+		}
 	}
 	return diag.NewService(tr, ring, func() []diag.ServerSnapshot {
 		return []diag.ServerSnapshot{{Name: "cal", Transport: "stdio", Status: "started", Tools: 4}}
@@ -67,8 +69,12 @@ func TestHandleDiagReport_WiredRendersReport(t *testing.T) {
 func TestHandleDiagReport_NeverRendersLogLines(t *testing.T) {
 	const canary = "CANARY-LOG-LINE api_key=sk-test-CANARY-NOT-A-REAL-VALUE"
 	ring := diag.NewLogRing(0)
-	ring.Write([]byte(canary + "\n"))
-	ring.Write([]byte("line one\n"))
+	if _, err := ring.Write([]byte(canary + "\n")); err != nil {
+		t.Fatalf("writing canary log line: %v", err)
+	}
+	if _, err := ring.Write([]byte("line one\n")); err != nil {
+		t.Fatalf("writing test log line: %v", err)
+	}
 	svc := diag.NewService(nil, ring, func() []diag.ServerSnapshot {
 		return []diag.ServerSnapshot{{Name: "cal", Transport: "stdio", Status: "started", Tools: 4}}
 	}, nil)
@@ -158,7 +164,10 @@ func TestHandleDiagReport_SecretShapedCanariesNeverReachChat(t *testing.T) {
 			name: "captured log line",
 			svc: func() *diag.Service {
 				ring := diag.NewLogRing(0)
-				ring.Write([]byte(fmt.Sprintf("auth failed for api_key=%s\n", canary)))
+				// Setup-only write; LogRing never fails, but satisfy errcheck.
+				if _, err := ring.Write([]byte(fmt.Sprintf("auth failed for api_key=%s\n", canary))); err != nil {
+					panic(fmt.Sprintf("writing canary log line: %v", err))
+				}
 				return diag.NewService(nil, ring, nil, func() time.Time { return base })
 			},
 			want: []string{"Self-diagnostics report"},
