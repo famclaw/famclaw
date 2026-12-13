@@ -64,8 +64,16 @@ func (p *Pool) SetCallTracer(t CallTracer) {
 
 // traceCall forwards one call outcome to the tracer, if installed.
 // Tracing must never affect the call path: any panic-free nil check is
-// all this does.
-func (p *Pool) traceCall(server, tool string, d time.Duration, err error) {
+// all this does. Outcomes caused by the CALLER's own context (turn abort,
+// client disconnect, per-turn deadline) are not MCP-server failures: they
+// are not traced, so a healthy server never accumulates a false
+// consecutive-failure run. Genuine server errors under a live caller
+// context are traced as usual.
+func (p *Pool) traceCall(ctx context.Context, server, tool string, d time.Duration, err error) {
+	if err != nil && ctx != nil && ctx.Err() != nil &&
+		(errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+		return
+	}
 	p.mu.RLock()
 	t := p.callTracer
 	p.mu.RUnlock()
@@ -1013,7 +1021,7 @@ func (p *Pool) callManagedWithLifecycle(ctx context.Context, name string, args m
 	if !c.started() {
 		startT := time.Now()
 		if err := c.start(callCtx, false); err != nil {
-			p.traceCall(mc.name, name, time.Since(startT), err)
+			p.traceCall(ctx, mc.name, name, time.Since(startT), err)
 			return nil, fmt.Errorf("starting MCP server %q for tool %q: %w", mc.name, name, err)
 		}
 		mc.stateMu.Lock()
@@ -1026,7 +1034,7 @@ func (p *Pool) callManagedWithLifecycle(ctx context.Context, name string, args m
 	startPending = false
 	callStart := time.Now()
 	result, err := c.CallTool(callCtx, name, args)
-	p.traceCall(mc.name, name, time.Since(callStart), err)
+	p.traceCall(ctx, mc.name, name, time.Since(callStart), err)
 	if err == nil {
 		return result, nil
 	}
