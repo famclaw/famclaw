@@ -101,6 +101,15 @@ func TestHandleDiagReport_FailureCarriesExplanation(t *testing.T) {
 	if !strings.Contains(out, diag.PlainExplanation(diag.ClassUnknown)) {
 		t.Errorf("report should carry the plain-language explanation:\n%s", out)
 	}
+	// Regression for the exfiltration-posture finding: the raw error text
+	// (here "boom") is arbitrary MCP server output that has only seen
+	// pattern-based redaction, so it must not ship in the LLM-bound chat
+	// result. Only the internal error class and its plain-language
+	// explanation may render; raw detail stays on the session-gated web
+	// surface.
+	if strings.Contains(out, "boom") {
+		t.Errorf("chat report leaked raw MCP error text to the LLM-bound result:\n%s", out)
+	}
 }
 
 func TestHandleDiagReport_CallLimitClamped(t *testing.T) {

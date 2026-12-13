@@ -734,9 +734,12 @@ func main() {
 	// Self-diagnostics: capture log output into a bounded in-memory ring
 	// (stderr unchanged via MultiWriter), trace every MCP tool call, and
 	// serve a redacted snapshot via /api/diagnostics and the parent-only
-	// builtin__diag_report tool. Secret-like shapes are redacted at read
-	// time; the chat tool never renders captured log lines at all (a chat
-	// result goes to the configured LLM provider), keeping log text on the
+	// builtin__diag_report tool. The chat tool ships only internally
+	// generated text (health counts, error classes, plain-language
+	// explanations): arbitrary content — captured log lines and raw MCP
+	// error details — never takes the chat path, because a chat result is
+	// sent to the configured LLM provider and pattern-based redaction
+	// cannot guarantee safety for unrecognized shapes. Those stay on the
 	// session-gated web surface only.
 	diagLogs := diag.NewLogRing(0)
 	log.SetOutput(io.MultiWriter(os.Stderr, diagLogs))
