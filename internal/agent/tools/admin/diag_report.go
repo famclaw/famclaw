@@ -12,38 +12,33 @@ import (
 
 const toolNameDiagReport = "builtin__diag_report"
 
-// maxDiagLogLines / maxDiagCalls / maxDiagLogBytes bound what a
-// chat-invoked report may return, so a huge log excerpt cannot blow up
-// the model context. maxDiagLogBytes caps the TOTAL rendered excerpt:
-// the per-line cap in diag.LogRing bounds one record, but 100 lines ×
-// ~2KB could still be ~200KB (~50k tokens) in a single tool result.
-const (
-	maxDiagLogLines = 100
-	maxDiagCalls    = 50
-	maxDiagLogBytes = 32 * 1024
-)
+// maxDiagCalls bounds how many recent MCP call traces a chat-invoked
+// report may return, so a huge trace excerpt cannot blow up the model
+// context. Captured log lines are deliberately NOT part of the chat
+// report: the tool result is sent to the configured LLM provider, and
+// diag.Redact is pattern-based (unrecognized secret shapes can pass
+// through), so log text must not take the chat path at all. Logs remain
+// available on the session-gated /api/diagnostics JSON and dashboard.
+const maxDiagCalls = 50
 
 // DiagReportDefinition returns the parent-only self-diagnostics tool:
-// tool health, recent MCP call traces, and recent application log lines,
-// all in plain language. Error details and log lines pass through
-// diag.Redact, which strips known secret shapes (URLs, emails, vendor
-// tokens, bearer/basic credentials, secret-like assignments); content
-// matching no known shape can pass through, so the report is a
-// convenience, never a guaranteed-safe channel for arbitrary text.
+// tool health and recent MCP call traces in plain language. Error details
+// pass through diag.Redact, which strips known secret shapes (URLs,
+// emails, vendor tokens, bearer/basic credentials, secret-like
+// assignments); content matching no known shape can pass through, so the
+// report is a convenience, never a guaranteed-safe channel for arbitrary
+// text. Captured application log lines are excluded from this chat tool
+// for that reason and are only served to the authenticated local web UI.
 func DiagReportDefinition() agentcore.Tool {
 	return agentcore.Tool{
 		Name: toolNameDiagReport,
-		Description: "Show self-diagnostics: MCP tool health per server (status, call success/failure counts), " +
-			"recent MCP call traces, and recent application log lines. Failures come with a plain-language " +
-			"explanation. Use this when something seems broken, a tool keeps failing, or you are asked " +
-			"to inspect logs or check whether an integration is healthy.",
+		Description: "Show self-diagnostics: MCP tool health per server (status, call success/failure counts) " +
+			"and recent MCP call traces. Failures come with a plain-language explanation. Use this when " +
+			"something seems broken or a tool keeps failing or you are asked to check whether an " +
+			"integration is healthy. Recent application log lines are shown on the local dashboard, not here.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"log_lines": map[string]any{
-					"type":        "integer",
-					"description": "How many recent log lines to include (default 20, max 100).",
-				},
 				"call_limit": map[string]any{
 					"type":        "integer",
 					"description": "How many recent MCP calls to include (default 10, max 50).",
@@ -63,12 +58,13 @@ func HandleDiagReport(ctx context.Context, deps Deps, args map[string]any) (stri
 		fmt.Fprintf(os.Stderr, "[admin] audit log failed: %v\n", err)
 	}
 	if deps.Diag == nil {
-		return "Diagnostics are not wired on this instance — no health, trace, or log data is available.", nil
+		return "Diagnostics are not wired on this instance — no health or trace data is available.", nil
 	}
 
-	logLines := clampIntArg(args, "log_lines", 20, maxDiagLogLines)
 	callLimit := clampIntArg(args, "call_limit", 10, maxDiagCalls)
-	rep := deps.Diag.Report(logLines, callLimit)
+	// The service still fills RecentLogs (the web endpoint uses them);
+	// the chat path deliberately never renders them.
+	rep := deps.Diag.Report(0, callLimit)
 
 	var b strings.Builder
 	b.WriteString("Self-diagnostics report\n")
@@ -113,23 +109,7 @@ func HandleDiagReport(ctx context.Context, deps Deps, args map[string]any) (stri
 		}
 	}
 
-	b.WriteString(fmt.Sprintf("\nRecent log lines (newest %d, redacted):\n", logLines))
-	if len(rep.RecentLogs) == 0 {
-		b.WriteString("  (no log lines captured)\n")
-	}
-	used, included := 0, 0
-	for _, line := range rep.RecentLogs {
-		if used+len(line) > maxDiagLogBytes {
-			break
-		}
-		b.WriteString("  " + line + "\n")
-		used += len(line)
-		included++
-	}
-	if included < len(rep.RecentLogs) {
-		b.WriteString(fmt.Sprintf("  … excerpt truncated: %d of %d lines fit the %d-byte budget\n",
-			included, len(rep.RecentLogs), maxDiagLogBytes))
-	}
+	b.WriteString("\nRecent log lines are not included in this chat report; view them on the local dashboard (session-gated).\n")
 
 	return b.String(), nil
 }

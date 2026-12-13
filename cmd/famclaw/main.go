@@ -734,8 +734,10 @@ func main() {
 	// Self-diagnostics: capture log output into a bounded in-memory ring
 	// (stderr unchanged via MultiWriter), trace every MCP tool call, and
 	// serve a redacted snapshot via /api/diagnostics and the parent-only
-	// builtin__diag_report tool. All secrets are redacted at read time, so
-	// nothing raw leaves this process through the diagnostics surface.
+	// builtin__diag_report tool. Secret-like shapes are redacted at read
+	// time; the chat tool never renders captured log lines at all (a chat
+	// result goes to the configured LLM provider), keeping log text on the
+	// session-gated web surface only.
 	diagLogs := diag.NewLogRing(0)
 	log.SetOutput(io.MultiWriter(os.Stderr, diagLogs))
 	diagTracer := diag.NewTracer(0, nil)

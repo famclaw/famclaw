@@ -40,7 +40,7 @@ func TestHandleDiagReport_NilServiceSaysUnavailable(t *testing.T) {
 
 func TestHandleDiagReport_WiredRendersReport(t *testing.T) {
 	svc := newWiredDiag(t, 3, []error{nil})
-	out, err := HandleDiagReport(context.Background(), Deps{Diag: svc}, map[string]any{"log_lines": float64(2)})
+	out, err := HandleDiagReport(context.Background(), Deps{Diag: svc}, nil)
 	if err != nil {
 		t.Fatalf("HandleDiagReport: %v", err)
 	}
@@ -53,12 +53,39 @@ func TestHandleDiagReport_WiredRendersReport(t *testing.T) {
 			t.Errorf("report missing %q:\n%s", want, out)
 		}
 	}
-	if !strings.Contains(out, "line one") {
-		t.Errorf("report missing captured log lines:\n%s", out)
+}
+
+// TestHandleDiagReport_NeverRendersLogLines is the regression test for the
+// log-exfiltration finding: captured application log lines must NOT be
+// rendered into the chat-tool result, because that result is sent to the
+// configured external LLM provider. Pattern-based redaction cannot
+// guarantee safety for unrecognized shapes (PEM bodies, high-entropy ids,
+// logged transcripts), so the chat path ships no log text at all; logs
+// remain available on the session-gated /api/diagnostics JSON and the
+// dashboard. A canary line with secret-like content must never appear.
+func TestHandleDiagReport_NeverRendersLogLines(t *testing.T) {
+	const canary = "CANARY-LOG-LINE api_key=sk-test-CANARY-NOT-A-REAL-VALUE"
+	ring := diag.NewLogRing(0)
+	ring.Write([]byte(canary + "\n"))
+	ring.Write([]byte("line one\n"))
+	svc := diag.NewService(nil, ring, func() []diag.ServerSnapshot {
+		return []diag.ServerSnapshot{{Name: "cal", Transport: "stdio", Status: "started", Tools: 4}}
+	}, nil)
+
+	out, err := HandleDiagReport(context.Background(), Deps{Diag: svc}, map[string]any{
+		"log_lines": float64(100), // legacy arg must be ignored, not honored
+	})
+	if err != nil {
+		t.Fatalf("HandleDiagReport: %v", err)
 	}
-	// log_lines=2 caps the log excerpt.
-	if n := strings.Count(out, "line one"); n != 2 {
-		t.Errorf("log_lines cap not honored: got %d lines, want 2:\n%s", n, out)
+	if strings.Contains(out, "CANARY-LOG-LINE") {
+		t.Errorf("chat report leaked captured log lines to the LLM-bound result:\n%s", out)
+	}
+	if strings.Contains(out, "line one") {
+		t.Errorf("chat report leaked captured log lines to the LLM-bound result:\n%s", out)
+	}
+	if strings.Contains(out, "CANARY-NOT-A-REAL-VALUE") {
+		t.Errorf("chat report leaked log content:\n%s", out)
 	}
 }
 
@@ -76,40 +103,20 @@ func TestHandleDiagReport_FailureCarriesExplanation(t *testing.T) {
 	}
 }
 
-func TestHandleDiagReport_ArgsClamped(t *testing.T) {
-	svc := newWiredDiag(t, 200, nil)
+func TestHandleDiagReport_CallLimitClamped(t *testing.T) {
+	calls := make([]error, 0, 80)
+	for i := 0; i < 80; i++ {
+		calls = append(calls, nil)
+	}
+	svc := newWiredDiag(t, 0, calls)
 	out, err := HandleDiagReport(context.Background(), Deps{Diag: svc}, map[string]any{
-		"log_lines": float64(1000), // above maxDiagLogLines
+		"call_limit": float64(1000), // above maxDiagCalls
 	})
 	if err != nil {
 		t.Fatalf("HandleDiagReport: %v", err)
 	}
-	if n := strings.Count(out, "line one"); n != maxDiagLogLines {
-		t.Errorf("log_lines above max not clamped: got %d lines, want %d", n, maxDiagLogLines)
-	}
-}
-
-func TestHandleDiagReport_LogBytesBudget(t *testing.T) {
-	const lineLen = 1900 // under diag's per-line cap, so every line survives the ring
-	ring := diag.NewLogRing(0)
-	for i := 0; i < 40; i++ {
-		ring.Write([]byte(strings.Repeat("z", lineLen) + "\n"))
-	}
-	svc := diag.NewService(nil, ring, nil, nil)
-	out, err := HandleDiagReport(context.Background(), Deps{Diag: svc}, map[string]any{
-		"log_lines": float64(100),
-	})
-	if err != nil {
-		t.Fatalf("HandleDiagReport: %v", err)
-	}
-	// 40 × 1900 = 76000 bytes exceed the budget: only the lines that
-	// fit may render, and the excerpt must say it was truncated.
-	want := maxDiagLogBytes / lineLen
-	if got := strings.Count(out, strings.Repeat("z", lineLen)); got != want {
-		t.Errorf("rendered %d log lines, want %d within the %d-byte budget", got, want, maxDiagLogBytes)
-	}
-	if !strings.Contains(out, "truncated") {
-		t.Errorf("budget-exceeded excerpt should say so:\n%s", out)
+	if n := strings.Count(out, "— ok in"); n != maxDiagCalls {
+		t.Errorf("call_limit above max not clamped: got %d calls, want %d:\n%s", n, maxDiagCalls, out)
 	}
 }
 
@@ -123,5 +130,12 @@ func TestDiagReportDefinition_Shape(t *testing.T) {
 	}
 	if len(def.Roles) != 1 || def.Roles[0] != "parent" {
 		t.Errorf("Roles = %v, want [parent]", def.Roles)
+	}
+	props, _ := def.InputSchema["properties"].(map[string]any)
+	if _, ok := props["log_lines"]; ok {
+		t.Errorf("chat tool must not advertise log_lines: log text is never sent to the LLM provider")
+	}
+	if strings.Contains(def.Description, "inspect logs") {
+		t.Errorf("tool description must not promise log inspection via chat:\n%s", def.Description)
 	}
 }
