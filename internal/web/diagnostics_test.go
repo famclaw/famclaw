@@ -2,6 +2,7 @@ package web
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -70,6 +71,82 @@ func TestHandleDiagnostics_WiredReturnsRedactedReport(t *testing.T) {
 	}
 	if len(rep.RecentLogs) != 1 || !strings.Contains(rep.RecentLogs[0], diag.Redact("api_key=supersecret123")) {
 		t.Errorf("recent_logs = %v, want one redacted line", rep.RecentLogs)
+	}
+}
+
+// TestHandleDiagnostics_SecretShapedCanariesAreRedacted pins the
+// dashboard-side half of the exfiltration boundary: synthetic
+// secret-shaped canaries (sk-test-* allowlist shape, so
+// check-private-details.sh accepts them) planted in every
+// third-party-controlled source the service aggregates — a fake MCP
+// call error string, a server boot error, and a captured log line —
+// must come back from /api/diagnostics fully redacted. The session-gated
+// dashboard may serve redacted text; it may never serve the secret.
+func TestHandleDiagnostics_SecretShapedCanariesAreRedacted(t *testing.T) {
+	const canary = "sk-test-CANARY-NOT-A-REAL-VALUE"
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name string
+		svc  func() *diag.Service
+		// text extracts the report field that must carry the redaction
+		// marker (JSON escapes "<" as <, so decode before asserting).
+		text func(diag.Report) string
+	}{
+		{
+			name: "fake MCP call error string",
+			svc: func() *diag.Service {
+				tr := diag.NewTracer(0, func() time.Time { return base })
+				tr.RecordMCPCall("cal", "list_events", 5*time.Millisecond,
+					fmt.Errorf(`upstream 500: provider said %q; retry with api_key=%s`, canary, canary))
+				return diag.NewService(tr, nil, nil, func() time.Time { return base })
+			},
+			text: func(r diag.Report) string { return r.RecentCalls[0].ErrorDetail },
+		},
+		{
+			name: "server boot error",
+			svc: func() *diag.Service {
+				return diag.NewService(nil, nil, func() []diag.ServerSnapshot {
+					return []diag.ServerSnapshot{{
+						Name: "cal", Transport: "stdio", Status: "failed",
+						Error: "spawn rejected: unauthorized key " + canary,
+					}}
+				}, func() time.Time { return base })
+			},
+			text: func(r diag.Report) string { return r.Servers[0].LastError },
+		},
+		{
+			name: "captured log line",
+			svc: func() *diag.Service {
+				ring := diag.NewLogRing(0)
+				ring.Write([]byte(fmt.Sprintf("auth failed for api_key=%s\n", canary)))
+				return diag.NewService(nil, ring, nil, func() time.Time { return base })
+			},
+			text: func(r diag.Report) string { return r.RecentLogs[0] },
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newDiagTestServer(t)
+			s.SetDiagService(tt.svc())
+			code, body := getDiagnostics(t, s, "/api/diagnostics")
+			if code != http.StatusOK {
+				t.Fatalf("status = %d, want 200\nbody: %s", code, body)
+			}
+			if strings.Contains(body, canary) {
+				t.Errorf("dashboard body leaked a secret-shaped canary:\n%s", body)
+			}
+			var rep diag.Report
+			if err := json.Unmarshal([]byte(body), &rep); err != nil {
+				t.Fatalf("unmarshal report: %v\nbody: %s", err, body)
+			}
+			got := tt.text(rep)
+			if strings.Contains(got, canary) {
+				t.Errorf("decoded report field leaked a secret-shaped canary: %q", got)
+			}
+			if !strings.Contains(got, diag.Redact(canary)) {
+				t.Errorf("decoded report field should carry the redaction marker %q, got %q", diag.Redact(canary), got)
+			}
+		})
 	}
 }
 

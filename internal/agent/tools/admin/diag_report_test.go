@@ -3,6 +3,7 @@ package admin
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -109,6 +110,78 @@ func TestHandleDiagReport_FailureCarriesExplanation(t *testing.T) {
 	// surface.
 	if strings.Contains(out, "boom") {
 		t.Errorf("chat report leaked raw MCP error text to the LLM-bound result:\n%s", out)
+	}
+}
+
+// TestHandleDiagReport_SecretShapedCanariesNeverReachChat is the
+// table-driven regression test for the exfiltration-boundary finding:
+// the chat-tool result is sent to the configured external LLM provider
+// and diag.Redact is pattern-based, so arbitrary text that merely
+// passed redaction must never take the chat path. Synthetic
+// secret-shaped canaries (sk-test-* allowlist shape, so
+// check-private-details.sh accepts them) are planted in every
+// third-party-controlled source the service aggregates — a fake MCP
+// call error string, a server boot error, and a captured log line —
+// and none may appear in the LLM-bound result. Only internally
+// generated classes and plain-language explanations may render.
+func TestHandleDiagReport_SecretShapedCanariesNeverReachChat(t *testing.T) {
+	const canary = "sk-test-CANARY-NOT-A-REAL-VALUE"
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name string
+		svc  func() *diag.Service
+		want []string
+	}{
+		{
+			name: "fake MCP call error string",
+			svc: func() *diag.Service {
+				tr := diag.NewTracer(0, func() time.Time { return base })
+				tr.RecordMCPCall("cal", "list_events", 5*time.Millisecond,
+					fmt.Errorf(`upstream 500: provider said %q; retry with api_key=%s`, canary, canary))
+				return diag.NewService(tr, nil, nil, func() time.Time { return base })
+			},
+			want: []string{"FAILED", diag.PlainExplanation(diag.ClassUnknown)},
+		},
+		{
+			name: "server boot error",
+			svc: func() *diag.Service {
+				return diag.NewService(nil, nil, func() []diag.ServerSnapshot {
+					return []diag.ServerSnapshot{{
+						Name: "cal", Transport: "stdio", Status: "failed",
+						Error: "spawn rejected: unauthorized key " + canary,
+					}}
+				}, func() time.Time { return base })
+			},
+			want: []string{"cal", "status=failed"},
+		},
+		{
+			name: "captured log line",
+			svc: func() *diag.Service {
+				ring := diag.NewLogRing(0)
+				ring.Write([]byte(fmt.Sprintf("auth failed for api_key=%s\n", canary)))
+				return diag.NewService(nil, ring, nil, func() time.Time { return base })
+			},
+			want: []string{"Self-diagnostics report"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out, err := HandleDiagReport(context.Background(), Deps{Diag: tt.svc()}, nil)
+			if err != nil {
+				t.Fatalf("HandleDiagReport: %v", err)
+			}
+			if strings.Contains(out, canary) {
+				t.Errorf("chat report leaked a secret-shaped canary to the LLM-bound result:\n%s", out)
+			}
+			for _, w := range tt.want {
+				if !strings.Contains(out, w) {
+					t.Errorf("report missing %q:\n%s", w, out)
+				}
+			}
+			if !strings.Contains(out, "not included in this chat report") {
+				t.Errorf("report should point at the session-gated dashboard:\n%s", out)
+			}
+		})
 	}
 }
 
