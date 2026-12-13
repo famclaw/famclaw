@@ -36,12 +36,14 @@ var bearerRe = regexp.MustCompile(`(?i)\b(bearer|bot)\s+[A-Za-z0-9\-_\./+=]{8,}|
 var knownTokenRe = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9\-_]{8,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9\-]{8,}|AIza[0-9A-Za-z\-_]{20,}|ya29\.[0-9A-Za-z\-_]{10,}|(?:AKIA|ASIA|AGPA|AIDA|ANPA|ANVA)[0-9A-Z]{16}|\d{8,10}:[A-Za-z0-9_\-]{35})\b`)
 
 // urlRe matches any URL with a scheme (http(s), wss, grpc, postgres,
-// redis, mongodb, …). URLs can embed credentials (user:pass@), tokens in
-// the path (webhooks, Telegram bot API) or session ids in the query, so
-// every URL in diagnostic text is replaced wholesale. Matching on the
-// scheme generically avoids having to enumerate every credential-bearing
-// scheme; over-redaction here is acceptable.
-var urlRe = regexp.MustCompile(`\b[a-z][a-z0-9+.\-]{1,15}://[^\s"'<>\]\)]+`)
+// redis, mongodb, …), case-insensitively so mixed-case schemes like
+// "HTTPS://" or "WSS://" cannot bypass redaction. URLs can embed
+// credentials (user:pass@), tokens in the path (webhooks, Telegram bot
+// API) or session ids in the query, so every URL in diagnostic text is
+// replaced wholesale. Matching on the scheme generically avoids having to
+// enumerate every credential-bearing scheme; over-redaction here is
+// acceptable.
+var urlRe = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.\-]{1,15}://[^\s"'<>\]\)]+`)
 
 // emailRe matches email addresses in free text.
 var emailRe = regexp.MustCompile(`\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+\b`)

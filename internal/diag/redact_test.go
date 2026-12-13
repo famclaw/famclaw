@@ -87,6 +87,12 @@ func TestRedact_Table(t *testing.T) {
 			contain:    []string{redactedURL},
 		},
 		{
+			name:       "mixed-case URL schemes redacted wholesale",
+			in:         "dial HTTPS://user:pass@api.example.com/v1?token=abc and WSS://GW.internal/stream failed",
+			notContain: []string{"HTTPS://", "GW.internal", "token=abc"},
+			contain:    []string{redactedURL},
+		},
+		{
 			name:       "key=value secret",
 			in:         "upstream rejected api_key=supersecret123 value",
 			notContain: []string{"supersecret123"},
