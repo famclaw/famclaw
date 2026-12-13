@@ -202,6 +202,84 @@ func TestHandleDiagReport_CallLimitClamped(t *testing.T) {
 	}
 }
 
+// TestHandleDiagReport_UntrustedNamesAreSanitized is the regression test
+// for the untrusted-text finding: MCP tool names arrive from each
+// server's tools/list response and server names come from config, so
+// both can carry attacker-chosen content into the LLM-bound chat result.
+// Secret-shaped content embedded in a name must be redacted, and
+// overlong names must be capped, before rendering.
+func TestHandleDiagReport_UntrustedNamesAreSanitized(t *testing.T) {
+	const canary = "sk-test-CANARY-NOT-A-REAL-VALUE"
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	longTool := "echo-" + strings.Repeat("x", 200)
+	tests := []struct {
+		name         string
+		serverName   string
+		toolName     string
+		wantContains []string
+		wantAbsent   []string
+	}{
+		{
+			name:         "secret-shaped server name is redacted",
+			serverName:   "cal-" + canary,
+			toolName:     "list_events",
+			wantContains: []string{"cal-<redacted>"},
+			wantAbsent:   []string{canary},
+		},
+		{
+			name:         "secret-shaped tool name is redacted",
+			serverName:   "cal",
+			toolName:     canary,
+			wantContains: []string{"cal/<redacted>"},
+			wantAbsent:   []string{canary},
+		},
+		{
+			name:         "URL-bearing tool name is redacted",
+			serverName:   "cal",
+			toolName:     "fetch-https://user:pass@hook.example/w/abc",
+			wantContains: []string{"cal/<url>"},
+			wantAbsent:   []string{"hook.example", "user:pass", "fetch-https"},
+		},
+		{
+			name:         "overlong tool name is capped",
+			serverName:   "cal",
+			toolName:     longTool,
+			wantContains: []string{"echo-" + strings.Repeat("x", 59) + "…"},
+			wantAbsent:   []string{longTool},
+		},
+		{
+			name:         "plain names render unchanged",
+			serverName:   "cal",
+			toolName:     "list_events",
+			wantContains: []string{"cal/list_events", "cal — status=started"},
+			wantAbsent:   []string{"<redacted>", "<url>", "<email>"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tr := diag.NewTracer(0, func() time.Time { return base })
+			tr.RecordMCPCall(tt.serverName, tt.toolName, 5*time.Millisecond, nil)
+			svc := diag.NewService(tr, nil, func() []diag.ServerSnapshot {
+				return []diag.ServerSnapshot{{Name: tt.serverName, Transport: "stdio", Status: "started", Tools: 4}}
+			}, func() time.Time { return base })
+			out, err := HandleDiagReport(context.Background(), Deps{Diag: svc}, nil)
+			if err != nil {
+				t.Fatalf("HandleDiagReport: %v", err)
+			}
+			for _, want := range tt.wantContains {
+				if !strings.Contains(out, want) {
+					t.Errorf("report missing %q:\n%s", want, out)
+				}
+			}
+			for _, absent := range tt.wantAbsent {
+				if strings.Contains(out, absent) {
+					t.Errorf("chat report leaked untrusted name content %q to the LLM-bound result:\n%s", absent, out)
+				}
+			}
+		})
+	}
+}
+
 func TestDiagReportDefinition_Shape(t *testing.T) {
 	def := DiagReportDefinition()
 	if def.Name != toolNameDiagReport {
