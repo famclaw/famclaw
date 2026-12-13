@@ -12,6 +12,7 @@ import (
 
 	"github.com/famclaw/famclaw/internal/agentcore"
 	"github.com/famclaw/famclaw/internal/config"
+	"github.com/famclaw/famclaw/internal/diag"
 	"github.com/famclaw/famclaw/internal/familystate"
 	"github.com/famclaw/famclaw/internal/skillbridge"
 	"github.com/famclaw/famclaw/internal/store"
@@ -72,6 +73,11 @@ type Deps struct {
 	// the policy-owner (M) span; a nil value means the entry point is
 	// memory-only (no on-disk persistence), and persist is then skipped.
 	SharedConfig *SharedConfigManager
+
+	// Diag is the self-diagnostics service backing builtin__diag_report
+	// (MCP call traces, tool health, captured log lines). Nil disables
+	// the tool, which then reports that diagnostics are unavailable.
+	Diag *diag.Service
 }
 
 // ErrPolicyOwnerUnwired is returned by policyOwner() when
@@ -147,6 +153,7 @@ func AllReadOnlyDefinitions() []agentcore.Tool {
 		MCPListDefinition(),
 		AllowlistListDefinition(),
 		DenylistListDefinition(),
+		DiagReportDefinition(),
 	}
 }
 

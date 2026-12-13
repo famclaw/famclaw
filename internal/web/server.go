@@ -25,6 +25,7 @@ import (
 	"github.com/famclaw/famclaw/internal/classifier"
 	"github.com/famclaw/famclaw/internal/config"
 	"github.com/famclaw/famclaw/internal/credstore"
+	"github.com/famclaw/famclaw/internal/diag"
 	"github.com/famclaw/famclaw/internal/familystate"
 	"github.com/famclaw/famclaw/internal/gateway"
 	"github.com/famclaw/famclaw/internal/honeybadger"
@@ -88,6 +89,14 @@ type Server struct {
 	mcpSkipped     []string // MCP servers skipped at boot, protected by mcpSkippedMu, surfaced by /api/mcp
 	mcpSkippedMu   sync.RWMutex
 	seccheckStatus SecCheckStatus // scanner availability, surfaced by /api/health
+
+	// diag is the self-diagnostics service (MCP call traces, tool health,
+	// captured log lines) behind /api/diagnostics. Nil disables the
+	// endpoint (503), mirroring the other optional boot-time wiring. The
+	// pointer is replaced by SetDiagService and read by request handlers,
+	// so it is guarded by diagMu (mirrors vaultMismatch/vaultMu).
+	diag   *diag.Service
+	diagMu sync.RWMutex
 
 	// reasoningCache is the shared gateway reasoning auto-detect cache,
 	// attached to the web chat's LLM client (nil = heuristic only).
@@ -299,6 +308,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/api/family-state/categories", s.protect(s.handleFamilyStateCategories))
 	mux.Handle("/api/family-state/categories/", s.protect(s.handleFamilyStateCategory))
 	mux.Handle("/api/settings", s.protectParent(s.handleSettings))
+	mux.Handle("/api/diagnostics", s.protectParent(s.handleDiagnostics))
 	mux.Handle("/api/setup/test-telegram", s.conditionalProtect(s.handleTestTelegram))
 	mux.Handle("/api/setup/test-discord", s.conditionalProtect(s.handleTestDiscord))
 	mux.Handle("/api/stream", s.protect(s.handleStream))
@@ -505,6 +515,26 @@ func (s *Server) getMCPSkipped() []string {
 	return s.mcpSkipped
 }
 
+// SetDiagService installs the self-diagnostics service backing
+// /api/diagnostics. main.go calls this after constructing the service;
+// nil is valid and makes the endpoint return 503. The pointer is swapped
+// under diagMu so concurrent readers always observe a complete value
+// (mirrors mcpSkipped/mcpSkippedMu).
+func (s *Server) SetDiagService(d *diag.Service) {
+	s.diagMu.Lock()
+	s.diag = d
+	s.diagMu.Unlock()
+}
+
+// getDiag returns the current diagnostics service (nil when not wired).
+// All reads of s.diag go through this accessor so the field is never read
+// without diagMu held.
+func (s *Server) getDiag() *diag.Service {
+	s.diagMu.RLock()
+	defer s.diagMu.RUnlock()
+	return s.diag
+}
+
 // SetSecCheckStatus records the scanner availability determined at boot so
 // /api/health can report it unambiguously. main.go calls this after probing
 // the honeybadger binary, so operators can see via the health endpoint
@@ -637,6 +667,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		ReasoningCache:          s.reasoningCache,
 		OnNewSuspiciousApproval: s.notifySuspiciousApproval,
 		LifetimeCtx:             s.lifetimeCtx,
+		Diag:                    s.getDiag(),
 	})
 	if err != nil {
 		log.Printf("[ws] failed to create agent for %s: %v", userCfg.DisplayName, err)
@@ -693,6 +724,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 				ReasoningCache:          s.reasoningCache,
 				OnNewSuspiciousApproval: s.notifySuspiciousApproval,
 				LifetimeCtx:             s.lifetimeCtx,
+				Diag:                    s.getDiag(),
 			})
 			lastRole = currentRole
 			if err != nil {
@@ -1237,6 +1269,39 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"mcp":         summary,
 		"seccheck":    s.seccheckStatus,
 	})
+}
+
+// handleDiagnostics serves the self-diagnostics snapshot (tool health,
+// recent MCP call traces, recent redacted log lines) to parent sessions.
+// Route is mounted under s.protectParent; the handler never re-checks
+// auth. All content passes through diag's redaction before serialization.
+func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
+	d := s.getDiag()
+	if d == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "diagnostics unavailable"})
+		return
+	}
+	q := r.URL.Query()
+	logLines := queryInt(q.Get("logs"), 50, 200)
+	callLimit := queryInt(q.Get("calls"), 25, 100)
+	writeJSON(w, http.StatusOK, d.Report(logLines, callLimit))
+}
+
+// queryInt parses an optional positive integer query parameter, applying
+// def when absent/invalid and capping at max so a crafted URL cannot
+// request an unbounded excerpt.
+func queryInt(raw string, def, max int) int {
+	if raw == "" {
+		return def
+	}
+	var v int
+	if _, err := fmt.Sscanf(raw, "%d", &v); err != nil || v <= 0 {
+		return def
+	}
+	if v > max {
+		return max
+	}
+	return v
 }
 
 // ── Server-Sent Events for dashboard live updates ────────────────────────────
