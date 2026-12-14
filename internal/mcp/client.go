@@ -181,6 +181,14 @@ func (c *Client) start(ctx context.Context, reopen bool) error {
 			credentials[key] = value
 		}
 		for key, value := range c.cfg.Env {
+			// Defence in depth: ValidateMCPServer already rejects blocked
+			// keys in cfg.Env at registration; filter again here so a
+			// directly-constructed client can never forward them. Per-skill
+			// credentials (c.env) are filtered inside BuildAllowlist against
+			// the platform-secret list only.
+			if envKeyBlocked(key) {
+				continue
+			}
 			credentials[key] = value
 		}
 		allowlist := BuildAllowlist(credentials)
@@ -624,6 +632,16 @@ func envKeyBlocked(name string) bool {
 	return config.IsBlockedMCPEnvKey(name)
 }
 
+// credKeyBlocked reports whether name is a FamClaw/platform secret that must
+// never reach an MCP child, even when explicitly configured under
+// skills.credentials.<server>. Unlike envKeyBlocked (which also blocks any
+// *_TOKEN key from the inherited host environment), per-skill service tokens
+// configured by the operator — e.g. TRELLO_TOKEN — are that skill's own
+// credential and are allowed through.
+func credKeyBlocked(name string) bool {
+	return config.IsPlatformSecretEnvKey(name)
+}
+
 // BuildAllowlist returns an env []string for os/exec that contains only the
 // permitted variables from the current process environment, plus any
 // per-skill credential values from credKeys.  The result is sorted for
@@ -633,8 +651,14 @@ func envKeyBlocked(name string) bool {
 // same minimal environment it forwards to syscall.Exec — without the
 // launcher having to import os/env-parsing logic of its own.
 //
-// Strict secret-blocklist: see envKeyBlocked. Skills never
-// receive FAMCLAW_* tokens, *_BOT_TOKEN, *_TOKEN, LLM_API_KEY, etc.
+// Two-tier secret policy (see config.IsBlockedMCPEnvKey /
+// config.IsPlatformSecretEnvKey):
+//   - Inherited host vars: only baseAllowlist non-secret names are read, and
+//     each is re-checked with the strict blocklist, so host secrets (FAMCLAW_*,
+//     *_BOT_TOKEN, *_TOKEN, LLM_API_KEY, ...) can never leak.
+//   - credKeys: operator-configured per-skill credentials pass through unless
+//     they name a platform secret (FAMCLAW_*, *_BOT_TOKEN, GITHUB_TOKEN, ...),
+//     which stays blocked everywhere.
 func BuildAllowlist(credKeys map[string]string) []string {
 	var result []string
 	for _, n := range baseAllowlist {
@@ -650,7 +674,7 @@ func BuildAllowlist(credKeys map[string]string) []string {
 	sort.Strings(credNames)
 	for _, n := range credNames {
 		v := credKeys[n]
-		if v != "" && !envKeyBlocked(n) {
+		if v != "" && !credKeyBlocked(n) {
 			result = append(result, n+"="+v)
 		}
 	}

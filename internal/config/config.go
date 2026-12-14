@@ -595,21 +595,52 @@ func validateStdioCommand(name string, cfg MCPServerConfig) error {
 	return nil
 }
 
-var blockedMCPEnvKeys = map[string]struct{}{
+// platformSecretEnvKeys are the exact names of FamClaw/platform host secrets.
+// They must NEVER be forwarded to any MCP subprocess — not via inherited
+// environment, not via a server's declared env, and not even when they are
+// explicitly (mis)configured under skills.credentials.<server>.
+var platformSecretEnvKeys = map[string]struct{}{
 	"FAMCLAW_LLM_API_KEY": {}, "FAMCLAW_HMAC_SECRET": {},
 	"FAMCLAW_PARENT_PIN": {}, "FAMCLAW_SMTP_PASSWORD": {},
 	"FAMCLAW_TWILIO_TOKEN": {}, "FAMCLAW_VAULT_SALT": {},
-	"DISCORD_TOKEN": {}, "TELEGRAM_TOKEN": {}, "WHATSAPP_TOKEN": {},
+	"FAMCLAW_TOKEN": {},
+	"DISCORD_TOKEN": {}, "DISCORD_BOT_TOKEN": {},
+	"TELEGRAM_TOKEN": {}, "TELEGRAM_BOT_TOKEN": {},
+	"WHATSAPP_TOKEN": {}, "WHATSAPP_BOT_TOKEN": {},
 	"HMAC_SECRET": {}, "LLM_API_KEY": {}, "OPENAI_API_KEY": {},
-	"ANTHROPIC_API_KEY": {}, "SENDGRID_API_KEY": {}, "SMTP_PASSWORD": {},
+	"ANTHROPIC_API_KEY": {}, "GEMINI_API_KEY": {},
+	"SENDGRID_API_KEY": {}, "SMTP_PASSWORD": {},
 	"TWILIO_TOKEN": {}, "VAULT_SALT": {},
+	"WEB_SEARCH_API_KEY": {}, "BRAVE_API_KEY": {},
+	"GITHUB_TOKEN": {}, "GH_TOKEN": {},
+}
+
+// IsPlatformSecretEnvKey reports whether name is a FamClaw/platform secret
+// that must never be forwarded to an MCP subprocess, even when it is
+// explicitly configured as a per-skill credential. Matching is
+// case-insensitive. Per-skill service tokens owned by an external service
+// (e.g. TRELLO_TOKEN, NOTION_TOKEN) are NOT platform secrets: when an
+// operator configures them under skills.credentials.<server>, they are that
+// skill's own credential and pass through to its subprocess.
+func IsPlatformSecretEnvKey(name string) bool {
+	upper := strings.ToUpper(name)
+	if _, ok := platformSecretEnvKeys[upper]; ok {
+		return true
+	}
+	// Any *_BOT_TOKEN name is a platform secret by construction, even if it
+	// is not in the exact-match map above.
+	return strings.HasSuffix(upper, "_BOT_TOKEN")
 }
 
 // IsBlockedMCPEnvKey reports whether name is sensitive and must not be
-// forwarded to an MCP server. Matching is case-insensitive.
+// forwarded to an MCP server via inheritance or server-declared env. It is
+// strictly broader than IsPlatformSecretEnvKey: every *_TOKEN key is blocked
+// here so host environment secrets can never leak into an MCP child.
+// Explicit per-skill credentials use IsPlatformSecretEnvKey instead.
+// Matching is case-insensitive.
 func IsBlockedMCPEnvKey(name string) bool {
 	upper := strings.ToUpper(name)
-	if _, ok := blockedMCPEnvKeys[upper]; ok {
+	if _, ok := platformSecretEnvKeys[upper]; ok {
 		return true
 	}
 	return strings.HasSuffix(upper, "_BOT_TOKEN") || strings.HasSuffix(upper, "_TOKEN")
