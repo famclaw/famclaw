@@ -61,6 +61,11 @@ func TestUngroundedIDs(t *testing.T) {
 			answer: "Check the 2026schedule file for details.",
 			want:   nil,
 		},
+		{
+			name:   "compact timestamps are not ID candidates",
+			answer: "The event runs 20261214T103000Z until 20261214T120000Z.",
+			want:   nil,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -158,6 +163,21 @@ func TestHasUngroundedClaim(t *testing.T) {
 			name:   "artifact verb with an external object still fires",
 			answer: "I added the new event to your calendar.",
 			want:   true,
+		},
+		{
+			name:   "in-reply summary is not an external claim",
+			answer: "I've created a summary of your week: three highlights and one reminder.",
+			want:   false,
+		},
+		{
+			name:   "in-reply notes are not an external claim",
+			answer: "I've added a few notes for you: the garden needs water before noon.",
+			want:   false,
+		},
+		{
+			name:   "compact timestamp is not an ungrounded ID",
+			answer: "The event runs 20261214T103000Z until 20261214T120000Z.",
+			want:   false,
 		},
 		{
 			name:   "coding answer with a fenced code block is untouched",

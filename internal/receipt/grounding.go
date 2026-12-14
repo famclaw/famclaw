@@ -36,11 +36,16 @@ var (
 	// handling", "saved the file", "created the helper"). These fire only
 	// when the claim's object does not point at an in-reply artifact.
 	artifactMutationRe = regexp.MustCompile(`(?i)\bi(?:'ve| have| just)?\s+(?:created|removed|registered|added|saved)\b`)
-	// artifactObjectRe matches in-answer code-artifact objects ("the file",
-	// "error handling to the function"): an artifact-capable verb whose object
-	// is one of these describes the reply's own content, not an external
-	// mutation.
-	artifactObjectRe = regexp.MustCompile(`(?i)\b(?:file|code|function|method|class|tests?|helper|script|module|handler|comment|typo|import|variable|error handling|snippet)\b`)
+	// artifactObjectRe matches in-answer content objects ("the file",
+	// "error handling to the function", "a summary of your week"): an
+	// artifact-capable verb whose object is one of these describes the
+	// reply's own content, not an external mutation.
+	artifactObjectRe = regexp.MustCompile(`(?i)\b(?:file|code|function|method|class|tests?|helper|script|module|handler|comment|typo|import|variable|error handling|snippet|summary|notes?|outline|recap|overview|draft|plan)\b`)
+	// compactDatetimeRe matches compact ISO-8601-style timestamps (e.g.
+	// 20261214T103000Z). Such tokens are digit-dense but are date/time
+	// values, never identifiers, and must not qualify as alnum ID
+	// candidates.
+	compactDatetimeRe = regexp.MustCompile(`(?i)\d{8}T\d{4,6}Z?`)
 	// fenceRe matches fenced code spans (```...```) including their markers.
 	// The exemption for coding answers is scoped to these spans: only the
 	// prose OUTSIDE the fence is analyzed, so a fenced snippet cannot be used
@@ -58,9 +63,10 @@ var (
 // shortLink-style alnum tokens — so the detector never depends on a tool
 // name, provider, or natural-language semantics. The alnum class requires
 // ≥2 digits, ≥2 letters, and a digit ratio strictly above 1/3, which real
-// random IDs satisfy but product names (PS5Controller), version tags, and
-// year-prefixed words (2026schedule) do not. Results are deduplicated and
-// sorted for stable comparison in tests.
+// random IDs satisfy but product names (PS5Controller), version tags,
+// year-prefixed words (2026schedule), and compact ISO-8601 timestamps
+// (20261214T103000Z, excluded by shape) do not. Results are deduplicated
+// and sorted for stable comparison in tests.
 func UngroundedIDs(answer string, grounded []string) []string {
 	corpus := strings.ToLower(strings.Join(grounded, "\n"))
 	seen := make(map[string]bool)
@@ -80,7 +86,9 @@ func UngroundedIDs(answer string, grounded []string) []string {
 	}
 	// UUID spans are matched as whole units; their hyphen-separated segments
 	// must not also be reported as separate shortLink-style candidates.
+	// Compact ISO-8601 timestamps are digit-dense date/time values, not IDs.
 	uuidSpans := uuidRe.FindAllStringIndex(answer, -1)
+	datetimeSpans := compactDatetimeRe.FindAllStringIndex(answer, -1)
 	for _, m := range alnumTokenRe.FindAllStringIndex(answer, -1) {
 		inUUID := false
 		for _, u := range uuidSpans {
@@ -90,6 +98,16 @@ func UngroundedIDs(answer string, grounded []string) []string {
 			}
 		}
 		if inUUID {
+			continue
+		}
+		inDatetime := false
+		for _, d := range datetimeSpans {
+			if m[0] >= d[0] && m[1] <= d[1] {
+				inDatetime = true
+				break
+			}
+		}
+		if inDatetime {
 			continue
 		}
 		tok := answer[m[0]:m[1]]
