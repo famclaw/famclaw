@@ -27,12 +27,20 @@ var (
 	// alphanumeric characters. Only tokens mixing letters AND digits are
 	// treated as ID candidates, so ordinary words never qualify.
 	alnumTokenRe = regexp.MustCompile(`\b[A-Za-z0-9]{10,40}\b`)
-	// mutationRe matches first-person completed-mutation claims in English
-	// ("I deleted", "I've created", "I have sent", "I just booked"). It is
-	// deliberately narrow: bare third-person or passive statements ("the card
-	// was deleted") and future intentions ("I will delete") do not match, and
-	// question forms ("Have I deleted anything?") are excluded by the caller.
-	mutationRe = regexp.MustCompile(`(?i)\bi(?:'ve| have| just)?\s+(?:deleted|created|removed|sent|scheduled|booked|reserved|ordered|submitted|posted|published|uploaded|emailed|transferred|cancelled|canceled|registered|invited|paid|forwarded|added|saved)\b`)
+	// externalMutationRe matches first-person completed-mutation claims whose
+	// verb denotes an unambiguously external action (messages, payments,
+	// bookings, external data): these always fire when ungrounded.
+	externalMutationRe = regexp.MustCompile(`(?i)\bi(?:'ve| have| just)?\s+(?:deleted|sent|scheduled|booked|reserved|ordered|submitted|posted|published|uploaded|emailed|transferred|cancelled|canceled|invited|paid|forwarded)\b`)
+	// artifactMutationRe matches first-person completed-mutation claims whose
+	// verb commonly takes in-answer code artifacts as object ("added error
+	// handling", "saved the file", "created the helper"). These fire only
+	// when the claim's object does not point at an in-reply artifact.
+	artifactMutationRe = regexp.MustCompile(`(?i)\bi(?:'ve| have| just)?\s+(?:created|removed|registered|added|saved)\b`)
+	// artifactObjectRe matches in-answer code-artifact objects ("the file",
+	// "error handling to the function"): an artifact-capable verb whose object
+	// is one of these describes the reply's own content, not an external
+	// mutation.
+	artifactObjectRe = regexp.MustCompile(`(?i)\b(?:file|code|function|method|class|tests?|helper|script|module|handler|comment|typo|import|variable|error handling|snippet)\b`)
 	// fenceRe matches fenced code spans (```...```) including their markers.
 	// The exemption for coding answers is scoped to these spans: only the
 	// prose OUTSIDE the fence is analyzed, so a fenced snippet cannot be used
@@ -115,7 +123,8 @@ func UngroundedIDs(answer string, grounded []string) []string {
 // is scoped to the fenced spans only, so fabricated prose OUTSIDE a fence is
 // still caught (a whole-answer fence exemption would be a trivial bypass).
 // The mutation check skips question forms ("Have I deleted anything?"), claims
-// whose object references in-reply content ("the helper below"), and claims
+// whose object points at in-reply content ("the helper below") or at an
+// in-reply code artifact ("added error handling to the function"), and claims
 // the grounded corpus already carries verbatim.
 func HasUngroundedClaim(answer string, grounded []string) bool {
 	if strings.TrimSpace(answer) == "" {
@@ -132,29 +141,52 @@ func HasUngroundedClaim(answer string, grounded []string) bool {
 // mutationClaimUngrounded reports whether answer contains a first-person
 // completed-mutation claim that is neither a question form, an in-reply
 // artifact reference, nor present verbatim in the lowercased corpus.
+// Externally-mutating verbs (sent/booked/paid/...) always fire when
+// ungrounded. Artifact-capable verbs (created/added/saved/removed/
+// registered) fire only when the claim's object does not point at an
+// in-reply code artifact: "I have added error handling to the function"
+// describes the reply's own content, while "I added the new event to your
+// calendar" is an external mutation claim.
 func mutationClaimUngrounded(answer, corpus string) bool {
-	for _, loc := range mutationRe.FindAllStringIndex(answer, -1) {
-		// Question forms ("Have I deleted anything?") are not claims.
-		prefix := strings.ToLower(strings.TrimRight(answer[:loc[0]], " \t"))
-		if strings.HasSuffix(prefix, "have") || strings.HasSuffix(prefix, "has") {
+	for _, loc := range externalMutationRe.FindAllStringIndex(answer, -1) {
+		if ungroundedMutationAt(answer, corpus, loc) {
+			return true
+		}
+	}
+	for _, loc := range artifactMutationRe.FindAllStringIndex(answer, -1) {
+		tail := verbTail(answer, loc[1])
+		if inReplyRefRe.MatchString(tail) || artifactObjectRe.MatchString(tail) {
 			continue
 		}
-		// Claims whose object points at content inside the reply itself
-		// ("I have created the helper below") are not external mutations.
-		// Bounded scan window right after the verb (~40 chars ≈ 8 words).
-		tail := answer[loc[1]:]
-		if len(tail) > 40 {
-			tail = tail[:40]
+		if ungroundedMutationAt(answer, corpus, loc) {
+			return true
 		}
-		if inReplyRefRe.MatchString(tail) {
-			continue
-		}
-		// A claim the grounded corpus already carries verbatim is truthful
-		// recall of an earlier, actually-reported action.
-		if strings.Contains(corpus, strings.ToLower(answer[loc[0]:loc[1]])) {
-			continue
-		}
-		return true
 	}
 	return false
+}
+
+// verbTail returns up to 40 characters (~8 words) right after a mutation
+// verb — the window in which the claim's object is looked for.
+func verbTail(answer string, end int) string {
+	tail := answer[end:]
+	if len(tail) > 40 {
+		tail = tail[:40]
+	}
+	return tail
+}
+
+// ungroundedMutationAt reports whether the mutation claim starting at loc is
+// neither a question form nor present verbatim in the lowercased corpus.
+func ungroundedMutationAt(answer, corpus string, loc []int) bool {
+	// Question forms ("Have I deleted anything?") are not claims.
+	prefix := strings.ToLower(strings.TrimRight(answer[:loc[0]], " \t"))
+	if strings.HasSuffix(prefix, "have") || strings.HasSuffix(prefix, "has") {
+		return false
+	}
+	// A claim the grounded corpus already carries verbatim is truthful
+	// recall of an earlier, actually-reported action.
+	if strings.Contains(corpus, strings.ToLower(answer[loc[0]:loc[1]])) {
+		return false
+	}
+	return true
 }

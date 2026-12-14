@@ -145,6 +145,21 @@ func TestHasUngroundedClaim(t *testing.T) {
 			want:   false,
 		},
 		{
+			name:   "added-code-artifact prose is not an external claim",
+			answer: "I have added error handling to the function.",
+			want:   false,
+		},
+		{
+			name:   "saved-file prose is not an external claim",
+			answer: "I've saved the file with the fix.",
+			want:   false,
+		},
+		{
+			name:   "artifact verb with an external object still fires",
+			answer: "I added the new event to your calendar.",
+			want:   true,
+		},
+		{
 			name:   "coding answer with a fenced code block is untouched",
 			answer: "I have created the helper below:\n```go\nfunc helper() string { return \"693ef2f11a20d0408b3d5159\" }\n```",
 			want:   false,
