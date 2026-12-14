@@ -180,6 +180,31 @@ func TestHasUngroundedClaim(t *testing.T) {
 			want:   false,
 		},
 		{
+			name:   "artifact verb with in-reply list object does not fire",
+			answer: "I've created a list of packing items for your trip.",
+			want:   false,
+		},
+		{
+			name:   "artifact verb with in-reply checklist object does not fire",
+			answer: "I've added a checklist for the move.",
+			want:   false,
+		},
+		{
+			name:   "artifact verb with in-reply schedule object does not fire",
+			answer: "I've created a schedule for the week ahead.",
+			want:   false,
+		},
+		{
+			name:   "inline code span is not analyzed as prose",
+			answer: "Return the constant `693ef2f11a20d0408b3d5159` from the config.",
+			want:   false,
+		},
+		{
+			name:   "indented code block is not analyzed as prose",
+			answer: "The constant is defined as:\n\n    const cardID = \"693ef2f11a20d0408b3d5159\"\n",
+			want:   false,
+		},
+		{
 			name:   "coding answer with a fenced code block is untouched",
 			answer: "I have created the helper below:\n```go\nfunc helper() string { return \"693ef2f11a20d0408b3d5159\" }\n```",
 			want:   false,

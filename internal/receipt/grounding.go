@@ -32,15 +32,19 @@ var (
 	// bookings, external data): these always fire when ungrounded.
 	externalMutationRe = regexp.MustCompile(`(?i)\bi(?:'ve| have| just)?\s+(?:deleted|sent|scheduled|booked|reserved|ordered|submitted|posted|published|uploaded|emailed|transferred|cancelled|canceled|invited|paid|forwarded)\b`)
 	// artifactMutationRe matches first-person completed-mutation claims whose
-	// verb commonly takes in-answer code artifacts as object ("added error
-	// handling", "saved the file", "created the helper"). These fire only
-	// when the claim's object does not point at an in-reply artifact.
+	// verb commonly takes in-answer content as object ("added error
+	// handling", "saved the file", "created a summary"). These fire only when
+	// the claim's object looks like a concrete external entity (see
+	// externalObjectRe).
 	artifactMutationRe = regexp.MustCompile(`(?i)\bi(?:'ve| have| just)?\s+(?:created|removed|registered|added|saved)\b`)
-	// artifactObjectRe matches in-answer content objects ("the file",
-	// "error handling to the function", "a summary of your week"): an
-	// artifact-capable verb whose object is one of these describes the
-	// reply's own content, not an external mutation.
-	artifactObjectRe = regexp.MustCompile(`(?i)\b(?:file|code|function|method|class|tests?|helper|script|module|handler|comment|typo|import|variable|error handling|snippet|summary|notes?|outline|recap|overview|draft|plan)\b`)
+	// externalObjectRe matches objects denoting concrete external entities or
+	// side effects ("the new event to your calendar", "a booking for
+	// Saturday"). The heuristic for artifact-capable verbs is inverted on
+	// purpose: in-reply content nouns are open-ended (a list, a summary, a
+	// checklist, a recipe, a poem, ...), so a closed allowlist of them can
+	// never be exhaustive. Artifact-capable verbs therefore default to
+	// NON-external and fire only when the claim's object looks external.
+	externalObjectRe = regexp.MustCompile(`(?i)\b(?:calendar|event|appointment|booking|reservation|payment|invoice|bill|order|purchase|transfer|subscription|account|contact|invite|invitation|ticket|card)\b`)
 	// compactDatetimeRe matches compact ISO-8601-style timestamps (e.g.
 	// 20261214T103000Z). Such tokens are digit-dense but are date/time
 	// values, never identifiers, and must not qualify as alnum ID
@@ -51,6 +55,14 @@ var (
 	// prose OUTSIDE the fence is analyzed, so a fenced snippet cannot be used
 	// as a decoy to bypass the guard for fabricated prose beside it.
 	fenceRe = regexp.MustCompile("(?s)```.*?```")
+	// inlineCodeRe matches single-backtick inline code spans (`...`). Code
+	// quoted inline in a coding answer ("return the constant `abc123`") is
+	// code, not prose, and must not be analyzed as assertions.
+	inlineCodeRe = regexp.MustCompile("`[^`]+`")
+	// indentedBlockRe matches indented (4+ space/tab) lines — the markdown
+	// form of preformatted code blocks. Like fenced spans, indented code is
+	// exempt from prose analysis.
+	indentedBlockRe = regexp.MustCompile(`(?m)^[ \t]{4,}.*$`)
 	// inReplyRefRe matches references to content inside the answer itself
 	// ("the helper below", "the following snippet"). A mutation claim whose
 	// object points at in-reply content is not an external-mutation claim.
@@ -136,19 +148,23 @@ func UngroundedIDs(answer string, grounded []string) []string {
 // HasUngroundedClaim reports whether answer asserts a concrete external action
 // or identifier with no grounding: either an identifier token absent from the
 // grounded corpus, or a first-person completed-mutation claim that the corpus
-// does not already carry. Fenced code spans are stripped before analysis —
+// does not already carry. Code carriers are stripped before analysis — fenced
+// spans, inline single-backtick spans, and indented (4-space) code-block lines:
 // coding answers legitimately contain code in their reply, but the exemption
-// is scoped to the fenced spans only, so fabricated prose OUTSIDE a fence is
-// still caught (a whole-answer fence exemption would be a trivial bypass).
+// is scoped to the code carriers only, so fabricated prose OUTSIDE them is
+// still caught (a whole-answer exemption would be a trivial bypass).
 // The mutation check skips question forms ("Have I deleted anything?"), claims
-// whose object points at in-reply content ("the helper below") or at an
-// in-reply code artifact ("added error handling to the function"), and claims
+// whose object points at in-reply content ("the helper below"), artifact-capable
+// claims whose object does not look like a concrete external entity ("I have
+// added error handling to the function", "I've created a summary"), and claims
 // the grounded corpus already carries verbatim.
 func HasUngroundedClaim(answer string, grounded []string) bool {
 	if strings.TrimSpace(answer) == "" {
 		return false
 	}
 	prose := fenceRe.ReplaceAllString(answer, " ")
+	prose = inlineCodeRe.ReplaceAllString(prose, " ")
+	prose = indentedBlockRe.ReplaceAllString(prose, " ")
 	corpus := strings.ToLower(strings.Join(grounded, "\n"))
 	if mutationClaimUngrounded(prose, corpus) {
 		return true
@@ -161,10 +177,11 @@ func HasUngroundedClaim(answer string, grounded []string) bool {
 // artifact reference, nor present verbatim in the lowercased corpus.
 // Externally-mutating verbs (sent/booked/paid/...) always fire when
 // ungrounded. Artifact-capable verbs (created/added/saved/removed/
-// registered) fire only when the claim's object does not point at an
-// in-reply code artifact: "I have added error handling to the function"
-// describes the reply's own content, while "I added the new event to your
-// calendar" is an external mutation claim.
+// registered) use an inverted heuristic: they fire only when the claim's
+// object looks like a concrete external entity ("I added the new event to
+// your calendar"); in-reply content objects ("added error handling to the
+// function", "created a summary of your week", "created a list") are
+// open-ended and never fire.
 func mutationClaimUngrounded(answer, corpus string) bool {
 	for _, loc := range externalMutationRe.FindAllStringIndex(answer, -1) {
 		if ungroundedMutationAt(answer, corpus, loc) {
@@ -173,7 +190,7 @@ func mutationClaimUngrounded(answer, corpus string) bool {
 	}
 	for _, loc := range artifactMutationRe.FindAllStringIndex(answer, -1) {
 		tail := verbTail(answer, loc[1])
-		if inReplyRefRe.MatchString(tail) || artifactObjectRe.MatchString(tail) {
+		if inReplyRefRe.MatchString(tail) || !externalObjectRe.MatchString(tail) {
 			continue
 		}
 		if ungroundedMutationAt(answer, corpus, loc) {
