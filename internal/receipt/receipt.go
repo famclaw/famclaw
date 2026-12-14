@@ -9,7 +9,10 @@
 //
 // Provider semantics (what "calendar_create" means, what its args are) stay
 // in the connector. This package is provider-neutral: it stores the tool name
-// and args opaquely and records only the execution outcome.
+// opaquely and records only the execution outcome. The args themselves are
+// NEVER persisted — only their fingerprint (the deterministic ID) is stored,
+// so a credential passed as a mutation argument cannot survive in the
+// database. Replay dedup works entirely on the fingerprint.
 package receipt
 
 import (
@@ -18,7 +21,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -50,13 +55,13 @@ func (o Outcome) String() string {
 	}
 }
 
-// Receipt records one mutation outcome.
+// Receipt records one mutation outcome. Args are deliberately absent:
+// only the fingerprint (ID) is persisted, never the raw argument values.
 type Receipt struct {
 	ID             string // deterministic 16-char hex (8 bytes of SHA-256)
 	UserName       string // owner; receipts are never shared across users
 	ConversationID string // scope; per-conversation
 	ToolName       string // opaque tool name (provider semantics stay in the connector)
-	ArgsJSON       string // canonical JSON of the args (preserves object/calendar/timezone)
 	Outcome        Outcome
 	CreatedAt      time.Time
 }
@@ -111,38 +116,46 @@ func CanonicalArgsJSON(args map[string]any) string {
 }
 
 // HasReceipt checks whether a receipt already exists for the given
-// (user, conversation, tool, args) tuple. Returns the receipt if found,
-// nil otherwise. A nil store or lookup error returns nil (the caller
-// proceeds without receipt-based suppression).
-func HasReceipt(ctx context.Context, store Store, userName, convID, toolName string, args map[string]any) *Receipt {
+// (user, conversation, tool, args) tuple. Returns (nil, nil) when no
+// receipt exists and (receipt, nil) when one is found. A nil store
+// short-circuits to (nil, nil): receipt tracking is not configured.
+//
+// A lookup error is returned as a non-nil error — callers MUST fail closed
+// (suppress dispatch) rather than treat an unreadable receipt store as
+// "no receipt", which would let a previously recorded mutation execute
+// again after a transient database read failure.
+func HasReceipt(ctx context.Context, store Store, userName, convID, toolName string, args map[string]any) (*Receipt, error) {
 	if store == nil {
-		return nil
+		return nil, nil
 	}
 	id := Fingerprint(userName, convID, toolName, args)
 	r, err := store.LookupReceipt(ctx, id)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("looking up receipt: %w", err)
 	}
-	return r
+	return r, nil
 }
 
 // UnverifiedResultNote is the language-neutral provenance disclosure used by
 // the outbound claim gate. Both consumers prepend it ahead of the final
 // answer (the parent tool loop and the subagent narration), so it points at
 // the unverified result described BELOW the note. It is applied when the turn
-// requested at least one tool interaction but none completed with a real
-// tool_ok receipt, so a result-bearing claim cannot pass unflagged.
-const UnverifiedResultNote = "No tool call completed successfully this turn, so any result described below was not actually obtained and is unverified."
+// requested at least one tool interaction but no call returned evidence —
+// a success whose evidence was empty counts as none — so a result-bearing
+// claim cannot pass unflagged. The wording describes the evidence condition
+// the ledger actually checks, never a claim about call success itself.
+const UnverifiedResultNote = "No tool call this turn returned a verifiable result, so any result described below was not actually obtained and is unverified."
 
 // ClaimLedger tracks, within a single turn, which tool interactions actually
-// completed with a real tool_ok receipt. It backs the outbound provenance
-// gate: an outbound claim about a tool or subagent result is supported only
-// when at least one interaction this turn completed successfully.
+// completed with a real tool_ok receipt AND returned evidence to the model.
+// It backs the outbound provenance gate: an outbound claim about a tool or
+// subagent result is supported only when at least one interaction this turn
+// both succeeded and put a non-empty result in front of the model.
 //
-// It is deliberately language- and domain-neutral: it records success flags,
-// never tool semantics or names, so the parent tool loop and the subagent
-// executor share one provenance rule without any tool-name allowlist or
-// provider logic.
+// It is deliberately language- and domain-neutral: it records success flags
+// and evidence-emptiness, never tool semantics or names, so the parent tool
+// loop and the subagent executor share one provenance rule without any
+// tool-name allowlist or provider logic.
 type ClaimLedger struct {
 	attempted bool
 	success   bool
@@ -156,13 +169,18 @@ func NewClaimLedger() *ClaimLedger {
 // Record notes one tool interaction the turn requested or executed.
 // succeeded is true only for a real tool_ok (the call was dispatched and the
 // protocol reported success); denied, skipped, pending, uncertain, and failed
-// interactions record an attempt with succeeded=false.
-func (l *ClaimLedger) Record(succeeded bool) {
+// interactions record an attempt with succeeded=false. evidence is the result
+// text that call actually returned to the model ("" when it returned none).
+// Grounding requires both: a success whose evidence is empty or whitespace
+// never put a verifiable result in front of the model, so it must not clear
+// the disclosure. Only structural emptiness is inspected — never the
+// evidence's meaning — which keeps the gate language-neutral.
+func (l *ClaimLedger) Record(succeeded bool, evidence string) {
 	if l == nil {
 		return
 	}
 	l.attempted = true
-	if succeeded {
+	if succeeded && strings.TrimSpace(evidence) != "" {
 		l.success = true
 	}
 }
@@ -173,7 +191,8 @@ func (l *ClaimLedger) AnyAttempt() bool {
 	return l != nil && l.attempted
 }
 
-// AnySuccess reports whether at least one real tool_ok receipt was recorded.
+// AnySuccess reports whether at least one recorded interaction both succeeded
+// and returned evidence.
 func (l *ClaimLedger) AnySuccess() bool {
 	return l != nil && l.success
 }

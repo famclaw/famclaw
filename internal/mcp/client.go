@@ -24,6 +24,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 
 	"github.com/famclaw/famclaw/internal/config"
+	"github.com/famclaw/famclaw/internal/diag"
 )
 
 // Client wraps an mcp-go client for any transport (stdio, HTTP, SSE).
@@ -56,6 +57,12 @@ type Client struct {
 	closed         bool
 	ready          bool
 	generation     uint64
+	// discoveryErr records the most recent tools/list failure. Transport
+	// readiness and tool discovery are separate signals: a ready client
+	// whose discovery failed serves zero tools, and callers must be able
+	// to tell that apart from a healthy server that simply has no tools.
+	// Nil after a successful discovery or a detach.
+	discoveryErr error
 }
 
 // checkLandlockSupport returns true if Landlock is supported on the current system
@@ -314,12 +321,28 @@ func (c *Client) completeStartup(inner client.MCPClient, generation uint64, tool
 		return errClientStopped
 	}
 	if listErr != nil {
-		log.Printf("[mcp] tools/list failed for %q: %v", c.name, listErr)
+		// Discovery failure is recorded, not swallowed: the transport is
+		// ready, but callers must be able to see that tool discovery
+		// failed (DiscoveryError) instead of mistaking the empty tool
+		// list for a healthy server with no tools.
+		c.discoveryErr = listErr
+		log.Printf("[mcp] tools/list failed for %q: %s", c.name, diag.RedactError(listErr))
 	} else {
 		c.tools = toolsResult.Tools
+		c.discoveryErr = nil
 	}
 	c.ready = true
 	return nil
+}
+
+// DiscoveryError returns the tools/list failure recorded during the most
+// recent startup, or nil when discovery succeeded. A non-nil result means
+// the transport is attached but this server's tools could not be listed;
+// cached tools (if any) are retained and no new tools were discovered.
+func (c *Client) DiscoveryError() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.discoveryErr
 }
 
 var errClientStopped = fmt.Errorf("MCP client stopped")
@@ -578,6 +601,7 @@ func (c *Client) detach() client.MCPClient {
 	c.cancelLifetime = nil
 	c.ready = false
 	c.closed = true
+	c.discoveryErr = nil
 	c.generation++
 	return inner
 }

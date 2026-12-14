@@ -12,6 +12,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 
 	"github.com/famclaw/famclaw/internal/config"
+	"github.com/famclaw/famclaw/internal/diag"
 )
 
 // MaxToolCallIterations is the hard limit for tool-call loops in the agent
@@ -42,6 +43,44 @@ type Pool struct {
 	// This is an explicit opt-in for platforms like macOS that lack
 	// landlock/seccomp, with a loud warning at startup.
 	AllowUnconfined bool
+	// callTracer, when set, receives every MCP tool-call outcome for
+	// self-diagnostics (internal/diag.Tracer). Guarded by mu.
+	callTracer CallTracer
+}
+
+// CallTracer records MCP tool-call outcomes for the self-diagnostics
+// surface. The pool depends only on this interface; the concrete tracer
+// lives in internal/diag (which the pool must not import).
+type CallTracer interface {
+	RecordMCPCall(server, tool string, duration time.Duration, err error)
+}
+
+// SetCallTracer installs the optional diagnostics tracer. Safe to call
+// before or after servers start; nil disables tracing.
+func (p *Pool) SetCallTracer(t CallTracer) {
+	p.mu.Lock()
+	p.callTracer = t
+	p.mu.Unlock()
+}
+
+// traceCall forwards one call outcome to the tracer, if installed.
+// Tracing must never affect the call path: any panic-free nil check is
+// all this does. Outcomes caused by the CALLER's own context (turn abort,
+// client disconnect, per-turn deadline) are not MCP-server failures: they
+// are not traced, so a healthy server never accumulates a false
+// consecutive-failure run. Genuine server errors under a live caller
+// context are traced as usual.
+func (p *Pool) traceCall(ctx context.Context, server, tool string, d time.Duration, err error) {
+	if err != nil && ctx != nil && ctx.Err() != nil &&
+		(errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+		return
+	}
+	p.mu.RLock()
+	t := p.callTracer
+	p.mu.RUnlock()
+	if t != nil {
+		t.RecordMCPCall(server, tool, d, err)
+	}
 }
 
 // serverLifecycle prevents a replacement start while a prior transport closes.
@@ -275,6 +314,19 @@ func (p *Pool) updateFromConfig(servers map[string]config.MCPServerConfig, crede
 				!mapEqual(mc.cfg.Headers, newCfg.Headers) ||
 				!mapEqual(mc.env, credentials[name]) {
 
+				// Credential-only (identity-preserving) replacements carry over
+				// the previously discovered tool routes so a failed respawn
+				// surfaces an honest start error on the next call instead of
+				// silently dropping them. Identity changes (new Transport,
+				// Command, Args, URL, or Headers) deliberately drop the old
+				// surface: it described the previous backend. A successful
+				// handshake always re-lists and replaces the tool set.
+				identityPreserving := mc.cfg.Transport == newCfg.Transport &&
+					mc.cfg.Command == newCfg.Command &&
+					sliceEqual(mc.cfg.Args, newCfg.Args) &&
+					mc.cfg.URL == newCfg.URL &&
+					mapEqual(mc.cfg.Headers, newCfg.Headers)
+				carriedTools := mc.snapshotClient().Tools()
 				// Stop the existing client without racing a tool call or start.
 				retire(mc)
 
@@ -282,6 +334,9 @@ func (p *Pool) updateFromConfig(servers map[string]config.MCPServerConfig, crede
 				c := NewTransportClient(name, newCfg, p.SandboxRoot, p.Sandbox, p.AllowUnconfined)
 				if creds, ok := credentials[name]; ok {
 					c.env = creds
+				}
+				if identityPreserving {
+					c.tools = carriedTools
 				}
 				p.clients[name] = &managedClient{
 					client: c,
@@ -553,6 +608,14 @@ func (p *Pool) serverStates(withStderr bool) []ServerState {
 		}
 		if c.started() {
 			state.Status = StatusStarted
+			// A ready transport whose tools/list failed is not a silent
+			// zero-tool success: surface the (redacted) discovery failure
+			// so dashboard and boot-check callers can see it.
+			if withStderr {
+				if derr := c.DiscoveryError(); derr != nil {
+					state.Error = diag.RedactError(derr)
+				}
+			}
 		} else {
 			mc.stateMu.Lock()
 			if mc.lastError != nil {
@@ -981,7 +1044,9 @@ func (p *Pool) callManagedWithLifecycle(ctx context.Context, name string, args m
 	}()
 
 	if !c.started() {
+		startT := time.Now()
 		if err := c.start(callCtx, false); err != nil {
+			p.traceCall(ctx, mc.name, name, time.Since(startT), err)
 			return nil, fmt.Errorf("starting MCP server %q for tool %q: %w", mc.name, name, err)
 		}
 		mc.stateMu.Lock()
@@ -992,7 +1057,9 @@ func (p *Pool) callManagedWithLifecycle(ctx context.Context, name string, args m
 	}
 	lifecycle.finishStart()
 	startPending = false
+	callStart := time.Now()
 	result, err := c.CallTool(callCtx, name, args)
+	p.traceCall(ctx, mc.name, name, time.Since(callStart), err)
 	if err == nil {
 		return result, nil
 	}

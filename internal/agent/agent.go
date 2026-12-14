@@ -31,6 +31,7 @@ import (
 	"github.com/famclaw/famclaw/internal/compress"
 	"github.com/famclaw/famclaw/internal/config"
 	"github.com/famclaw/famclaw/internal/convmem"
+	"github.com/famclaw/famclaw/internal/diag"
 	"github.com/famclaw/famclaw/internal/familystate"
 	"github.com/famclaw/famclaw/internal/filesend"
 	"github.com/famclaw/famclaw/internal/gateway"
@@ -163,6 +164,10 @@ type Agent struct {
 	// attached to LLM clients this agent builds (nil = heuristic only).
 	reasoningCache *llm.ReasoningCache
 
+	// diag is the self-diagnostics service behind builtin__diag_report
+	// (see AgentDeps.Diag). Nil disables the tool.
+	diag *diag.Service
+
 	// lifetimeCtx is the server-lifetime context the subagent's timeout
 	// context is derived from. It is cancelled on graceful shutdown so
 	// in-flight research subagents are terminated deterministically rather
@@ -231,6 +236,10 @@ type AgentDeps struct {
 	// research deterministically (the result is then recorded as Failed).
 	// When nil, context.Background() is used as the root.
 	LifetimeCtx context.Context
+
+	// Diag is the self-diagnostics service (MCP call traces, tool health,
+	// captured log lines) backing builtin__diag_report. Nil disables it.
+	Diag *diag.Service
 }
 
 // computeEffectiveSandboxRoot returns the sandbox root to use for the given
@@ -335,6 +344,7 @@ func NewAgent(user *config.UserConfig, cfg *config.Config, llmClient llm.Chatter
 		lifetimeCtx:             deps.LifetimeCtx,
 		reasoningCache:          deps.ReasoningCache,
 		sharedConfigManager:     sharedConfigManager,
+		diag:                    deps.Diag,
 	}, nil
 }
 
@@ -895,6 +905,9 @@ func (a *Agent) makeBuiltinHandler() func(ctx context.Context, name string, args
 		case "builtin__mcp_remove":
 			deps := admin.Deps{DB: a.db, Cfg: a.cfg, Actor: a.user.Name, Gateway: a.auditGateway, MCP: a.pool, ConfigPath: a.configPath}
 			return admin.HandleMCPRemove(ctx, deps, args)
+		case "builtin__diag_report":
+			deps := admin.Deps{DB: a.db, Cfg: a.cfg, Actor: a.user.Name, Gateway: a.auditGateway, Diag: a.diag}
+			return admin.HandleDiagReport(ctx, deps, args)
 		case "builtin__allowlist_list":
 			deps := admin.Deps{DB: a.db, Cfg: a.cfg, Actor: a.user.Name, Gateway: a.auditGateway, ConfigPath: a.configPath, SharedConfig: a.sharedConfigManager, SharedPolicyOwner: a.sharedPolicyOwner()}
 			return admin.HandleAllowlistList(ctx, deps, args)

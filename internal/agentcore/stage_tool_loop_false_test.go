@@ -582,9 +582,12 @@ func TestStageToolLoop_FalseCompletionNeutralization(t *testing.T) {
 }
 
 // mockChatter is a simple llm.Chatter that returns a sequence of responses.
+// lastMsgs captures the message list of the most recent ChatWithTools call so
+// tests can assert on what the tool loop handed the model.
 type mockChatter struct {
 	responses []llm.Message
 	callCount *int
+	lastMsgs  []llm.Message
 }
 
 func (m *mockChatter) Chat(ctx context.Context, messages []llm.Message, temp float64, maxTokens int, onToken func(string)) (string, error) {
@@ -615,6 +618,7 @@ func (m *mockChatter) ChatWithTools(ctx context.Context, msgs []llm.Message, tem
 	if m.callCount != nil {
 		(*m.callCount)++
 	}
+	m.lastMsgs = msgs
 	if len(m.responses) == 0 {
 		return nil, errors.New("no more responses")
 	}

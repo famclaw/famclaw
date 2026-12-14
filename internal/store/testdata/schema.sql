@@ -178,6 +178,11 @@ CREATE TABLE 'messages_fts_docsize'(id INTEGER PRIMARY KEY, sz BLOB);
 
 CREATE TABLE 'messages_fts_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID;
 
+CREATE TABLE migration_markers (
+			name       TEXT PRIMARY KEY,
+			applied_at TEXT NOT NULL
+		);
+
 CREATE TABLE occurrences (
 			id            INTEGER PRIMARY KEY AUTOINCREMENT,
 			schedule_id   INTEGER NOT NULL,

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -35,6 +36,7 @@ import (
 	"github.com/famclaw/famclaw/internal/config"
 	"github.com/famclaw/famclaw/internal/convmem"
 	"github.com/famclaw/famclaw/internal/credstore"
+	"github.com/famclaw/famclaw/internal/diag"
 	"github.com/famclaw/famclaw/internal/familystate"
 	"github.com/famclaw/famclaw/internal/filesend"
 	"github.com/famclaw/famclaw/internal/filetool"
@@ -729,6 +731,40 @@ func main() {
 		}
 	}()
 
+	// Self-diagnostics: capture log output into a bounded in-memory ring
+	// (stderr unchanged via MultiWriter), trace every MCP tool call, and
+	// serve a redacted snapshot via /api/diagnostics and the parent-only
+	// builtin__diag_report tool. The chat tool ships only internally
+	// generated text (health counts, error classes, plain-language
+	// explanations): arbitrary content — captured log lines and raw MCP
+	// error details — never takes the chat path, because a chat result is
+	// sent to the configured LLM provider and pattern-based redaction
+	// cannot guarantee safety for unrecognized shapes. Those stay on the
+	// session-gated web surface only.
+	diagLogs := diag.NewLogRing(0)
+	log.SetOutput(io.MultiWriter(os.Stderr, diagLogs))
+	diagTracer := diag.NewTracer(0, nil)
+	if mcpPool != nil {
+		mcpPool.SetCallTracer(diagTracer)
+	}
+	diagService := diag.NewService(diagTracer, diagLogs, func() []diag.ServerSnapshot {
+		if mcpPool == nil {
+			return nil
+		}
+		states := mcpPool.ServerStates()
+		snaps := make([]diag.ServerSnapshot, 0, len(states))
+		for _, st := range states {
+			snaps = append(snaps, diag.ServerSnapshot{
+				Name:      st.Name,
+				Transport: st.Transport,
+				Status:    st.Status,
+				Tools:     st.Tools,
+				Error:     st.Error,
+			})
+		}
+		return snaps
+	}, nil)
+
 	// HoneyBadger client + quarantine for runtime scanning. famclaw owns its
 	// scanner dependency: when seccheck is enabled and the binary is missing,
 	// famclaw fetches it (EnsureScanner) so a fresh machine ends up with a
@@ -1013,6 +1049,7 @@ func main() {
 			Transcriber:        voiceTranscriber,
 			ConfigPath:         *cfgPath,
 			LifetimeCtx:        gwCtx,
+			Diag:               diagService,
 		})
 		if err != nil {
 			return "", err
@@ -1132,6 +1169,7 @@ func main() {
 	srv.SetMCPScanner(hbScanner)
 	srv.SetVaultMismatch(vaultMismatch)
 	srv.SetMCPSkipped(skippedMCPs)
+	srv.SetDiagService(diagService)
 	// Surface the scanner state through /api/health so the outcome is
 	// unambiguous: when seccheck is enabled but the scanner could not be
 	// fetched, the error is no longer only in the log — it is queryable.

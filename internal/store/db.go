@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -426,6 +427,14 @@ func (d *DB) migrate() error {
 		);
 		CREATE INDEX IF NOT EXISTS idx_receipts_user_conv ON receipts(user_name, conversation_id);
 
+		-- One-time data-migration markers: name is a stable migration id,
+		-- applied_at an RFC3339 timestamp. Guards one-shot backfills/redactions
+		-- so they run exactly once instead of scanning on every Open.
+		CREATE TABLE IF NOT EXISTS migration_markers (
+			name       TEXT PRIMARY KEY,
+			applied_at TEXT NOT NULL
+		);
+
 		-- Phase 5 — recurring schedules and their occurrence ledger.
 		-- schedules holds the recurrence definition; next_fire_at is
 		-- precomputed in UTC by the reminder layer
@@ -578,6 +587,45 @@ func (d *DB) migrate() error {
 	if _, err := d.sql.ExecContext(context.Background(),
 		`UPDATE reminders SET delivery_state = 'delivered' WHERE dispatched = 1 AND delivery_state = 'pending'`); err != nil {
 		return fmt.Errorf("migrate map legacy dispatched reminders to delivered: %w", err)
+	}
+
+	// One-time data migration: receipt rows written before fail-closed
+	// receipt storage persisted the canonical args JSON verbatim, which could
+	// retain credentials passed as mutation arguments. Redact the content of
+	// every existing row (the column stays for schema compatibility). Replay
+	// dedup is unaffected: it works on the deterministic fingerprint ID, not
+	// on args_json.
+	//
+	// Gated by a migration_markers row so the table is scanned exactly once
+	// per database instead of on every Open. The predicate also covers a NULL
+	// args_json (a NULL comparison yields NULL, so `!= ''` alone would skip
+	// such rows). The old bytes remain recoverable from freed pages until
+	// VACUUM rewrites the file; VACUUM is deliberately NOT run here — it
+	// needs an exclusive lock and rewrites the whole database, which would
+	// stall or fail startup — so a warning tells the operator to vacuum
+	// during a maintenance window instead.
+	var marker int
+	markerErr := d.sql.QueryRowContext(context.Background(),
+		`SELECT 1 FROM migration_markers WHERE name = 'receipts_args_redacted'`).Scan(&marker)
+	if markerErr != nil && !errors.Is(markerErr, sql.ErrNoRows) {
+		return fmt.Errorf("migrate check receipt redaction marker: %w", markerErr)
+	}
+	if markerErr == nil {
+		// Already redacted on a previous Open — skip the scan entirely.
+	} else {
+		res, err := d.sql.ExecContext(context.Background(),
+			`UPDATE receipts SET args_json = '' WHERE args_json IS NULL OR args_json != ''`)
+		if err != nil {
+			return fmt.Errorf("migrate redact legacy receipt args: %w", err)
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			log.Printf("store: warning: redacted %d legacy receipt argument row(s); their former values remain recoverable from the database file until VACUUM runs — schedule a VACUUM during a maintenance window (service stopped)", n)
+		}
+		if _, err := d.sql.ExecContext(context.Background(),
+			`INSERT OR IGNORE INTO migration_markers (name, applied_at) VALUES ('receipts_args_redacted', ?)`,
+			time.Now().UTC().Format(time.RFC3339)); err != nil {
+			return fmt.Errorf("migrate record receipt redaction marker: %w", err)
+		}
 	}
 
 	// Phase 3.3 seed: built-in family_fact_categories. Idempotent.

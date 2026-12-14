@@ -91,8 +91,12 @@ func TestReceiptFingerprint_ReplayPrevention(t *testing.T) {
 }
 
 // memoryReceiptStore is an in-memory receipt.Store for unit tests.
+// lookupErr, when set, makes every LookupReceipt fail — it simulates a
+// transient database read failure so callers can be tested for fail-closed
+// behavior (a prior mutation must not become dispatchable again).
 type memoryReceiptStore struct {
-	receipts map[string]*receipt.Receipt
+	receipts  map[string]*receipt.Receipt
+	lookupErr error
 }
 
 func newMemoryReceiptStore() *memoryReceiptStore {
@@ -108,6 +112,9 @@ func (s *memoryReceiptStore) RecordReceipt(_ context.Context, r *receipt.Receipt
 }
 
 func (s *memoryReceiptStore) LookupReceipt(_ context.Context, receiptID string) (*receipt.Receipt, error) {
+	if s.lookupErr != nil {
+		return nil, s.lookupErr
+	}
 	r, ok := s.receipts[receiptID]
 	if !ok {
 		return nil, nil
@@ -139,7 +146,6 @@ func TestReceiptRecordAndLookup(t *testing.T) {
 		UserName:       "dave",
 		ConversationID: "conv-A",
 		ToolName:       "calendar_create",
-		ArgsJSON:       receipt.CanonicalArgsJSON(args),
 		Outcome:        receipt.OutcomeConfirmed,
 		CreatedAt:      time.Now(),
 	}
@@ -191,7 +197,6 @@ func TestReceiptReplaySuppression(t *testing.T) {
 		UserName:       "frank",
 		ConversationID: "conv-B",
 		ToolName:       "calendar_update",
-		ArgsJSON:       receipt.CanonicalArgsJSON(args),
 		Outcome:        receipt.OutcomeFailed,
 		CreatedAt:      time.Now(),
 	}
@@ -203,7 +208,6 @@ func TestReceiptReplaySuppression(t *testing.T) {
 		UserName:       "frank",
 		ConversationID: "conv-B",
 		ToolName:       "calendar_update",
-		ArgsJSON:       receipt.CanonicalArgsJSON(args),
 		Outcome:        receipt.OutcomeConfirmed,
 		CreatedAt:      time.Now(),
 	}
@@ -242,7 +246,6 @@ func TestReceiptOutcomeDistinction(t *testing.T) {
 			UserName:       "user",
 			ConversationID: "conv-x",
 			ToolName:       toolName,
-			ArgsJSON:       receipt.CanonicalArgsJSON(args),
 			Outcome:        o,
 			CreatedAt:      time.Now(),
 		}
@@ -279,33 +282,43 @@ func TestReceiptHasReceipt(t *testing.T) {
 	id := receipt.Fingerprint("gina", "conv-G", "calendar_create", args)
 	r := &receipt.Receipt{
 		ID: id, UserName: "gina", ConversationID: "conv-G",
-		ToolName: "calendar_create", ArgsJSON: receipt.CanonicalArgsJSON(args),
-		Outcome: receipt.OutcomeConfirmed, CreatedAt: time.Now(),
+		ToolName: "calendar_create",
+		Outcome:  receipt.OutcomeConfirmed, CreatedAt: time.Now(),
 	}
 	if err := store.RecordReceipt(ctx, r); err != nil {
 		t.Fatal(err)
 	}
 
 	// Known receipt: found.
-	got := receipt.HasReceipt(ctx, store, "gina", "conv-G", "calendar_create", args)
+	got, err := receipt.HasReceipt(ctx, store, "gina", "conv-G", "calendar_create", args)
+	if err != nil {
+		t.Fatalf("HasReceipt for known: %v", err)
+	}
 	if got == nil || got.Outcome != receipt.OutcomeConfirmed {
 		t.Errorf("HasReceipt for known = %+v, want confirmed", got)
 	}
 
 	// Unknown: not found.
-	missing := receipt.HasReceipt(ctx, store, "gina", "conv-G", "calendar_update", args)
+	missing, err := receipt.HasReceipt(ctx, store, "gina", "conv-G", "calendar_update", args)
+	if err != nil {
+		t.Fatalf("HasReceipt for unknown: %v", err)
+	}
 	if missing != nil {
 		t.Errorf("HasReceipt for unknown = %+v, want nil", missing)
 	}
 
 	// Cross-user: not found.
-	crossUser := receipt.HasReceipt(ctx, store, "henry", "conv-G", "calendar_create", args)
+	crossUser, err := receipt.HasReceipt(ctx, store, "henry", "conv-G", "calendar_create", args)
+	if err != nil {
+		t.Fatalf("HasReceipt cross-user: %v", err)
+	}
 	if crossUser != nil {
 		t.Errorf("HasReceipt cross-user = %+v, want nil", crossUser)
 	}
 
-	// Nil store: nil.
-	if got := receipt.HasReceipt(ctx, nil, "gina", "conv-G", "calendar_create", args); got != nil {
-		t.Errorf("HasReceipt with nil store = %+v, want nil", got)
+	// Nil store: nil, nil.
+	gotNil, err := receipt.HasReceipt(ctx, nil, "gina", "conv-G", "calendar_create", args)
+	if err != nil || gotNil != nil {
+		t.Errorf("HasReceipt with nil store = (%+v, %v), want (nil, nil)", gotNil, err)
 	}
 }

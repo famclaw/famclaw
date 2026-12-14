@@ -88,7 +88,7 @@ func TestSubagentFailureLogsAttributeToolWithoutLeakingCause(t *testing.T) {
 				Name:      toolName,
 				Arguments: map[string]any{"token": secret},
 			}}
-			if _, ok, _ := dispatchSubagentTool(ctx, call, deps, allowedTools, allowedBuiltins, nil, time.Now()); !ok {
+			if _, ok, _, _ := dispatchSubagentTool(ctx, call, deps, allowedTools, allowedBuiltins, nil, time.Now()); !ok {
 				t.Fatal("tool not dispatched")
 			}
 			out := logs.String()

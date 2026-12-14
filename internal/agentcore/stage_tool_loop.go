@@ -236,6 +236,13 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 			// text continues.
 			var batchImages []string
 
+			// imageEvidenceIdxs tracks, per batch, the ToolResults recorded
+			// for image-only MCP calls. Their provenance evidence is deferred
+			// until the describe step confirms a textual result actually
+			// reached the model, so the synthetic screenshot note can never
+			// ground the outbound gate on its own.
+			var imageEvidenceIdxs []int
+
 			for _, tc := range pendingCalls {
 				// An omitted arguments field decodes to nil; explicit null and {}
 				// decode to an empty map. Treat these no-argument calls alike.
@@ -346,7 +353,17 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 				// receiptPrior mirrors recordMutationReceipt's preconditions
 				// (store, user, conversation, non-read-only), so the lookup
 				// can never dereference a nil turn.User.
-				if prior := receiptPrior(ctx, deps.ReceiptStore, turn, turnReadOnly, tc.Function.Name, tc.Function.Arguments); prior != nil {
+				//
+				// Fail closed: if the replay state cannot be read, the guard
+				// cannot rule out that this mutation already ran — dispatch
+				// would risk a duplicate mutation. Block instead.
+				prior, priorErr := receiptPrior(ctx, deps.ReceiptStore, turn, turnReadOnly, tc.Function.Name, tc.Function.Arguments)
+				if priorErr != nil {
+					log.Printf("[stage_tool_loop] receipt lookup failed for %s: %v (failing closed)", tc.Function.Name, priorErr)
+					injectToolError(&llmMsgs, turn, tc, ErrReceiptUnavailable, receiptLookupFailureReason(priorErr), start)
+					continue
+				}
+				if prior != nil {
 					msg := crossTurnReceiptMessage(prior)
 					llmMsgs = append(llmMsgs, llm.Message{
 						Role:       "tool",
@@ -456,11 +473,13 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 						})
 						continue
 					case "pending":
-						// A parent was already notified in a prior turn; the
-						// approval is still waiting. Don't re-request.
+						// A prior approval for this request is still waiting.
+						// Don't re-request. Only the pending state is confirmed
+						// here — neither delivery to a parent nor any scheduled
+						// retry — so the tool-role message must not claim either.
 						llmMsgs = append(llmMsgs, llm.Message{
 							Role:       "tool",
-							Content:    "A parent has been notified about this request. I'll try again once they decide.",
+							Content:    "This request is awaiting a parent decision. The tool was not run, so there is no result.",
 							ToolCallID: tc.ID,
 						})
 						turn.ToolCalls = append(turn.ToolCalls, ToolResult{
@@ -530,15 +549,25 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 						recordMutationReceipt(ctx, deps.ReceiptStore, turn, turnReadOnly, &turn.ToolCalls[len(turn.ToolCalls)-1])
 					} else {
 						log.Printf("[agentcore][%s] tool_ok: %s bytes=%d (%s)", turn.User.Name, tc.Function.Name, len(result), duration)
+						// An empty builtin result must not hand the model a
+						// blank tool message: it gets the same honest notice
+						// an empty MCP result gets, and the notice is
+						// recorded as no evidence so it cannot clear the
+						// outbound provenance gate.
+						toolContent, evidence := result, result
+						if strings.TrimSpace(result) == "" {
+							toolContent, evidence = mcpEmptyResultNote, ""
+						}
 						llmMsgs = append(llmMsgs, llm.Message{
 							Role:       "tool",
-							Content:    result,
+							Content:    toolContent,
 							ToolCallID: tc.ID,
 						})
 						turn.ToolCalls = append(turn.ToolCalls, ToolResult{
 							ToolName:    tc.Function.Name,
 							Args:        invocationArgs,
-							Output:      result,
+							Output:      toolContent,
+							Evidence:    evidence,
 							Outcome:     OutcomeSuccess,
 							Disposition: DispositionAttempted,
 							Duration:    duration,
@@ -613,8 +642,19 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 				} else {
 					var images []string
 					if result != nil && len(result.Content) > 0 {
-						toolText, images = splitMCPContent(result.Content)
+						toolText, images = SplitMCPContent(result.Content)
 					}
+					if strings.TrimSpace(toolText) == "" {
+						// A tool may return its answer solely as structured
+						// content; preserve it as evidence instead of handing
+						// the model an empty tool message. Whitespace-only text
+						// counts as none.
+						toolText = StructuredEvidenceText(result)
+					}
+					// Evidence is the result text this call actually returned —
+					// captured BEFORE the image-note rewrite below, so the
+					// synthetic screenshot note can never masquerade as evidence.
+					evidence := toolText
 					if len(images) > 0 {
 						// MCP image results (android-control screenshots)
 						// must never be JSON-stringified into the transcript
@@ -632,15 +672,45 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 						// place: the describe request.
 						batchImages = append(batchImages, images...)
 						note := fmt.Sprintf("[screenshot returned by %s; vision description follows]", tc.Function.Name)
-						if toolText != "" {
-							note += ": " + toolText
+						if strings.TrimSpace(evidence) != "" {
+							note += ": " + evidence
+						} else {
+							// Whitespace-only text is no textual result;
+							// normalizing keeps the deferral check and the
+							// ledger's emptiness rule in agreement.
+							evidence = ""
 						}
 						toolText = note
+						if evidence == "" {
+							// Image-only result: no textual result has reached
+							// the model yet. Its evidence is deferred until the
+							// describe step confirms the description that
+							// continues into the follow-up call (below).
+							imageEvidenceIdxs = append(imageEvidenceIdxs, len(turn.ToolCalls))
+						}
+					}
+					if strings.TrimSpace(evidence) == "" && len(images) == 0 {
+						// The call completed but returned no renderable
+						// content: the model gets an honest notice, and the
+						// result is recorded as no evidence so it cannot
+						// clear the outbound provenance gate. Blocks whose
+						// payload this loop cannot render (audio, binary
+						// resources) are named by the notice instead of
+						// claiming nothing came back — the subagent dispatch
+						// path applies the same rule.
+						evidence = ""
+						toolText = mcpEmptyResultNote
+						if result != nil && len(result.Content) > 0 {
+							if note := UnrenderableContentNote(tc.Function.Name, result.Content); note != "" {
+								toolText = note
+							}
+						}
 					}
 					turn.ToolCalls = append(turn.ToolCalls, ToolResult{
 						ToolName:    tc.Function.Name,
 						Args:        invocationArgs,
 						Output:      toolText,
+						Evidence:    evidence,
 						Outcome:     OutcomeSuccess,
 						Disposition: DispositionAttempted,
 						Duration:    duration,
@@ -673,7 +743,18 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 			// definitions in this loop (see data/fc-vision-plus-tools).
 			var visionNote string
 			if len(batchImages) > 0 {
-				visionNote = describeBatchImages(ctx, client, deps.Temperature, batchImages)
+				var described bool
+				visionNote, described = describeBatchImages(ctx, client, deps.Temperature, batchImages)
+				if described {
+					// The description continues into the follow-up call: it IS
+					// the textual result the model received, so it grounds the
+					// image-only results recorded this batch. A failed describe
+					// leaves them without evidence, so a fabricated screenshot
+					// description cannot clear the provenance gate.
+					for _, idx := range imageEvidenceIdxs {
+						turn.ToolCalls[idx].Evidence = visionNote
+					}
+				}
 			}
 
 			if deps.RebuildHistory {
@@ -1045,17 +1126,39 @@ var ErrUnknownTool = errors.New("unknown tool")
 // The tool is not re-executed.
 var ErrReceiptSuppressed = errors.New("mutation already recorded in a prior turn")
 
+// ErrReceiptUnavailable is set on a ToolResult when the cross-turn receipt
+// guard cannot read the replay state (e.g. a transient database read
+// failure). The mutation is NOT dispatched: failing open here would let a
+// previously recorded mutation execute again.
+var ErrReceiptUnavailable = errors.New("mutation replay state unavailable")
+
+// receiptLookupFailureReason classifies a receipt lookup failure for the
+// model-facing message. A cancelled or expired turn context is reported as
+// what it is, not as an unreadable replay state — the same
+// misclassification pitfall resolveSubagentOutcome avoids for shutdown vs
+// timeout. Both cases still fail closed; only the wording differs.
+func receiptLookupFailureReason(err error) string {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return "turn ended before the mutation replay check completed"
+	}
+	return "mutation replay state unavailable"
+}
+
 // receiptPrior returns the cross-turn receipt that already records this
 // mutation for the current (user, conversation) scope, so the tool loop can
-// suppress the re-execution. It returns nil when no prior receipt exists or
-// when the lookup preconditions are not met.
+// suppress the re-execution. It returns (nil, nil) when no prior receipt
+// exists or when the lookup preconditions are not met.
+//
+// A non-nil error means the replay state could not be read; the caller MUST
+// fail closed (block dispatch) rather than treat it as "no receipt", which
+// would allow a previously recorded mutation to execute again.
 //
 // The preconditions mirror recordMutationReceipt exactly (non-nil store,
 // non-nil user, non-empty conversation, non-read-only tool) so the two
 // receipt paths stay consistent and neither can dereference a nil turn.User.
-func receiptPrior(ctx context.Context, store receipt.Store, turn *Turn, readOnly map[string]bool, toolName string, args map[string]any) *receipt.Receipt {
+func receiptPrior(ctx context.Context, store receipt.Store, turn *Turn, readOnly map[string]bool, toolName string, args map[string]any) (*receipt.Receipt, error) {
 	if store == nil || turn.User == nil || turn.ConvID == "" || readOnly[toolName] {
-		return nil
+		return nil, nil
 	}
 	return receipt.HasReceipt(ctx, store, turn.User.Name, turn.ConvID, toolName, args)
 }
@@ -1088,7 +1191,6 @@ func recordMutationReceipt(ctx context.Context, store receipt.Store, turn *Turn,
 		UserName:       turn.User.Name,
 		ConversationID: turn.ConvID,
 		ToolName:       tr.ToolName,
-		ArgsJSON:       receipt.CanonicalArgsJSON(tr.Args),
 		Outcome:        outcome,
 		CreatedAt:      time.Now().UTC(),
 	}
@@ -1286,16 +1388,24 @@ func shouldPrependFailureNote(toolCalls []ToolResult, modelStopped bool) bool {
 
 // outboundProvenanceNote derives the outbound provenance disclosure for a
 // finished turn from its recorded tool interactions. It delegates to
-// receipt.ClaimLedger, which records success flags only — never tool
-// semantics or names — so the gate is identical in every language and is
-// unaffected by an external tool being renamed with unchanged schema and
-// results. It returns the disclosure only when the model stopped
-// (modelStopped) with a result-bearing answer (asserted) that no real tool_ok
-// this turn backs; otherwise it returns the empty string.
+// receipt.ClaimLedger, which records each success together with the evidence
+// that call actually returned — never tool semantics or names — so the gate
+// is identical in every language and is unaffected by an external tool being
+// renamed with unchanged schema and results. Mutation-style builtins confirm
+// completed side effects with an explicit result string, so a genuinely
+// completed action clears the gate through that evidence; empty evidence
+// means the call returned nothing at all, and the conservative disclosure is
+// deliberate. It returns the disclosure only when the model stopped
+// (modelStopped) with a result-bearing answer (asserted) that no evidenced
+// tool_ok this turn backs; otherwise it returns the empty string.
 func outboundProvenanceNote(toolCalls []ToolResult, modelStopped, asserted bool) string {
 	led := receipt.NewClaimLedger()
 	for _, tr := range toolCalls {
-		led.Record(tr.Disposition == DispositionAttempted && tr.Outcome == OutcomeSuccess)
+		// Grounding is bound to the evidence each call actually returned:
+		// a tool_ok whose evidence is empty supplies no evidence and cannot
+		// clear the gate. Output carries what the model received — including
+		// honest notices — and never grounds on its own.
+		led.Record(tr.Disposition == DispositionAttempted && tr.Outcome == OutcomeSuccess, tr.Evidence)
 	}
 	return led.Note(modelStopped, asserted)
 }
