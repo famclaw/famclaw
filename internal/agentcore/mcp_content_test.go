@@ -122,9 +122,12 @@ func TestDescribeBatchImages_ErrorNeverReachesModelInput(t *testing.T) {
 	log.SetOutput(&logBuf)
 	defer log.SetOutput(orig)
 
-	note := describeBatchImages(context.Background(),
+	note, described := describeBatchImages(context.Background(),
 		&errChatter{err: fmt.Errorf("LLM provider returned 401: %s", plantedSecret)},
 		0.7, []string{"data:image/png;base64,QUJD"})
+	if described {
+		t.Error("a failed describe step must report described=false")
+	}
 
 	if strings.Contains(note, plantedSecret) {
 		t.Errorf("planted secret leaked into the model-facing vision note: %q", note)
@@ -189,8 +192,11 @@ func (c *leakChatter) Ping(context.Context) error { return nil }
 //  2. The base64 never appears in the tool-loop follow-up transcript
 //     (the call that carries tool definitions) — only the text description
 //     does.
-//  3. The persisted ToolResult.Output holds only the short note, not the
-//     base64 blob that would otherwise be copied into every audit copy.
+//  3. The persisted ToolResult.Output holds only the tool's text evidence,
+//     not the base64 blob that would otherwise be copied into every audit
+//     copy, and not the synthetic screenshot note (the note is transcript
+//     decoration; evidence is the result text that actually reached the
+//     model — see TestStageToolLoop_ImageOnlyResultGroundsOnlyAfterDescribe).
 func TestStageToolLoop_MCPImageNoLeak(t *testing.T) {
 	const b64 = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVpBREY=" // base64("ABC...Z")
 	const wantDesc = "The screen shows the Settings app."
@@ -297,8 +303,11 @@ func TestStageToolLoop_MCPImageNoLeak(t *testing.T) {
 	if strings.Contains(out, b64) {
 		t.Errorf("base64 image leaked into ToolResult.Output: %q", out)
 	}
-	if !strings.Contains(out, "[screenshot returned by screenshot") {
-		t.Errorf("ToolResult.Output missing the screenshot note: %q", out)
+	if !strings.Contains(out, "Screenshot: 42 bytes of PNG.") {
+		t.Errorf("ToolResult.Output missing the tool's text evidence: %q", out)
+	}
+	if strings.Contains(out, "[screenshot returned by") {
+		t.Errorf("synthetic screenshot note must not be the recorded evidence: %q", out)
 	}
 	descSeen := false
 	for _, m := range followUp.msgs {

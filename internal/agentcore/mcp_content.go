@@ -93,8 +93,12 @@ func imagesToContentParts(images []string) []any {
 // models silently drop tool calls when an image and tools share a
 // request, so the description is produced separately and only its text
 // continues). A describe failure must not deny the user a reply: the
-// image is dropped and an honest note is returned instead.
-func describeBatchImages(ctx context.Context, client llm.Chatter, temperature float64, images []string) string {
+// image is dropped and an honest note is returned instead. The bool
+// reports whether the note is an actual description that reached the
+// model; on failure or empty description it is false, so the caller
+// knows no textual result emerged from the image and image-only tool
+// results must not count as provenance evidence.
+func describeBatchImages(ctx context.Context, client llm.Chatter, temperature float64, images []string) (string, bool) {
 	descMsgs := []llm.Message{{
 		Role:         "user",
 		Content:      "describe",
@@ -107,10 +111,10 @@ func describeBatchImages(ctx context.Context, client llm.Chatter, temperature fl
 		// must never be interpolated into the next model request, which
 		// could carry provider-echoed credentials or private content.
 		log.Printf("[agentcore][tool_loop] screenshot describe failed: %s - dropping image", diag.RedactError(err))
-		return "[vision] describe step failed; screenshot dropped, not shown to you."
+		return "[vision] describe step failed; screenshot dropped, not shown to you.", false
 	}
 	if strings.TrimSpace(desc) == "" {
-		return "[vision] describe step returned no description; screenshot dropped, not shown to you."
+		return "[vision] describe step returned no description; screenshot dropped, not shown to you.", false
 	}
-	return "[vision description of tool screenshot(s)]: " + desc
+	return "[vision description of tool screenshot(s)]: " + desc, true
 }

@@ -236,6 +236,13 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 			// text continues.
 			var batchImages []string
 
+			// imageEvidenceIdxs tracks, per batch, the ToolResults recorded
+			// for image-only MCP calls. Their provenance evidence is deferred
+			// until the describe step confirms a textual result actually
+			// reached the model, so the synthetic screenshot note can never
+			// ground the outbound gate on its own.
+			var imageEvidenceIdxs []int
+
 			for _, tc := range pendingCalls {
 				// An omitted arguments field decodes to nil; explicit null and {}
 				// decode to an empty map. Treat these no-argument calls alike.
@@ -624,6 +631,10 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 						// counts as none.
 						toolText = StructuredEvidenceText(result)
 					}
+					// Evidence is the result text this call actually returned —
+					// captured BEFORE the image-note rewrite below, so the
+					// synthetic screenshot note can never masquerade as evidence.
+					evidence := toolText
 					if len(images) > 0 {
 						// MCP image results (android-control screenshots)
 						// must never be JSON-stringified into the transcript
@@ -641,13 +652,19 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 						// place: the describe request.
 						batchImages = append(batchImages, images...)
 						note := fmt.Sprintf("[screenshot returned by %s; vision description follows]", tc.Function.Name)
-						if toolText != "" {
-							note += ": " + toolText
+						if evidence != "" {
+							note += ": " + evidence
 						}
 						toolText = note
+						if evidence == "" {
+							// Image-only result: no textual result has reached
+							// the model yet. Its evidence is deferred until the
+							// describe step confirms the description that
+							// continues into the follow-up call (below).
+							imageEvidenceIdxs = append(imageEvidenceIdxs, len(turn.ToolCalls))
+						}
 					}
-					evidence := toolText
-					if strings.TrimSpace(evidence) == "" {
+					if strings.TrimSpace(evidence) == "" && len(images) == 0 {
 						// The call completed but returned no content: the model
 						// gets an honest notice, and the empty result is recorded
 						// as no evidence so it cannot clear the outbound
@@ -691,7 +708,18 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 			// definitions in this loop (see data/fc-vision-plus-tools).
 			var visionNote string
 			if len(batchImages) > 0 {
-				visionNote = describeBatchImages(ctx, client, deps.Temperature, batchImages)
+				var described bool
+				visionNote, described = describeBatchImages(ctx, client, deps.Temperature, batchImages)
+				if described {
+					// The description continues into the follow-up call: it IS
+					// the textual result the model received, so it grounds the
+					// image-only results recorded this batch. A failed describe
+					// leaves them without evidence, so a fabricated screenshot
+					// description cannot clear the provenance gate.
+					for _, idx := range imageEvidenceIdxs {
+						turn.ToolCalls[idx].Output = visionNote
+					}
+				}
 			}
 
 			if deps.RebuildHistory {

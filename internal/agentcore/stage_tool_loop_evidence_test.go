@@ -2,6 +2,7 @@ package agentcore
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -61,7 +62,7 @@ func toolMessageContent(t *testing.T, ch *mockChatter) string {
 
 // runEvidenceTurn executes one tool-loop turn for the fixture tool and
 // returns the turn and chatter for assertions.
-func runEvidenceTurn(t *testing.T, pool *mcp.Pool, tool Tool, chatter *mockChatter) *Turn {
+func runEvidenceTurn(t *testing.T, pool *mcp.Pool, tool Tool, chatter llm.Chatter) *Turn {
 	t.Helper()
 	turn := &Turn{
 		User:  &config.UserConfig{Name: "tester", Role: "child"},
@@ -173,6 +174,138 @@ func TestStageToolLoop_StructuredOnlyResultPreserved(t *testing.T) {
 				t.Errorf("output = %q, want the ungated answer (structured evidence grounds the claim)", turn.Output)
 			}
 		})
+	}
+}
+
+// imageDescribeChatter serves the vision describe call (ChatWithTools with
+// nil tool defs, see describeImageIfPresent) separately from the tool-loop
+// follow-up call: the describe outcome is injected, and every other call
+// gets the model's final answer.
+type imageDescribeChatter struct {
+	describeResp   string
+	describeErr    error
+	answer         string
+	describeCalled bool
+}
+
+func (c *imageDescribeChatter) ChatWithTools(_ context.Context, _ []llm.Message, _ float64, _ int, toolDefs []llm.ToolDef) (*llm.Message, error) {
+	if len(toolDefs) == 0 {
+		c.describeCalled = true
+		if c.describeErr != nil {
+			return nil, c.describeErr
+		}
+		return &llm.Message{Content: c.describeResp}, nil
+	}
+	return &llm.Message{Content: c.answer}, nil
+}
+
+func (c *imageDescribeChatter) Chat(context.Context, []llm.Message, float64, int, func(string)) (string, error) {
+	return c.answer, nil
+}
+
+func (c *imageDescribeChatter) ChatMessage(context.Context, []llm.Message, float64, int) (*llm.Message, error) {
+	return &llm.Message{Content: c.answer}, nil
+}
+
+func (c *imageDescribeChatter) ChatSync(context.Context, []llm.Message, float64, int) (string, error) {
+	return c.answer, nil
+}
+
+// TestStageToolLoop_ImageOnlyResultGroundsOnlyAfterDescribe pins the review
+// finding that the synthetic screenshot note could masquerade as evidence:
+// an image-only MCP result must not clear the provenance gate until the
+// describe step confirms a textual description actually reached the model,
+// and a failed describe must leave the claim ungrounded.
+func TestStageToolLoop_ImageOnlyResultGroundsOnlyAfterDescribe(t *testing.T) {
+	cases := []struct {
+		name        string
+		describeErr error
+		wantGated   bool
+	}{
+		{name: "successful describe grounds the claim"},
+		{name: "failed describe leaves the claim ungrounded", describeErr: fmt.Errorf("LLM provider returned 401"), wantGated: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pool, tool, _ := evidenceMCPFixture(t, "screenshot_tool",
+				&mcpgo.CallToolResult{Content: []mcpgo.Content{mcpgo.NewImageContent("QUJD", "image/png")}}, "")
+			chatter := &imageDescribeChatter{describeResp: "A cat sits on a mat.", describeErr: tc.describeErr, answer: "All set."}
+			turn := runEvidenceTurn(t, pool, tool, chatter)
+
+			if !chatter.describeCalled {
+				t.Error("the describe step must run for an image-only result")
+			}
+			if len(turn.ToolCalls) != 1 {
+				t.Fatalf("ToolCalls len = %d, want 1", len(turn.ToolCalls))
+			}
+			tr := turn.ToolCalls[0]
+			if tr.Outcome != OutcomeSuccess {
+				t.Errorf("outcome = %v, want OutcomeSuccess", tr.Outcome)
+			}
+			if tc.wantGated {
+				if tr.Output != "" {
+					t.Errorf("failed describe recorded evidence %q, want empty", tr.Output)
+				}
+				want := receipt.UnverifiedResultNote + "\n\nAll set."
+				if turn.Output != want {
+					t.Errorf("output = %q, want %q", turn.Output, want)
+				}
+				return
+			}
+			if !strings.Contains(tr.Output, "A cat sits on a mat.") {
+				t.Errorf("recorded evidence = %q, want the vision description", tr.Output)
+			}
+			if turn.Output != "All set." {
+				t.Errorf("output = %q, want the ungated answer (describe success grounds the claim)", turn.Output)
+			}
+		})
+	}
+}
+
+// TestStageToolLoop_BuiltinEmptySuccessDoesNotGroundClaim pins that every
+// success path obeys the evidence rule: a builtin tool_ok that returned no
+// content records no evidence and cannot clear the outbound provenance
+// gate, exactly like the MCP empty-result case.
+func TestStageToolLoop_BuiltinEmptySuccessDoesNotGroundClaim(t *testing.T) {
+	chatter := &mockChatter{responses: []llm.Message{{Content: "Done! Found 3 records."}}}
+	builtinCalled := false
+	deps := ToolLoopDeps{
+		MaxIterations: 1,
+		BuiltinHandler: func(context.Context, string, map[string]any) (string, error) {
+			builtinCalled = true
+			return "", nil
+		},
+		ClientFactory: func(*Turn) llm.Chatter { return chatter },
+	}
+	turn := &Turn{
+		User:  &config.UserConfig{Name: "tester", Role: "child"},
+		Tools: []Tool{{Name: "builtin__widget", Source: "builtin", ReadOnly: true}},
+	}
+	turn.SetMeta("pending_tool_calls", []llm.ToolCall{{
+		ID:       "call1",
+		Function: llm.ToolCallFunction{Name: "builtin__widget", Arguments: map[string]any{}},
+	}})
+	turn.SetMeta("llm_messages", []llm.Message{{Role: "user", Content: "hello"}})
+
+	if err := NewStageToolLoop(deps)(context.Background(), turn); err != nil {
+		t.Fatal(err)
+	}
+	if !builtinCalled {
+		t.Error("the builtin handler must run")
+	}
+	if len(turn.ToolCalls) != 1 {
+		t.Fatalf("ToolCalls len = %d, want 1", len(turn.ToolCalls))
+	}
+	tr := turn.ToolCalls[0]
+	if tr.Outcome != OutcomeSuccess || tr.Disposition != DispositionAttempted {
+		t.Errorf("receipt semantics changed: outcome=%v disposition=%v, want OutcomeSuccess/DispositionAttempted", tr.Outcome, tr.Disposition)
+	}
+	if tr.Output != "" {
+		t.Errorf("empty builtin result recorded as evidence: Output = %q, want empty", tr.Output)
+	}
+	want := receipt.UnverifiedResultNote + "\n\nDone! Found 3 records."
+	if turn.Output != want {
+		t.Errorf("output = %q, want %q", turn.Output, want)
 	}
 }
 
