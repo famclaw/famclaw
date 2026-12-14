@@ -331,6 +331,51 @@ func TestStageToolLoop_BuiltinEmptySuccessDoesNotGroundClaim(t *testing.T) {
 	}
 }
 
+// TestStageToolLoop_BuiltinSuccessWithConfirmationClearsGate pins the
+// complement of the empty-result rule: a mutation-style builtin that
+// confirms its side effect with a result string — as every production
+// builtin mutation does (todo "Marked todo #%d as complete.", memory "ok —
+// remembered #%d", family fact "ok — fact #%d applied") — grounds the
+// model's accurate answer, so a genuinely completed action is never falsely
+// disclosed as unverified.
+func TestStageToolLoop_BuiltinSuccessWithConfirmationClearsGate(t *testing.T) {
+	chatter := &mockChatter{responses: []llm.Message{{Content: "Marked your todo as complete."}}}
+	builtinCalled := false
+	deps := ToolLoopDeps{
+		MaxIterations: 1,
+		BuiltinHandler: func(context.Context, string, map[string]any) (string, error) {
+			builtinCalled = true
+			return "Marked todo #5 as complete.", nil
+		},
+		ClientFactory: func(*Turn) llm.Chatter { return chatter },
+	}
+	turn := &Turn{
+		User:  &config.UserConfig{Name: "tester", Role: "child"},
+		Tools: []Tool{{Name: "builtin__todo", Source: "builtin"}},
+	}
+	turn.SetMeta("pending_tool_calls", []llm.ToolCall{{
+		ID:       "call1",
+		Function: llm.ToolCallFunction{Name: "builtin__todo", Arguments: map[string]any{"action": "complete", "id": float64(5)}},
+	}})
+	turn.SetMeta("llm_messages", []llm.Message{{Role: "user", Content: "hello"}})
+
+	if err := NewStageToolLoop(deps)(context.Background(), turn); err != nil {
+		t.Fatal(err)
+	}
+	if !builtinCalled {
+		t.Error("the builtin handler must run")
+	}
+	if len(turn.ToolCalls) != 1 {
+		t.Fatalf("ToolCalls len = %d, want 1", len(turn.ToolCalls))
+	}
+	if turn.ToolCalls[0].Evidence == "" {
+		t.Error("the confirmation string must be recorded as evidence")
+	}
+	if turn.Output != "Marked your todo as complete." {
+		t.Errorf("output = %q, want the ungated answer (a confirmed mutation clears the gate)", turn.Output)
+	}
+}
+
 // TestToolLoop_PendingApprovalReportsOnlyConfirmedState pins the pending-
 // approval honesty fix: the pending branch may report only what is confirmed
 // — an approval is awaiting a decision and the tool did not run. It must not

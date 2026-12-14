@@ -1346,10 +1346,13 @@ func shouldPrependFailureNote(toolCalls []ToolResult, modelStopped bool) bool {
 // receipt.ClaimLedger, which records each success together with the evidence
 // that call actually returned — never tool semantics or names — so the gate
 // is identical in every language and is unaffected by an external tool being
-// renamed with unchanged schema and results. It returns the disclosure only
-// when the model stopped (modelStopped) with a result-bearing answer
-// (asserted) that no evidenced tool_ok this turn backs; otherwise it returns
-// the empty string.
+// renamed with unchanged schema and results. Mutation-style builtins confirm
+// completed side effects with an explicit result string, so a genuinely
+// completed action clears the gate through that evidence; empty evidence
+// means the call returned nothing at all, and the conservative disclosure is
+// deliberate. It returns the disclosure only when the model stopped
+// (modelStopped) with a result-bearing answer (asserted) that no evidenced
+// tool_ok this turn backs; otherwise it returns the empty string.
 func outboundProvenanceNote(toolCalls []ToolResult, modelStopped, asserted bool) string {
 	led := receipt.NewClaimLedger()
 	for _, tr := range toolCalls {
