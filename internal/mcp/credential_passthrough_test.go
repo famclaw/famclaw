@@ -37,17 +37,21 @@ func TestBuildAllowlist_PerSkillCredentialTokenPasses(t *testing.T) {
 				"DISCORD_BOT_TOKEN":  "fake-discord-value",
 				"TELEGRAM_BOT_TOKEN": "fake-telegram-value",
 				"FAMCLAW_TOKEN":      "fake-famclaw-value",
-				"LLM_API_KEY":        "fake-llm-value",
-				"OPENAI_API_KEY":     "fake-openai-value",
-				"GITHUB_TOKEN":       "fake-github-value",
-				"GH_TOKEN":           "fake-gh-value",
-				"HMAC_SECRET":        "fake-hmac-value",
-				"SMTP_PASSWORD":      "fake-smtp-value",
+				// Unlisted FAMCLAW_* keys fail closed via the namespace rule.
+				"FAMCLAW_SESSION_SECRET": "fake-famclaw-session-value",
+				"TWILIO_AUTH_TOKEN":      "fake-twilio-auth-value",
+				"LLM_API_KEY":            "fake-llm-value",
+				"OPENAI_API_KEY":         "fake-openai-value",
+				"GITHUB_TOKEN":           "fake-github-value",
+				"GH_TOKEN":               "fake-gh-value",
+				"HMAC_SECRET":            "fake-hmac-value",
+				"SMTP_PASSWORD":          "fake-smtp-value",
 			},
 			// Bare key names; the loop appends "=" so no literal KEY= shape
 			// appears in source (the private-details scanner flags those).
 			notWant: []string{
 				"DISCORD_BOT_TOKEN", "TELEGRAM_BOT_TOKEN", "FAMCLAW_TOKEN",
+				"FAMCLAW_SESSION_SECRET", "TWILIO_AUTH_TOKEN",
 				"LLM_API_KEY", "OPENAI_API_KEY", "GITHUB_TOKEN", "GH_TOKEN",
 				"HMAC_SECRET", "SMTP_PASSWORD",
 			},

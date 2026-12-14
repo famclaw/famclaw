@@ -610,7 +610,7 @@ var platformSecretEnvKeys = map[string]struct{}{
 	"HMAC_SECRET": {}, "LLM_API_KEY": {}, "OPENAI_API_KEY": {},
 	"ANTHROPIC_API_KEY": {}, "GEMINI_API_KEY": {},
 	"SENDGRID_API_KEY": {}, "SMTP_PASSWORD": {},
-	"TWILIO_TOKEN": {}, "VAULT_SALT": {},
+	"TWILIO_TOKEN": {}, "TWILIO_AUTH_TOKEN": {}, "VAULT_SALT": {},
 	"WEB_SEARCH_API_KEY": {}, "BRAVE_API_KEY": {},
 	"GITHUB_TOKEN": {}, "GH_TOKEN": {},
 }
@@ -627,6 +627,12 @@ func IsPlatformSecretEnvKey(name string) bool {
 	if _, ok := platformSecretEnvKeys[upper]; ok {
 		return true
 	}
+	// The FAMCLAW_ namespace is reserved for platform secrets: any key with
+	// this prefix fails closed, so a newly added platform secret never
+	// silently reaches an MCP child before it is listed in the map above.
+	if strings.HasPrefix(upper, "FAMCLAW_") {
+		return true
+	}
 	// Any *_BOT_TOKEN name is a platform secret by construction, even if it
 	// is not in the exact-match map above.
 	return strings.HasSuffix(upper, "_BOT_TOKEN")
@@ -641,6 +647,11 @@ func IsPlatformSecretEnvKey(name string) bool {
 func IsBlockedMCPEnvKey(name string) bool {
 	upper := strings.ToUpper(name)
 	if _, ok := platformSecretEnvKeys[upper]; ok {
+		return true
+	}
+	// Reserved platform namespace, same fail-closed rule as
+	// IsPlatformSecretEnvKey; keeps this predicate strictly broader.
+	if strings.HasPrefix(upper, "FAMCLAW_") {
 		return true
 	}
 	return strings.HasSuffix(upper, "_BOT_TOKEN") || strings.HasSuffix(upper, "_TOKEN")

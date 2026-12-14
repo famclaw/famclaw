@@ -993,7 +993,12 @@ func TestIsPlatformSecretEnvKey(t *testing.T) {
 		{"HMAC_SECRET", true},
 		{"SMTP_PASSWORD", true},
 		{"TWILIO_TOKEN", true},
+		{"TWILIO_AUTH_TOKEN", true},
 		{"VAULT_SALT", true},
+		// The FAMCLAW_ namespace is reserved: unlisted keys fail closed.
+		{"FAMCLAW_SESSION_SECRET", true},
+		{"FAMCLAW_DB_PASSWORD", true},
+		{"FAMCLAW_NOTARY_KEY", true},
 		// Per-skill service tokens: NOT platform secrets.
 		{"TRELLO_TOKEN", false},
 		{"NOTION_TOKEN", false},
@@ -1011,7 +1016,7 @@ func TestIsPlatformSecretEnvKey(t *testing.T) {
 }
 
 func TestIsPlatformSecretEnvKeyCaseInsensitive(t *testing.T) {
-	for _, name := range []string{"discord_bot_token", "FamClaw_Token", "llm_api_key", "github_token"} {
+	for _, name := range []string{"discord_bot_token", "FamClaw_Token", "llm_api_key", "github_token", "famclaw_session_secret", "twilio_auth_token"} {
 		if !IsPlatformSecretEnvKey(name) {
 			t.Errorf("IsPlatformSecretEnvKey(%q) = false, want true (case-insensitive)", name)
 		}
@@ -1031,6 +1036,8 @@ func TestIsBlockedMCPEnvKey_StillStrict(t *testing.T) {
 		{"DISCORD_BOT_TOKEN", true},
 		{"TELEGRAM_BOT_TOKEN", true},
 		{"FAMCLAW_TOKEN", true},
+		{"FAMCLAW_SESSION_SECRET", true},
+		{"TWILIO_AUTH_TOKEN", true},
 		{"LLM_API_KEY", true},
 		{"GITHUB_TOKEN", true},
 		{"GH_TOKEN", true},
