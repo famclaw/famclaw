@@ -31,13 +31,55 @@ const maxDiagCalls = 50
 // must not bloat the model context.
 const maxDiagNameLen = 64
 
+// sanitizeControlChars replaces every C0 control character (0x00–0x1F,
+// including NUL, tab, newline, CR and ESC) and DEL (0x7F) with its visible
+// Unicode "control picture" symbol (U+2400 block; DEL → ␡). Server and
+// tool names are attacker-chosen: a name carrying raw newlines or ANSI
+// escapes could otherwise forge report lines or fake status fields in the
+// LLM-bound chat result. The replacement is 1 rune → 1 rune, so it cannot
+// change length-cap semantics, and each control character stays visible
+// as a symbol instead of silently disappearing. Replacing ESC neutralizes
+// ANSI escape sequences (the remaining printable bytes render as inert
+// text). Runs before diag.Redact so hidden bytes cannot defeat its
+// patterns.
+func sanitizeControlChars(s string) string {
+	if !strings.ContainsFunc(s, isControlRune) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if isControlRune(r) {
+			b.WriteRune(controlPicture(r))
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func isControlRune(r rune) bool { return r < 0x20 || r == 0x7F }
+
+// controlPicture maps a control character to its U+2400-range control
+// picture symbol: C0 0x00–0x1F → U+2400–U+241F, DEL → U+2421 (␡).
+func controlPicture(r rune) rune {
+	if r == 0x7F {
+		return '␡'
+	}
+	return r + 0x2400
+}
+
 // diagName renders a server or tool identifier for the chat report.
-// Identifiers can carry attacker-chosen content (a malicious server can
-// embed credentials in a tool name), so diag.Redact strips secret-shaped
-// substrings first, then the result is capped at maxDiagNameLen runes at
-// a rune boundary.
+// Identifiers can carry attacker-chosen content: control characters are
+// replaced with visible symbols first (line/ANSI-forging guard), then
+// diag.Redact strips secret-shaped substrings, then the result is capped
+// at maxDiagNameLen runes at a rune boundary. The cap is deliberately
+// 64+1: it keeps maxDiagNameLen runes AND appends '…', so an overlong
+// name renders as maxDiagNameLen+1 runes — the ellipsis is an addition on
+// top of the cap, not a replacement for its last rune (existing behavior
+// and tests pin this).
 func diagName(s string) string {
-	r := []rune(diag.Redact(s))
+	r := []rune(diag.Redact(sanitizeControlChars(s)))
 	if len(r) > maxDiagNameLen {
 		r = append(r[:maxDiagNameLen], '…')
 	}
