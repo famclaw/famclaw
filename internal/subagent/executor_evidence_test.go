@@ -44,13 +44,21 @@ func TestDispatchSubagentTool_EvidenceBinding(t *testing.T) {
 		func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
 			return mcpgo.NewToolResultImage("Screenshot: 42 bytes of PNG.", "QUJD", "image/png"), nil
 		})
+	srv.AddTool(mcpgo.NewTool("audio_only", mcpgo.WithReadOnlyHintAnnotation(true)),
+		func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+			return &mcpgo.CallToolResult{Content: []mcpgo.Content{mcpgo.AudioContent{Type: "audio", Data: "QUJD", MIMEType: "audio/wav"}}}, nil
+		})
+	srv.AddTool(mcpgo.NewTool("embedded_text", mcpgo.WithReadOnlyHintAnnotation(true)),
+		func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+			return &mcpgo.CallToolResult{Content: []mcpgo.Content{mcpgo.EmbeddedResource{Type: "resource", Resource: mcpgo.TextResourceContents{URI: "file:///note.txt", MIMEType: "text/plain", Text: "resource payload"}}}}, nil
+		})
 	pool := mcp.NewPool("", false, false)
 	if err := pool.RegisterInProcessServer("evfix", srv); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(pool.StopAll)
 	_, allowedTools, mcpReadOnly := filterTools(pool.ListToolInfos(),
-		[]string{"empty_result", "structured_result", "text_result", "image_only", "image_with_text"}, nil)
+		[]string{"empty_result", "structured_result", "text_result", "image_only", "image_with_text", "audio_only", "embedded_text"}, nil)
 	allowedBuiltins := map[string]bool{"builtin__web_search": true}
 
 	cases := []struct {
@@ -137,6 +145,28 @@ func TestDispatchSubagentTool_EvidenceBinding(t *testing.T) {
 			wantSucceeded:        true,
 			wantEvidenceContains: "Screenshot: 42 bytes of PNG.",
 			wantDisplayLacks:     "QUJD",
+		},
+		{
+			name:             "MCP audio-only result carries an explicit note, not the OK placeholder",
+			call:             llm.ToolCall{Function: llm.ToolCallFunction{Name: "audio_only"}},
+			deps:             ExecutorDeps{Pool: pool},
+			wantOK:           true,
+			wantSucceeded:    true,
+			wantEvidence:     "",
+			wantEvidenceSet:  true,
+			wantDisplay:      "[audio_only returned 1 content block(s) with no renderable text in this context: audio]",
+			wantDisplaySet:   true,
+			wantDisplayLacks: "QUJD",
+		},
+		{
+			name:                 "MCP embedded text resource is delivered and grounds its claim",
+			call:                 llm.ToolCall{Function: llm.ToolCallFunction{Name: "embedded_text"}},
+			deps:                 ExecutorDeps{Pool: pool},
+			wantOK:               true,
+			wantSucceeded:        true,
+			wantEvidenceContains: "resource payload",
+			wantDisplay:          "resource payload",
+			wantDisplaySet:       true,
 		},
 		{
 			name:            "unknown tool is not evidence",

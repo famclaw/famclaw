@@ -382,6 +382,18 @@ func dispatchSubagentTool(
 			log.Printf("[subagent] tool_ok: %s (structured, %s)", name, duration)
 			return structured, true, true, structured
 		}
+		if result != nil && len(result.Content) > 0 {
+			// The blocks carried payloads this context cannot render
+			// (audio, binary resources, unknown types). Surface an
+			// explicit note instead of the bare "OK" placeholder so the
+			// payload is never silently discarded. The note is
+			// scaffolding, not tool output, so it is not evidence and
+			// cannot clear the provenance gate.
+			if note := agentcore.UnrenderableContentNote(name, result.Content); note != "" {
+				log.Printf("[subagent] tool %s returned unrenderable content (%s)", name, duration)
+				return note, true, true, ""
+			}
+		}
 		log.Printf("[subagent] tool_ok: %s (no output, %s)", name, duration)
 		return "OK", true, true, ""
 	}

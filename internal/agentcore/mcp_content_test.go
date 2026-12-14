@@ -65,6 +65,20 @@ func TestSplitMCPContent(t *testing.T) {
 			name:    "empty content",
 			content: nil,
 		},
+		{
+			name: "embedded text resource contributes its text",
+			content: []mcpgo.Content{
+				mcpgo.EmbeddedResource{Type: "resource", Resource: mcpgo.TextResourceContents{URI: "file:///note.txt", MIMEType: "text/plain", Text: "resource payload"}},
+			},
+			wantText: "resource payload",
+		},
+		{
+			name: "embedded blob resource contributes no text",
+			content: []mcpgo.Content{
+				mcpgo.EmbeddedResource{Type: "resource", Resource: mcpgo.BlobResourceContents{URI: "file:///scan.pdf", MIMEType: "application/pdf", Blob: b64}},
+			},
+			wantText: "",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -82,6 +96,83 @@ func TestSplitMCPContent(t *testing.T) {
 				if strings.Contains(got, "\"") {
 					t.Errorf("image data URI must not be JSON-quoted: %q", got)
 				}
+			}
+		})
+	}
+}
+
+// TestUnrenderableContentNote pins the honest fallback for MCP content
+// blocks whose payload cannot be rendered as text: audio and binary
+// resources get an explicit note naming the tool and block kinds instead
+// of collapsing to the bare "OK" placeholder, and the note never embeds
+// base64.
+func TestUnrenderableContentNote(t *testing.T) {
+	const b64 = "ZmFrZS1zY3JlZW4tYmFzZTY0" // "fake-screen-base64"
+	cases := []struct {
+		name     string
+		toolName string
+		content  []mcpgo.Content
+		wantNote string // exact match; "" means no note
+	}{
+		{
+			name:     "text block is renderable, no note",
+			toolName: "t",
+			content:  []mcpgo.Content{mcpgo.NewTextContent("hello")},
+		},
+		{
+			name:     "empty text block is not noted",
+			toolName: "t",
+			content:  []mcpgo.Content{mcpgo.TextContent{Type: "text", Text: "  "}},
+		},
+		{
+			name:     "image block is noted by the caller, not here",
+			toolName: "t",
+			content:  []mcpgo.Content{mcpgo.ImageContent{Type: "image", Data: b64, MIMEType: "image/png"}},
+		},
+		{
+			name:     "audio block gets an explicit note",
+			toolName: "voice_note",
+			content:  []mcpgo.Content{mcpgo.AudioContent{Type: "audio", Data: b64, MIMEType: "audio/wav"}},
+			wantNote: "[voice_note returned 1 content block(s) with no renderable text in this context: audio]",
+		},
+		{
+			name:     "blob resource gets an explicit note",
+			toolName: "doc",
+			content: []mcpgo.Content{
+				mcpgo.EmbeddedResource{Type: "resource", Resource: mcpgo.BlobResourceContents{URI: "file:///scan.pdf", MIMEType: "application/pdf", Blob: b64}},
+			},
+			wantNote: "[doc returned 1 content block(s) with no renderable text in this context: resource]",
+		},
+		{
+			name:     "mixed blocks note only the unrenderable ones",
+			toolName: "mix",
+			content: []mcpgo.Content{
+				mcpgo.NewTextContent("hello"),
+				mcpgo.AudioContent{Type: "audio", Data: b64, MIMEType: "audio/wav"},
+			},
+			wantNote: "[mix returned 1 content block(s) with no renderable text in this context: audio]",
+		},
+		{
+			name:     "embedded text resource is renderable, no note",
+			toolName: "doc",
+			content: []mcpgo.Content{
+				mcpgo.EmbeddedResource{Type: "resource", Resource: mcpgo.TextResourceContents{URI: "file:///note.txt", MIMEType: "text/plain", Text: "payload"}},
+			},
+		},
+		{
+			name:     "no content, no note",
+			toolName: "t",
+			content:  nil,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := UnrenderableContentNote(tc.toolName, tc.content)
+			if got != tc.wantNote {
+				t.Errorf("note = %q, want %q", got, tc.wantNote)
+			}
+			if strings.Contains(got, b64) {
+				t.Errorf("note %q must not embed base64 payload", got)
 			}
 		})
 	}

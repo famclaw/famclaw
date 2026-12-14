@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
 	"strings"
 
@@ -66,10 +67,13 @@ func jsonStructurallyEmpty(b []byte) bool {
 }
 
 // SplitMCPContent splits an MCP tool result's content blocks into joined
-// text and base64 image payloads (returned as data: URIs). Before this,
-// the tool loop JSON-stringified result.Content wholesale, so an image
-// block arrived in the transcript as a raw base64 blob — invisible to the
-// vision path, context-window-destroying, and copied into every audit
+// text and base64 image payloads (returned as data: URIs). Embedded text
+// resources contribute their text; blocks whose payload is not renderable
+// text (audio, binary resources) are skipped here — callers surface them
+// via UnrenderableContentNote instead of silently dropping them. Before
+// this, the tool loop JSON-stringified result.Content wholesale, so an
+// image block arrived in the transcript as a raw base64 blob — invisible to
+// the vision path, context-window-destroying, and copied into every audit
 // copy of the transcript. Exported because the subagent executor applies
 // the same text-vs-image evidence rule to its MCP dispatch path.
 func SplitMCPContent(content []mcpgo.Content) (text string, images []string) {
@@ -84,9 +88,87 @@ func SplitMCPContent(content []mcpgo.Content) (text string, images []string) {
 			images = append(images, imageDataURI(block.MIMEType, block.Data))
 		case *mcpgo.ImageContent:
 			images = append(images, imageDataURI(block.MIMEType, block.Data))
+		case mcpgo.EmbeddedResource:
+			if t := embeddedResourceText(block); t != "" {
+				texts = append(texts, t)
+			}
+		case *mcpgo.EmbeddedResource:
+			if block != nil {
+				if t := embeddedResourceText(*block); t != "" {
+					texts = append(texts, t)
+				}
+			}
 		}
 	}
 	return strings.Join(texts, "\n"), images
+}
+
+// embeddedResourceText returns the text carried by an embedded resource, or
+// "" for binary (blob) payloads and unknown content shapes.
+func embeddedResourceText(r mcpgo.EmbeddedResource) string {
+	switch rc := r.Resource.(type) {
+	case mcpgo.TextResourceContents:
+		return rc.Text
+	case *mcpgo.TextResourceContents:
+		if rc != nil {
+			return rc.Text
+		}
+	}
+	return ""
+}
+
+// UnrenderableContentNote builds an honest display note for content blocks
+// that carry a payload this context cannot render — audio, binary embedded
+// resources, or block types this build does not know. Before this, such
+// blocks collapsed to the bare "OK" placeholder, silently discarding the
+// tool's payload. The note names the tool and the unrenderable block kinds
+// without ever embedding base64; it is scaffolding, not tool output, so
+// callers must not record it as evidence. Returns "" when every block is
+// empty text or a kind SplitMCPContent already renders.
+func UnrenderableContentNote(toolName string, content []mcpgo.Content) string {
+	kinds := make([]string, 0, len(content))
+	for _, c := range content {
+		if k := contentBlockKind(c); k != "" {
+			kinds = append(kinds, k)
+		}
+	}
+	if len(kinds) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("[%s returned %d content block(s) with no renderable text in this context: %s]", toolName, len(kinds), strings.Join(kinds, ", "))
+}
+
+// contentBlockKind names a content block whose payload has no renderable
+// text form, or "" when the block carries renderable text (or is empty).
+// Images return "" because the dispatch paths note them separately.
+func contentBlockKind(c mcpgo.Content) string {
+	switch block := c.(type) {
+	case mcpgo.TextContent:
+		if strings.TrimSpace(block.Text) != "" {
+			return ""
+		}
+	case *mcpgo.TextContent:
+		if block != nil && strings.TrimSpace(block.Text) != "" {
+			return ""
+		}
+	case mcpgo.ImageContent, *mcpgo.ImageContent:
+		return ""
+	case mcpgo.AudioContent, *mcpgo.AudioContent:
+		return "audio"
+	case mcpgo.EmbeddedResource:
+		if embeddedResourceText(block) != "" {
+			return ""
+		}
+		return "resource"
+	case *mcpgo.EmbeddedResource:
+		if block != nil && embeddedResourceText(*block) != "" {
+			return ""
+		}
+		return "resource"
+	default:
+		return "unsupported"
+	}
+	return ""
 }
 
 // imageDataURI formats base64 payload + mime as an OpenAI-style image_url
