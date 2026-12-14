@@ -662,8 +662,13 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 						// place: the describe request.
 						batchImages = append(batchImages, images...)
 						note := fmt.Sprintf("[screenshot returned by %s; vision description follows]", tc.Function.Name)
-						if evidence != "" {
+						if strings.TrimSpace(evidence) != "" {
 							note += ": " + evidence
+						} else {
+							// Whitespace-only text is no textual result;
+							// normalizing keeps the deferral check and the
+							// ledger's emptiness rule in agreement.
+							evidence = ""
 						}
 						toolText = note
 						if evidence == "" {
@@ -675,12 +680,21 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 						}
 					}
 					if strings.TrimSpace(evidence) == "" && len(images) == 0 {
-						// The call completed but returned no content: the model
-						// gets an honest notice, and the empty result is recorded
-						// as no evidence so it cannot clear the outbound
-						// provenance gate.
+						// The call completed but returned no renderable
+						// content: the model gets an honest notice, and the
+						// result is recorded as no evidence so it cannot
+						// clear the outbound provenance gate. Blocks whose
+						// payload this loop cannot render (audio, binary
+						// resources) are named by the notice instead of
+						// claiming nothing came back — the subagent dispatch
+						// path applies the same rule.
 						evidence = ""
 						toolText = mcpEmptyResultNote
+						if result != nil && len(result.Content) > 0 {
+							if note := UnrenderableContentNote(tc.Function.Name, result.Content); note != "" {
+								toolText = note
+							}
+						}
 					}
 					turn.ToolCalls = append(turn.ToolCalls, ToolResult{
 						ToolName:    tc.Function.Name,

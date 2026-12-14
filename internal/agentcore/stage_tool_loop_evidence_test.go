@@ -278,6 +278,92 @@ func TestStageToolLoop_ImageOnlyResultGroundsOnlyAfterDescribe(t *testing.T) {
 	}
 }
 
+// TestStageToolLoop_UnrenderableContentIsNamedNotDenied pins the review
+// finding that the empty-result notice also covered results that DID return
+// content the parent loop cannot render (audio, binary embedded resources):
+// the model was told nothing came back while the payload was silently
+// discarded. The notice must name the unrenderable blocks — the subagent
+// dispatch path applies the same rule — and still record no evidence, so
+// the provenance gate fires exactly as for a truly empty result.
+func TestStageToolLoop_UnrenderableContentIsNamedNotDenied(t *testing.T) {
+	cases := []struct {
+		name           string
+		registeredName string
+		result         *mcpgo.CallToolResult
+		wantNote       string
+	}{
+		{
+			name:           "audio block is named in the notice",
+			registeredName: "voice_note",
+			result:         &mcpgo.CallToolResult{Content: []mcpgo.Content{mcpgo.AudioContent{Type: "audio", Data: "QUJD", MIMEType: "audio/wav"}}},
+			wantNote:       "[voice_note returned 1 content block(s) with no renderable text in this context: audio]",
+		},
+		{
+			name:           "binary embedded resource is named in the notice",
+			registeredName: "doc_scan",
+			result:         &mcpgo.CallToolResult{Content: []mcpgo.Content{mcpgo.EmbeddedResource{Type: "resource", Resource: mcpgo.BlobResourceContents{URI: "file:///scan.pdf", MIMEType: "application/pdf", Blob: "QUJD"}}}},
+			wantNote:       "[doc_scan returned 1 content block(s) with no renderable text in this context: resource]",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pool, tool, chatter := evidenceMCPFixture(t, tc.registeredName, tc.result, "Done! Found 3 records.")
+			turn := runEvidenceTurn(t, pool, tool, chatter)
+
+			if got := toolMessageContent(t, chatter); got != tc.wantNote {
+				t.Errorf("tool message = %q, want %q", got, tc.wantNote)
+			}
+			if len(turn.ToolCalls) != 1 {
+				t.Fatalf("ToolCalls len = %d, want 1", len(turn.ToolCalls))
+			}
+			tr := turn.ToolCalls[0]
+			if tr.Output != tc.wantNote {
+				t.Errorf("recorded Output = %q, want the notice the model received", tr.Output)
+			}
+			if tr.Evidence != "" {
+				t.Errorf("unrenderable content recorded evidence %q, want empty — the notice must not clear the gate", tr.Evidence)
+			}
+			want := receipt.UnverifiedResultNote + "\n\nDone! Found 3 records."
+			if turn.Output != want {
+				t.Errorf("output = %q, want %q", turn.Output, want)
+			}
+		})
+	}
+}
+
+// TestStageToolLoop_WhitespaceTextWithImageGroundsAfterDescribe pins the
+// review finding that the image-only deferral checked raw `evidence == ""`
+// while the ledger treats whitespace-only evidence as empty: a
+// whitespace-only text block next to an image kept evidence "   ", skipped
+// the deferral, and left the turn ungrounded even when the describe step
+// succeeded and the description reached the model.
+func TestStageToolLoop_WhitespaceTextWithImageGroundsAfterDescribe(t *testing.T) {
+	pool, tool, _ := evidenceMCPFixture(t, "screenshot_with_ws_text",
+		&mcpgo.CallToolResult{Content: []mcpgo.Content{
+			mcpgo.NewTextContent("   "),
+			mcpgo.NewImageContent("QUJD", "image/png"),
+		}}, "")
+	chatter := &imageDescribeChatter{describeResp: "A cat sits on a mat.", answer: "All set."}
+	turn := runEvidenceTurn(t, pool, tool, chatter)
+
+	if !chatter.describeCalled {
+		t.Error("the describe step must run for an image result")
+	}
+	if len(turn.ToolCalls) != 1 {
+		t.Fatalf("ToolCalls len = %d, want 1", len(turn.ToolCalls))
+	}
+	tr := turn.ToolCalls[0]
+	if tr.Outcome != OutcomeSuccess {
+		t.Errorf("outcome = %v, want OutcomeSuccess", tr.Outcome)
+	}
+	if !strings.Contains(tr.Evidence, "A cat sits on a mat.") {
+		t.Errorf("recorded evidence = %q, want the vision description (whitespace-only text must not skip the deferral)", tr.Evidence)
+	}
+	if turn.Output != "All set." {
+		t.Errorf("output = %q, want the ungated answer (describe success grounds the claim)", turn.Output)
+	}
+}
+
 // TestStageToolLoop_BuiltinEmptySuccessDoesNotGroundClaim pins that every
 // success path obeys the evidence rule: a builtin tool_ok that returned no
 // content gives the model the same honest notice an empty MCP result gets,
