@@ -2,12 +2,12 @@ package agentcore
 
 import (
 	"context"
-	"fmt"
 	"log"
 	"strings"
 
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
 
+	"github.com/famclaw/famclaw/internal/diag"
 	"github.com/famclaw/famclaw/internal/llm"
 )
 
@@ -71,8 +71,12 @@ func describeBatchImages(ctx context.Context, client llm.Chatter, temperature fl
 	}}
 	desc, err := describeImageIfPresent(ctx, client, descMsgs, temperature, 0)
 	if err != nil {
-		log.Printf("[agentcore][tool_loop] screenshot describe failed: %v - dropping image", err)
-		return fmt.Sprintf("[vision] describe step failed (%v); screenshot dropped, not shown to you.", err)
+		// The error text is redacted for the process log, and the model-
+		// facing note is FIXED: the error (e.g. a provider status error)
+		// must never be interpolated into the next model request, which
+		// could carry provider-echoed credentials or private content.
+		log.Printf("[agentcore][tool_loop] screenshot describe failed: %s - dropping image", diag.RedactError(err))
+		return "[vision] describe step failed; screenshot dropped, not shown to you."
 	}
 	if strings.TrimSpace(desc) == "" {
 		return "[vision] describe step returned no description; screenshot dropped, not shown to you."

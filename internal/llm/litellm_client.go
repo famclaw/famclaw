@@ -17,6 +17,12 @@ import (
 const (
 	detectRequestTimeout = 5 * time.Second
 	detectRetryDelay     = 1 * time.Second
+
+	// maxModelInfoBodyBytes caps how much of a model-metadata response is
+	// buffered. The payload is a small JSON list of model settings; 1 MiB
+	// is far above any real gateway response, so a legitimately oversized
+	// or hostile body fails JSON parsing instead of exhausting memory.
+	maxModelInfoBodyBytes = 1 << 20
 )
 
 // LiteLLMClient is a thin read-only client for a LiteLLM (or
@@ -189,12 +195,23 @@ func (c *LiteLLMClient) get(ctx context.Context, path string, parse func([]byte)
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	// Check status before reading: an error body is never used, and a
+	// malicious or misconfigured endpoint must not be able to make us
+	// buffer it. The 200 body is read through a hard byte cap — model
+	// metadata is small JSON, and an oversized response must not consume
+	// memory in proportion to its size on low-memory targets. The cap is
+	// probed with a +1 sentinel byte so an oversized body is rejected
+	// explicitly (never silently truncated into a confusing JSON parse
+	// error).
+	if resp.StatusCode != http.StatusOK {
+		return nil, resp.StatusCode, fmt.Errorf("model-info endpoint %s returned %d", path, resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxModelInfoBodyBytes+1))
 	if err != nil {
 		return nil, resp.StatusCode, fmt.Errorf("reading model-info body from %s: %w", path, err)
 	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, resp.StatusCode, fmt.Errorf("model-info endpoint %s returned %d", path, resp.StatusCode)
+	if int64(len(body)) > maxModelInfoBodyBytes {
+		return nil, resp.StatusCode, fmt.Errorf("model-info body from %s exceeds %d-byte cap", path, maxModelInfoBodyBytes)
 	}
 	m, err := parse(body)
 	if err != nil {
