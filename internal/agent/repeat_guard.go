@@ -1,0 +1,81 @@
+package agent
+
+import (
+	"strings"
+
+	"github.com/famclaw/famclaw/internal/agentcore"
+	"github.com/famclaw/famclaw/internal/receipt"
+	"github.com/famclaw/famclaw/internal/store"
+)
+
+// Cross-turn repeat guard (Slice A). The Dec-12 incident showed the model
+// re-emitting a stale assistant answer verbatim across DIFFERENT user
+// messages with zero tool attempts — identical output pairs anchoring
+// themselves into the conversation history. This guard fires when the output
+// about to be delivered duplicates an assistant message already in the
+// conversation window AND no tool actually succeeded this turn: Chat
+// re-prompts ONCE with a pinned directive; a second duplicate is replaced by
+// an honest stuck message so the duplicate is never delivered or saved,
+// breaking the anchoring chain.
+//
+// Provider-neutral by construction: detection is string-structural and the
+// grounding exemption keys on recorded success receipts, never tool names —
+// MCP tool renames are invariant.
+
+// repeatGuardDirective is the pinned system directive appended to the turn
+// on the single bounded re-prompt. Double-append is guarded in Chat.
+const repeatGuardDirective = "Your previous output repeated an earlier answer verbatim without new verification this turn. Do not repeat it. Re-verify using the tools actually offered this turn; if none can verify, say so plainly."
+
+// repeatStuckMessage replaces a SECOND duplicate. It is honest, in the
+// assistant voice, and never contains the duplicate text itself.
+const repeatStuckMessage = "I caught myself repeating an earlier answer without re-verifying it — I can't confirm the current state right now. Ask me to re-check, or verify manually."
+
+// normalizeForRepeatCompare canonicalizes text for duplicate comparison:
+// case-fold and collapse all whitespace runs. Unicode-safe via
+// strings.Fields (splits on unicode.IsSpace).
+func normalizeForRepeatCompare(s string) string {
+	return strings.Join(strings.Fields(strings.ToLower(s)), " ")
+}
+
+// outputDuplicatesAssistantHistory reports whether output duplicates an
+// assistant message in the conversation window under
+// normalizeForRepeatCompare. Only assistant-role messages count: a user
+// repeating their own question is not the model anchoring. Empty output
+// never counts as a duplicate — the empty-response guard owns that case.
+func outputDuplicatesAssistantHistory(history []*store.Message, output string) bool {
+	norm := normalizeForRepeatCompare(output)
+	if norm == "" {
+		return false
+	}
+	for _, m := range history {
+		if m == nil || m.Role != "assistant" {
+			continue
+		}
+		if normalizeForRepeatCompare(m.Content) == norm {
+			return true
+		}
+	}
+	return false
+}
+
+// turnHasGroundedSuccess reports whether any tool call this turn recorded a
+// real success receipt (disposition attempted + outcome success). Grounded
+// turns are exempt: the answer IS backed by fresh verification, so repeating
+// grounded content is legitimate. Receipts, not text, decide.
+func turnHasGroundedSuccess(turn *agentcore.Turn) bool {
+	if turn == nil {
+		return false
+	}
+	led := receipt.NewClaimLedger()
+	for i := range turn.ToolCalls {
+		tr := &turn.ToolCalls[i]
+		led.Record(tr.Disposition == agentcore.DispositionAttempted && tr.Outcome == agentcore.OutcomeSuccess)
+	}
+	return led.AnySuccess()
+}
+
+// shouldRepeatGuard is the guard predicate: the output duplicates an earlier
+// assistant answer in the window and this turn recorded no tool success.
+func (a *Agent) shouldRepeatGuard(history []*store.Message, turn *agentcore.Turn) bool {
+	return turn != nil && outputDuplicatesAssistantHistory(history, turn.Output) && !turnHasGroundedSuccess(turn)
+}

@@ -657,6 +657,41 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 		}
 	}
 
+	// Slice A — cross-turn repeat guard. If the output about to be delivered
+	// duplicates an assistant answer already in the conversation window AND
+	// no tool succeeded this turn, re-prompt ONCE with a pinned directive; a
+	// second duplicate is replaced by an honest stuck message so the
+	// duplicate is never delivered or saved (breaking the identical-pairs
+	// anchoring chain from the Dec-12 incident). Grounded turns (a real
+	// tool_ok this turn) are exempt — receipts, not text, decide. Placed
+	// AFTER the fresh-search guard so it inspects the output that is actually
+	// about to be delivered. Detection is string-structural and the exemption
+	// is receipt-based: no tool names, no provider semantics, so MCP tool
+	// renames are invariant.
+	if a.shouldRepeatGuard(history, turn) {
+		n := len(turn.Messages)
+		if n == 0 || turn.Messages[n-1].Role != "system" || turn.Messages[n-1].Content != repeatGuardDirective {
+			turn.Messages = append(turn.Messages, agentcore.Message{Role: "system", Content: repeatGuardDirective})
+		}
+		// The first attempt's duplicate must not be emitted: drop its
+		// buffered tokens so only the second attempt's output (or the stuck
+		// message) reaches the gateway via the drain block below.
+		bufferedTokens = nil
+		log.Printf("[agent][%s] repeat guard fired (retry 1/1): output repeated an earlier assistant answer with no successful tool this turn", a.user.Name)
+		if err2 := pipeline.Run(ctx, turn); err2 != nil {
+			log.Printf("[agent][%s] repeat guard retry pipeline error: %v (delivering stuck message)", a.user.Name, err2)
+		} else if resp, done := a.gateOutput(ctx, turn); done {
+			return resp, nil
+		}
+		if outputDuplicatesAssistantHistory(history, turn.Output) {
+			// Second offense: replace the duplicate with the stuck message.
+			// Setting bufferedTokens to nil (already done) makes the drain
+			// emit the stuck message because turn.Output != raw ("" join).
+			log.Printf("[agent][%s] repeat guard: second duplicate — delivering stuck message", a.user.Name)
+			turn.Output = repeatStuckMessage
+		}
+	}
+
 	// Drain buffered tokens after pipeline completes.
 	// - If the output gate hard-blocked (output_blocked=true), turn.Output
 	//   is already the safe fallback message and we emit nothing.
