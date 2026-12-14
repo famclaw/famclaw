@@ -349,10 +349,16 @@ func dispatchSubagentTool(
 			return agentcore.ToolErrorDisplay(name, mcpReadOnly[name], ""), true, false, ""
 		}
 		if result != nil && len(result.Content) > 0 {
-			resultJSON, _ := json.Marshal(result.Content)
-			log.Printf("[subagent] tool_ok: %s (%s)", name, duration)
-			s := string(resultJSON)
-			return s, true, true, s
+			resultJSON, err := json.Marshal(result.Content)
+			if err == nil {
+				log.Printf("[subagent] tool_ok: %s (%s)", name, duration)
+				s := string(resultJSON)
+				return s, true, true, s
+			}
+			// Unmarshalable content is not evidence; fall through so the
+			// structured-content and no-output paths below classify the
+			// result instead of swallowing the failure.
+			log.Printf("[subagent] tool %s returned unreadable content (%s)", name, duration)
 		}
 		// A tool may return its answer solely as structured content;
 		// preserve it as evidence instead of dropping it.
