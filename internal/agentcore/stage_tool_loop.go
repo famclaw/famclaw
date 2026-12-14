@@ -353,7 +353,17 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 				// receiptPrior mirrors recordMutationReceipt's preconditions
 				// (store, user, conversation, non-read-only), so the lookup
 				// can never dereference a nil turn.User.
-				if prior := receiptPrior(ctx, deps.ReceiptStore, turn, turnReadOnly, tc.Function.Name, tc.Function.Arguments); prior != nil {
+				//
+				// Fail closed: if the replay state cannot be read, the guard
+				// cannot rule out that this mutation already ran — dispatch
+				// would risk a duplicate mutation. Block instead.
+				prior, priorErr := receiptPrior(ctx, deps.ReceiptStore, turn, turnReadOnly, tc.Function.Name, tc.Function.Arguments)
+				if priorErr != nil {
+					log.Printf("[stage_tool_loop] receipt lookup failed for %s: %v (failing closed)", tc.Function.Name, priorErr)
+					injectToolError(&llmMsgs, turn, tc, ErrReceiptUnavailable, receiptLookupFailureReason(priorErr), start)
+					continue
+				}
+				if prior != nil {
 					msg := crossTurnReceiptMessage(prior)
 					llmMsgs = append(llmMsgs, llm.Message{
 						Role:       "tool",
@@ -1116,17 +1126,39 @@ var ErrUnknownTool = errors.New("unknown tool")
 // The tool is not re-executed.
 var ErrReceiptSuppressed = errors.New("mutation already recorded in a prior turn")
 
+// ErrReceiptUnavailable is set on a ToolResult when the cross-turn receipt
+// guard cannot read the replay state (e.g. a transient database read
+// failure). The mutation is NOT dispatched: failing open here would let a
+// previously recorded mutation execute again.
+var ErrReceiptUnavailable = errors.New("mutation replay state unavailable")
+
+// receiptLookupFailureReason classifies a receipt lookup failure for the
+// model-facing message. A cancelled or expired turn context is reported as
+// what it is, not as an unreadable replay state — the same
+// misclassification pitfall resolveSubagentOutcome avoids for shutdown vs
+// timeout. Both cases still fail closed; only the wording differs.
+func receiptLookupFailureReason(err error) string {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return "turn ended before the mutation replay check completed"
+	}
+	return "mutation replay state unavailable"
+}
+
 // receiptPrior returns the cross-turn receipt that already records this
 // mutation for the current (user, conversation) scope, so the tool loop can
-// suppress the re-execution. It returns nil when no prior receipt exists or
-// when the lookup preconditions are not met.
+// suppress the re-execution. It returns (nil, nil) when no prior receipt
+// exists or when the lookup preconditions are not met.
+//
+// A non-nil error means the replay state could not be read; the caller MUST
+// fail closed (block dispatch) rather than treat it as "no receipt", which
+// would allow a previously recorded mutation to execute again.
 //
 // The preconditions mirror recordMutationReceipt exactly (non-nil store,
 // non-nil user, non-empty conversation, non-read-only tool) so the two
 // receipt paths stay consistent and neither can dereference a nil turn.User.
-func receiptPrior(ctx context.Context, store receipt.Store, turn *Turn, readOnly map[string]bool, toolName string, args map[string]any) *receipt.Receipt {
+func receiptPrior(ctx context.Context, store receipt.Store, turn *Turn, readOnly map[string]bool, toolName string, args map[string]any) (*receipt.Receipt, error) {
 	if store == nil || turn.User == nil || turn.ConvID == "" || readOnly[toolName] {
-		return nil
+		return nil, nil
 	}
 	return receipt.HasReceipt(ctx, store, turn.User.Name, turn.ConvID, toolName, args)
 }
@@ -1159,7 +1191,6 @@ func recordMutationReceipt(ctx context.Context, store receipt.Store, turn *Turn,
 		UserName:       turn.User.Name,
 		ConversationID: turn.ConvID,
 		ToolName:       tr.ToolName,
-		ArgsJSON:       receipt.CanonicalArgsJSON(tr.Args),
 		Outcome:        outcome,
 		CreatedAt:      time.Now().UTC(),
 	}

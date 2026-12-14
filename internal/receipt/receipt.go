@@ -9,7 +9,10 @@
 //
 // Provider semantics (what "calendar_create" means, what its args are) stay
 // in the connector. This package is provider-neutral: it stores the tool name
-// and args opaquely and records only the execution outcome.
+// opaquely and records only the execution outcome. The args themselves are
+// NEVER persisted — only their fingerprint (the deterministic ID) is stored,
+// so a credential passed as a mutation argument cannot survive in the
+// database. Replay dedup works entirely on the fingerprint.
 package receipt
 
 import (
@@ -18,6 +21,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"time"
@@ -51,13 +55,13 @@ func (o Outcome) String() string {
 	}
 }
 
-// Receipt records one mutation outcome.
+// Receipt records one mutation outcome. Args are deliberately absent:
+// only the fingerprint (ID) is persisted, never the raw argument values.
 type Receipt struct {
 	ID             string // deterministic 16-char hex (8 bytes of SHA-256)
 	UserName       string // owner; receipts are never shared across users
 	ConversationID string // scope; per-conversation
 	ToolName       string // opaque tool name (provider semantics stay in the connector)
-	ArgsJSON       string // canonical JSON of the args (preserves object/calendar/timezone)
 	Outcome        Outcome
 	CreatedAt      time.Time
 }
@@ -112,19 +116,24 @@ func CanonicalArgsJSON(args map[string]any) string {
 }
 
 // HasReceipt checks whether a receipt already exists for the given
-// (user, conversation, tool, args) tuple. Returns the receipt if found,
-// nil otherwise. A nil store or lookup error returns nil (the caller
-// proceeds without receipt-based suppression).
-func HasReceipt(ctx context.Context, store Store, userName, convID, toolName string, args map[string]any) *Receipt {
+// (user, conversation, tool, args) tuple. Returns (nil, nil) when no
+// receipt exists and (receipt, nil) when one is found. A nil store
+// short-circuits to (nil, nil): receipt tracking is not configured.
+//
+// A lookup error is returned as a non-nil error — callers MUST fail closed
+// (suppress dispatch) rather than treat an unreadable receipt store as
+// "no receipt", which would let a previously recorded mutation execute
+// again after a transient database read failure.
+func HasReceipt(ctx context.Context, store Store, userName, convID, toolName string, args map[string]any) (*Receipt, error) {
 	if store == nil {
-		return nil
+		return nil, nil
 	}
 	id := Fingerprint(userName, convID, toolName, args)
 	r, err := store.LookupReceipt(ctx, id)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("looking up receipt: %w", err)
 	}
-	return r
+	return r, nil
 }
 
 // UnverifiedResultNote is the language-neutral provenance disclosure used by

@@ -19,7 +19,6 @@ func seedReceipt(t *testing.T, store receipt.Store, user, conv, tool string, arg
 		UserName:       user,
 		ConversationID: conv,
 		ToolName:       tool,
-		ArgsJSON:       receipt.CanonicalArgsJSON(args),
 		Outcome:        receipt.OutcomeConfirmed,
 		CreatedAt:      time.Now().UTC(),
 	}
@@ -39,7 +38,10 @@ func TestReceiptPrior_NilUserNoPanic(t *testing.T) {
 	seedReceipt(t, store, "parent", "conv-1", "cal_create", args)
 
 	turn := &Turn{User: nil, ConvID: "conv-1"}
-	got := receiptPrior(context.Background(), store, turn, map[string]bool{}, "cal_create", args)
+	got, err := receiptPrior(context.Background(), store, turn, map[string]bool{}, "cal_create", args)
+	if err != nil {
+		t.Fatalf("nil user lookup returned error: %v", err)
+	}
 	if got != nil {
 		t.Fatalf("nil user must not look up receipts, got %+v", got)
 	}
@@ -77,7 +79,10 @@ func TestReceiptPrior_Preconditions(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			got := receiptPrior(context.Background(), c.store, c.turn, c.readOnly, c.toolName, c.args)
+			got, err := receiptPrior(context.Background(), c.store, c.turn, c.readOnly, c.toolName, c.args)
+			if err != nil {
+				t.Fatalf("receiptPrior returned error: %v", err)
+			}
 			if c.wantFound && got == nil {
 				t.Fatalf("want matched receipt, got nil")
 			}
