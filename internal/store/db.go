@@ -580,6 +580,18 @@ func (d *DB) migrate() error {
 		return fmt.Errorf("migrate map legacy dispatched reminders to delivered: %w", err)
 	}
 
+	// One-time data migration: receipt rows written before fail-closed
+	// receipt storage persisted the canonical args JSON verbatim, which could
+	// retain credentials passed as mutation arguments. Redact the content of
+	// every existing row (the column stays for schema compatibility). Replay
+	// dedup is unaffected: it works on the deterministic fingerprint ID, not
+	// on args_json. Idempotent: after the first run no row has non-empty
+	// args_json, so re-runs match nothing.
+	if _, err := d.sql.ExecContext(context.Background(),
+		`UPDATE receipts SET args_json = '' WHERE args_json != ''`); err != nil {
+		return fmt.Errorf("migrate redact legacy receipt args: %w", err)
+	}
+
 	// Phase 3.3 seed: built-in family_fact_categories. Idempotent.
 	now := time.Now().Unix()
 	if _, err := d.sql.ExecContext(context.Background(), `

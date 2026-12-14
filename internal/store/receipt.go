@@ -19,13 +19,17 @@ func isSQLiteUniqueViolation(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "UNIQUE constraint failed")
 }
 
-// RecordReceipt persists a mutation receipt. The receipt ID is the primary
-// key; a duplicate insert (replay) returns receipt.ErrExists.
+// RecordReceipt persists a mutation receipt. The receipt ID (the args
+// fingerprint) is the primary key; a duplicate insert (replay) returns
+// receipt.ErrExists. Raw arguments are NEVER persisted: the legacy
+// args_json column is kept for schema compatibility and always written
+// empty, so a credential passed as a mutation argument cannot survive in
+// the database. Replay dedup works entirely on the fingerprint ID.
 func (d *DB) RecordReceipt(ctx context.Context, r *receipt.Receipt) error {
 	_, err := d.sql.ExecContext(ctx, `
 		INSERT INTO receipts (id, user_name, conversation_id, tool_name, args_json, outcome, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
-	`, r.ID, r.UserName, r.ConversationID, r.ToolName, r.ArgsJSON, int64(r.Outcome), r.CreatedAt.UTC().Format(time.RFC3339))
+		VALUES (?, ?, ?, ?, '', ?, ?)
+	`, r.ID, r.UserName, r.ConversationID, r.ToolName, int64(r.Outcome), r.CreatedAt.UTC().Format(time.RFC3339))
 	if err != nil {
 		if isSQLiteUniqueViolation(err) {
 			return receipt.ErrExists
@@ -36,10 +40,11 @@ func (d *DB) RecordReceipt(ctx context.Context, r *receipt.Receipt) error {
 }
 
 // LookupReceipt finds a receipt by its deterministic ID.
-// Returns (nil, nil) when no receipt exists.
+// Returns (nil, nil) when no receipt exists, and a non-nil error only for
+// an actual read failure — callers fail closed on that error.
 func (d *DB) LookupReceipt(ctx context.Context, receiptID string) (*receipt.Receipt, error) {
 	row := d.sql.QueryRowContext(ctx, `
-		SELECT id, user_name, conversation_id, tool_name, args_json, outcome, created_at
+		SELECT id, user_name, conversation_id, tool_name, outcome, created_at
 		FROM receipts WHERE id = ?
 	`, receiptID)
 	var (
@@ -47,7 +52,7 @@ func (d *DB) LookupReceipt(ctx context.Context, receiptID string) (*receipt.Rece
 		outcome int64
 		created string
 	)
-	err := row.Scan(&r.ID, &r.UserName, &r.ConversationID, &r.ToolName, &r.ArgsJSON, &outcome, &created)
+	err := row.Scan(&r.ID, &r.UserName, &r.ConversationID, &r.ToolName, &outcome, &created)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return nil, nil
@@ -63,7 +68,7 @@ func (d *DB) LookupReceipt(ctx context.Context, receiptID string) (*receipt.Rece
 // ordered by creation time ascending.
 func (d *DB) ForConversation(ctx context.Context, userName, convID string) ([]*receipt.Receipt, error) {
 	rows, err := d.sql.QueryContext(ctx, `
-		SELECT id, user_name, conversation_id, tool_name, args_json, outcome, created_at
+		SELECT id, user_name, conversation_id, tool_name, outcome, created_at
 		FROM receipts
 		WHERE user_name = ? AND conversation_id = ?
 		ORDER BY created_at ASC
@@ -80,7 +85,7 @@ func (d *DB) ForConversation(ctx context.Context, userName, convID string) ([]*r
 			outcome int64
 			created string
 		)
-		if err := rows.Scan(&r.ID, &r.UserName, &r.ConversationID, &r.ToolName, &r.ArgsJSON, &outcome, &created); err != nil {
+		if err := rows.Scan(&r.ID, &r.UserName, &r.ConversationID, &r.ToolName, &outcome, &created); err != nil {
 			return nil, fmt.Errorf("scanning receipt row: %w", err)
 		}
 		r.Outcome = receipt.Outcome(outcome)

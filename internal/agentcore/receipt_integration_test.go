@@ -76,7 +76,10 @@ func TestToolLoop_CrossTurnReceiptSuppression(t *testing.T) {
 	}
 
 	// Verify a receipt was recorded.
-	got := receipt.HasReceipt(context.Background(), store, "parent", "conv-1", tool.Name, args)
+	got, err := receipt.HasReceipt(context.Background(), store, "parent", "conv-1", tool.Name, args)
+	if err != nil {
+		t.Fatalf("turn1: HasReceipt: %v", err)
+	}
 	if got == nil {
 		t.Fatal("turn1: no receipt recorded after successful mutation")
 	}
@@ -202,7 +205,10 @@ func TestToolLoop_ReadOnlyNoReceipt(t *testing.T) {
 	_ = NewStageToolLoop(deps)(context.Background(), turn)
 
 	// No receipt should be recorded for a read-only tool.
-	got := receipt.HasReceipt(context.Background(), store, "parent", "conv-1", tool.Name, args)
+	got, err := receipt.HasReceipt(context.Background(), store, "parent", "conv-1", tool.Name, args)
+	if err != nil {
+		t.Fatalf("HasReceipt: %v", err)
+	}
 	if got != nil {
 		t.Fatalf("read-only tool recorded a receipt: %+v", got)
 	}
