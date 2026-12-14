@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -598,10 +599,13 @@ func (d *DB) migrate() error {
 	// Gated by a migration_markers row so the table is scanned exactly once
 	// per database instead of on every Open. The predicate also covers a NULL
 	// args_json (a NULL comparison yields NULL, so `!= ''` alone would skip
-	// such rows), and any redacted rows are followed by a VACUUM: SQLite
-	// leaves the old bytes on freed pages after an UPDATE, so without the
-	// rewrite the secrets would still be recoverable from the file. VACUUM
-	// cannot run inside a transaction, hence the separate autocommit exec.
+	// such rows), and any redacted rows are followed by a best-effort VACUUM:
+	// SQLite leaves the old bytes on freed pages after an UPDATE, so without
+	// the rewrite the secrets would remain recoverable from the file. VACUUM
+	// needs an exclusive lock and a full file rewrite, so a failure here must
+	// not abort startup — the redaction itself is already durable; log the
+	// warning and continue. VACUUM cannot run inside a transaction, hence the
+	// separate autocommit exec.
 	var marker int
 	markerErr := d.sql.QueryRowContext(context.Background(),
 		`SELECT 1 FROM migration_markers WHERE name = 'receipts_args_redacted'`).Scan(&marker)
@@ -618,7 +622,7 @@ func (d *DB) migrate() error {
 		}
 		if n, _ := res.RowsAffected(); n > 0 {
 			if _, err := d.sql.ExecContext(context.Background(), `VACUUM`); err != nil {
-				return fmt.Errorf("migrate vacuum after receipt redaction: %w", err)
+				log.Printf("store: warning: vacuum after receipt arg redaction failed; redacted values are cleared but may remain recoverable from the database file until a vacuum succeeds: %v", err)
 			}
 		}
 		if _, err := d.sql.ExecContext(context.Background(),
