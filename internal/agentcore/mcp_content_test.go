@@ -68,7 +68,7 @@ func TestSplitMCPContent(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			text, images := splitMCPContent(tc.content)
+			text, images := SplitMCPContent(tc.content)
 			if text != tc.wantText {
 				t.Errorf("text = %q, want %q", text, tc.wantText)
 			}
@@ -137,6 +137,40 @@ func TestDescribeBatchImages_ErrorNeverReachesModelInput(t *testing.T) {
 	}
 	if strings.Contains(logBuf.String(), plantedSecret) {
 		t.Errorf("planted secret leaked into the process log: %q", logBuf.String())
+	}
+}
+
+// TestStructuredEvidenceText_EmptyContainersAreNoEvidence pins the review
+// finding that structurally empty structured content (null, {}, [], "") must
+// count as no evidence: an empty container carries no result, so it must not
+// clear the outbound provenance gate, while real values (including scalars
+// like 0 and false) remain evidence.
+func TestStructuredEvidenceText_EmptyContainersAreNoEvidence(t *testing.T) {
+	cases := []struct {
+		name   string
+		result *mcpgo.CallToolResult
+		want   string
+	}{
+		{name: "missing structured content", result: &mcpgo.CallToolResult{}, want: ""},
+		{name: "null on the wire", result: &mcpgo.CallToolResult{RawStructuredContent: []byte("null")}, want: ""},
+		{name: "empty object", result: &mcpgo.CallToolResult{StructuredContent: map[string]any{}}, want: ""},
+		{name: "empty object on the wire", result: &mcpgo.CallToolResult{RawStructuredContent: []byte("{}")}, want: ""},
+		{name: "empty array", result: &mcpgo.CallToolResult{StructuredContent: []any{}}, want: ""},
+		{name: "empty array on the wire", result: &mcpgo.CallToolResult{RawStructuredContent: []byte("[]")}, want: ""},
+		{name: "empty string", result: &mcpgo.CallToolResult{StructuredContent: ""}, want: ""},
+		{name: "empty string on the wire", result: &mcpgo.CallToolResult{RawStructuredContent: []byte(`""`)}, want: ""},
+		{name: "whitespace-only string", result: &mcpgo.CallToolResult{StructuredContent: "   "}, want: ""},
+		{name: "non-empty object is evidence", result: &mcpgo.CallToolResult{StructuredContent: map[string]any{"records": 3}}, want: `{"records":3}`},
+		{name: "non-empty array is evidence", result: &mcpgo.CallToolResult{StructuredContent: []any{"a"}}, want: `["a"]`},
+		{name: "scalar zero is evidence", result: &mcpgo.CallToolResult{StructuredContent: 0}, want: "0"},
+		{name: "scalar false is evidence", result: &mcpgo.CallToolResult{StructuredContent: false}, want: "false"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := StructuredEvidenceText(tc.result); got != tc.want {
+				t.Errorf("StructuredEvidenceText = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 

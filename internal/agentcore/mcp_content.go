@@ -26,29 +26,53 @@ const mcpEmptyResultNote = "Tool completed successfully but returned no content.
 // the result before answer generation. Prefers the original wire bytes
 // (RawStructuredContent) so numeric fidelity is preserved, falling back to
 // marshaling the decoded value. Returns "" when the result carries no
-// structured content, so callers can distinguish "no evidence" from evidence.
+// structured content or the content is structurally empty (null, {}, [], or
+// ""): an empty container holds no result and must not clear the outbound
+// provenance gate, so callers can distinguish "no evidence" from evidence.
 func StructuredEvidenceText(result *mcpgo.CallToolResult) string {
 	if result == nil {
 		return ""
 	}
-	if trimmed := bytes.TrimSpace(result.RawStructuredContent); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+	if trimmed := bytes.TrimSpace(result.RawStructuredContent); len(trimmed) > 0 && !jsonStructurallyEmpty(trimmed) {
 		return string(trimmed)
 	}
 	if result.StructuredContent != nil {
-		if b, err := json.Marshal(result.StructuredContent); err == nil {
+		if b, err := json.Marshal(result.StructuredContent); err == nil && !jsonStructurallyEmpty(b) {
 			return string(b)
 		}
 	}
 	return ""
 }
 
-// splitMCPContent splits an MCP tool result's content blocks into joined
+// jsonStructurallyEmpty reports whether compact JSON bytes are a structural
+// empty: null, {}, [], or "". Bytes that are not valid JSON are an opaque
+// value, not an empty one.
+func jsonStructurallyEmpty(b []byte) bool {
+	var v any
+	if err := json.Unmarshal(b, &v); err != nil {
+		return false
+	}
+	switch t := v.(type) {
+	case nil:
+		return true
+	case map[string]any:
+		return len(t) == 0
+	case []any:
+		return len(t) == 0
+	case string:
+		return strings.TrimSpace(t) == ""
+	}
+	return false
+}
+
+// SplitMCPContent splits an MCP tool result's content blocks into joined
 // text and base64 image payloads (returned as data: URIs). Before this,
 // the tool loop JSON-stringified result.Content wholesale, so an image
 // block arrived in the transcript as a raw base64 blob — invisible to the
 // vision path, context-window-destroying, and copied into every audit
-// copy of the transcript.
-func splitMCPContent(content []mcpgo.Content) (text string, images []string) {
+// copy of the transcript. Exported because the subagent executor applies
+// the same text-vs-image evidence rule to its MCP dispatch path.
+func SplitMCPContent(content []mcpgo.Content) (text string, images []string) {
 	var texts []string
 	for _, c := range content {
 		switch block := c.(type) {

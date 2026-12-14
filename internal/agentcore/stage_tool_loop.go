@@ -622,7 +622,7 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 				} else {
 					var images []string
 					if result != nil && len(result.Content) > 0 {
-						toolText, images = splitMCPContent(result.Content)
+						toolText, images = SplitMCPContent(result.Content)
 					}
 					if strings.TrimSpace(toolText) == "" {
 						// A tool may return its answer solely as structured

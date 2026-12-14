@@ -111,6 +111,16 @@ func TestStageToolLoop_EmptySuccessDoesNotGroundClaim(t *testing.T) {
 			registeredName: "ws_query",
 			result:         mcpgo.NewToolResultText("   "),
 		},
+		{
+			name:           "empty-object structured content supplies no evidence",
+			registeredName: "empty_obj_tool",
+			result:         &mcpgo.CallToolResult{StructuredContent: map[string]any{}},
+		},
+		{
+			name:           "empty-array structured content supplies no evidence",
+			registeredName: "empty_arr_tool",
+			result:         &mcpgo.CallToolResult{StructuredContent: []any{}},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -36,13 +36,21 @@ func TestDispatchSubagentTool_EvidenceBinding(t *testing.T) {
 		func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
 			return mcpgo.NewToolResultText("hello"), nil
 		})
+	srv.AddTool(mcpgo.NewTool("image_only", mcpgo.WithReadOnlyHintAnnotation(true)),
+		func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+			return &mcpgo.CallToolResult{Content: []mcpgo.Content{mcpgo.NewImageContent("QUJD", "image/png")}}, nil
+		})
+	srv.AddTool(mcpgo.NewTool("image_with_text", mcpgo.WithReadOnlyHintAnnotation(true)),
+		func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+			return mcpgo.NewToolResultImage("Screenshot: 42 bytes of PNG.", "QUJD", "image/png"), nil
+		})
 	pool := mcp.NewPool("", false, false)
 	if err := pool.RegisterInProcessServer("evfix", srv); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(pool.StopAll)
 	_, allowedTools, mcpReadOnly := filterTools(pool.ListToolInfos(),
-		[]string{"empty_result", "structured_result", "text_result"}, nil)
+		[]string{"empty_result", "structured_result", "text_result", "image_only", "image_with_text"}, nil)
 	allowedBuiltins := map[string]bool{"builtin__web_search": true}
 
 	cases := []struct {
@@ -106,6 +114,23 @@ func TestDispatchSubagentTool_EvidenceBinding(t *testing.T) {
 			wantOK:               true,
 			wantSucceeded:        true,
 			wantEvidenceContains: "hello",
+		},
+		{
+			name:            "MCP image-only result is not evidence",
+			call:            llm.ToolCall{Function: llm.ToolCallFunction{Name: "image_only"}},
+			deps:            ExecutorDeps{Pool: pool},
+			wantOK:          true,
+			wantSucceeded:   true,
+			wantEvidence:    "",
+			wantEvidenceSet: true,
+		},
+		{
+			name:                 "MCP image+text result is grounded by its text",
+			call:                 llm.ToolCall{Function: llm.ToolCallFunction{Name: "image_with_text"}},
+			deps:                 ExecutorDeps{Pool: pool},
+			wantOK:               true,
+			wantSucceeded:        true,
+			wantEvidenceContains: "Screenshot: 42 bytes of PNG.",
 		},
 		{
 			name:            "unknown tool is not evidence",

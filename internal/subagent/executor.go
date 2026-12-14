@@ -353,7 +353,15 @@ func dispatchSubagentTool(
 			if err == nil {
 				log.Printf("[subagent] tool_ok: %s (%s)", name, duration)
 				s := string(resultJSON)
-				return s, true, true, s
+				// Evidence is the textual result only: image blocks marshal to
+				// a non-empty array, but no textual result reached the model
+				// and the subagent has no vision describe step to ground a
+				// description, so an image-only result is not evidence.
+				evidence := ""
+				if text, _ := agentcore.SplitMCPContent(result.Content); strings.TrimSpace(text) != "" {
+					evidence = text
+				}
+				return s, true, true, evidence
 			}
 			// Unmarshalable content is not evidence; fall through so the
 			// structured-content and no-output paths below classify the
