@@ -297,7 +297,10 @@ The built-in file tools (`file_read`, `file_write`, `file_stat`, `file_list`) ar
 
 ### Environment variable handling
 
-The sandbox launcher constructs a minimal environment for the subprocess using only a hardcoded allowlist of safe variables. The `BuildAllowlist` function (used by both the launcher and the MCP client) ensures that no FamClaw secrets (e.g., `FAMCLAW_LLM_API_KEY`, `*_TOKEN` variables) are passed to the subprocess.
+The sandbox launcher constructs a minimal environment for the subprocess using only a hardcoded allowlist of safe variables (`HOME`, `LANG`, `PATH`, `TZ`). The `BuildAllowlist` function (used by both the launcher and the MCP client) applies a two-tier secret policy:
+
+- **Inherited host environment:** only the base allowlist is read, and every name is re-checked against the strict blocklist (`config.IsBlockedMCPEnvKey`: the exact platform-secret map, any `FAMCLAW_*` name, any `*_BOT_TOKEN`/`*_TOKEN` name), so host secrets can never leak into an MCP child by inheritance.
+- **Explicitly configured per-skill credentials (`skills.credentials.<server>`):** a name passes to the skill's own subprocess unless it is a platform secret by construction (`config.IsPlatformSecretEnvKey`: the exact map, the reserved `FAMCLAW_*` prefix, any `*_BOT_TOKEN` suffix). All other names are intentionally treated as the skill's own third-party credentials (e.g. `TRELLO_TOKEN`, `TRELLO_API_KEY`) — blanket suffix rules would strip legitimate per-skill keys, the failure class this policy avoids. When FamClaw adopts a new host secret, its exact name is added to the map or it is placed under the `FAMCLAW_*` namespace, which fails closed automatically.
 
 ## Web Fetch and Search Security Model
 

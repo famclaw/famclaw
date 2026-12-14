@@ -999,10 +999,18 @@ func TestIsPlatformSecretEnvKey(t *testing.T) {
 		{"FAMCLAW_SESSION_SECRET", true},
 		{"FAMCLAW_DB_PASSWORD", true},
 		{"FAMCLAW_NOTARY_KEY", true},
-		// Per-skill service tokens: NOT platform secrets.
+		// Per-skill service tokens: NOT platform secrets. Generic
+		// third-party names are intentionally allowed as per-skill
+		// credentials — blanket suffix rules would strip them (see
+		// docs/SECURITY_MODEL.md, Environment variable handling).
 		{"TRELLO_TOKEN", false},
 		{"NOTION_TOKEN", false},
 		{"TRELLO_API_KEY", false},
+		{"AZURE_OPENAI_API_KEY", false},
+		{"OPENROUTER_API_KEY", false},
+		{"SESSION_SECRET", false},
+		{"DB_PASSWORD", false},
+		{"VAULT_KEY", false},
 		{"PATH", false},
 		{"HOME", false},
 	}

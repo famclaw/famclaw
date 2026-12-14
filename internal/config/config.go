@@ -622,6 +622,24 @@ var platformSecretEnvKeys = map[string]struct{}{
 // (e.g. TRELLO_TOKEN, NOTION_TOKEN) are NOT platform secrets: when an
 // operator configures them under skills.credentials.<server>, they are that
 // skill's own credential and pass through to its subprocess.
+//
+// Blocked-by-construction rules (fail closed):
+//   - the exact names in platformSecretEnvKeys above;
+//   - any FAMCLAW_* name (the namespace is reserved for platform secrets, so
+//     a newly added platform secret is blocked before anyone edits the map);
+//   - any *_BOT_TOKEN name.
+//
+// Intentionally allowed: every other name. Names not matching the rules above
+// are treated as the skill's OWN third-party credentials when an operator
+// lists them under skills.credentials.<server> (e.g. TRELLO_API_KEY,
+// AZURE_OPENAI_API_KEY, OPENROUTER_API_KEY, SESSION_SECRET) and pass through
+// to that skill's subprocess. This is deliberate: blanket suffix rules
+// (_API_KEY/_SECRET/_PASSWORD/_SALT) would strip legitimate per-skill keys —
+// the same failure class as the 2026-12-10 TRELLO_TOKEN incident this
+// two-tier policy fixes. Governance: when FamClaw adopts a new host secret,
+// add its exact name to platformSecretEnvKeys or name it under FAMCLAW_*
+// (blocked automatically); never rely on suffix matching at this gate. The
+// strict inherited-env predicate IsBlockedMCPEnvKey remains broader.
 func IsPlatformSecretEnvKey(name string) bool {
 	upper := strings.ToUpper(name)
 	if _, ok := platformSecretEnvKeys[upper]; ok {
