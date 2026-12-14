@@ -426,6 +426,14 @@ func (d *DB) migrate() error {
 		);
 		CREATE INDEX IF NOT EXISTS idx_receipts_user_conv ON receipts(user_name, conversation_id);
 
+		-- One-time data-migration markers: name is a stable migration id,
+		-- applied_at an RFC3339 timestamp. Guards one-shot backfills/redactions
+		-- so they run exactly once instead of scanning on every Open.
+		CREATE TABLE IF NOT EXISTS migration_markers (
+			name       TEXT PRIMARY KEY,
+			applied_at TEXT NOT NULL
+		);
+
 		-- Phase 5 — recurring schedules and their occurrence ledger.
 		-- schedules holds the recurrence definition; next_fire_at is
 		-- precomputed in UTC by the reminder layer
@@ -585,11 +593,39 @@ func (d *DB) migrate() error {
 	// retain credentials passed as mutation arguments. Redact the content of
 	// every existing row (the column stays for schema compatibility). Replay
 	// dedup is unaffected: it works on the deterministic fingerprint ID, not
-	// on args_json. Idempotent: after the first run no row has non-empty
-	// args_json, so re-runs match nothing.
-	if _, err := d.sql.ExecContext(context.Background(),
-		`UPDATE receipts SET args_json = '' WHERE args_json != ''`); err != nil {
-		return fmt.Errorf("migrate redact legacy receipt args: %w", err)
+	// on args_json.
+	//
+	// Gated by a migration_markers row so the table is scanned exactly once
+	// per database instead of on every Open. The predicate also covers a NULL
+	// args_json (a NULL comparison yields NULL, so `!= ''` alone would skip
+	// such rows), and any redacted rows are followed by a VACUUM: SQLite
+	// leaves the old bytes on freed pages after an UPDATE, so without the
+	// rewrite the secrets would still be recoverable from the file. VACUUM
+	// cannot run inside a transaction, hence the separate autocommit exec.
+	var marker int
+	markerErr := d.sql.QueryRowContext(context.Background(),
+		`SELECT 1 FROM migration_markers WHERE name = 'receipts_args_redacted'`).Scan(&marker)
+	if markerErr != nil && !errors.Is(markerErr, sql.ErrNoRows) {
+		return fmt.Errorf("migrate check receipt redaction marker: %w", markerErr)
+	}
+	if markerErr == nil {
+		// Already redacted on a previous Open — skip the scan entirely.
+	} else {
+		res, err := d.sql.ExecContext(context.Background(),
+			`UPDATE receipts SET args_json = '' WHERE args_json IS NULL OR args_json != ''`)
+		if err != nil {
+			return fmt.Errorf("migrate redact legacy receipt args: %w", err)
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			if _, err := d.sql.ExecContext(context.Background(), `VACUUM`); err != nil {
+				return fmt.Errorf("migrate vacuum after receipt redaction: %w", err)
+			}
+		}
+		if _, err := d.sql.ExecContext(context.Background(),
+			`INSERT OR IGNORE INTO migration_markers (name, applied_at) VALUES ('receipts_args_redacted', ?)`,
+			time.Now().UTC().Format(time.RFC3339)); err != nil {
+			return fmt.Errorf("migrate record receipt redaction marker: %w", err)
+		}
 	}
 
 	// Phase 3.3 seed: built-in family_fact_categories. Idempotent.

@@ -353,7 +353,7 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 				prior, priorErr := receiptPrior(ctx, deps.ReceiptStore, turn, turnReadOnly, tc.Function.Name, tc.Function.Arguments)
 				if priorErr != nil {
 					log.Printf("[stage_tool_loop] receipt lookup failed for %s: %v (failing closed)", tc.Function.Name, priorErr)
-					injectToolError(&llmMsgs, turn, tc, ErrReceiptUnavailable, "mutation replay state unavailable", start)
+					injectToolError(&llmMsgs, turn, tc, ErrReceiptUnavailable, receiptLookupFailureReason(priorErr), start)
 					continue
 				}
 				if prior != nil {
@@ -1060,6 +1060,18 @@ var ErrReceiptSuppressed = errors.New("mutation already recorded in a prior turn
 // failure). The mutation is NOT dispatched: failing open here would let a
 // previously recorded mutation execute again.
 var ErrReceiptUnavailable = errors.New("mutation replay state unavailable")
+
+// receiptLookupFailureReason classifies a receipt lookup failure for the
+// model-facing message. A cancelled or expired turn context is reported as
+// what it is, not as an unreadable replay state — the same
+// misclassification pitfall resolveSubagentOutcome avoids for shutdown vs
+// timeout. Both cases still fail closed; only the wording differs.
+func receiptLookupFailureReason(err error) string {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return "turn ended before the mutation replay check completed"
+	}
+	return "mutation replay state unavailable"
+}
 
 // receiptPrior returns the cross-turn receipt that already records this
 // mutation for the current (user, conversation) scope, so the tool loop can

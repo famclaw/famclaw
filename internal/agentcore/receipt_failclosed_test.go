@@ -3,6 +3,7 @@ package agentcore
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/famclaw/famclaw/internal/config"
@@ -119,6 +120,31 @@ func TestReceiptHasReceipt_LookupErrorIsReturned(t *testing.T) {
 			}
 			if err != nil && got != nil {
 				t.Errorf("error path must not return a receipt, got %+v", got)
+			}
+		})
+	}
+}
+
+// TestReceiptLookupFailureReason verifies that a cancelled/expired turn
+// context is not mislabelled as an unreadable replay state — the same
+// shutdown-vs-timeout misclassification the resolveSubagentOutcome helper
+// avoids. Every case still fails closed; only the wording differs.
+func TestReceiptLookupFailureReason(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"cancelled context", fmt.Errorf("looking up receipt: %w", context.Canceled), "turn ended before the mutation replay check completed"},
+		{"deadline exceeded", fmt.Errorf("looking up receipt: %w", context.DeadlineExceeded), "turn ended before the mutation replay check completed"},
+		{"bare cancelled context", context.Canceled, "turn ended before the mutation replay check completed"},
+		{"genuine store failure", errors.New("disk I/O timeout"), "mutation replay state unavailable"},
+		{"wrapped store failure", fmt.Errorf("query: %w", errors.New("database is locked")), "mutation replay state unavailable"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := receiptLookupFailureReason(c.err); got != c.want {
+				t.Errorf("receiptLookupFailureReason(%v) = %q, want %q", c.err, got, c.want)
 			}
 		})
 	}

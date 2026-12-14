@@ -207,7 +207,9 @@ func TestReceiptMigration_RedactsLegacyArgs(t *testing.T) {
 	id := receipt.Fingerprint("parent", "conv-1", "calendar_create", args)
 
 	// Seed a legacy DB: one receipt row carrying raw args content, written
-	// the old way (verbatim args_json).
+	// the old way (verbatim args_json). The redaction migration is
+	// marker-gated, so remove the marker this Open stamped to simulate a
+	// database that predates the migration.
 	legacy, err := Open(path)
 	if err != nil {
 		t.Fatal(err)
@@ -217,6 +219,10 @@ func TestReceiptMigration_RedactsLegacyArgs(t *testing.T) {
 		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		id, "parent", "conv-1", "calendar_create", `{"api_token":"legacy-secret-value"}`, 1,
 		time.Now().UTC().Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := legacy.SQL().ExecContext(ctx,
+		`DELETE FROM migration_markers WHERE name = 'receipts_args_redacted'`); err != nil {
 		t.Fatal(err)
 	}
 	if err := legacy.Close(); err != nil {
@@ -236,6 +242,17 @@ func TestReceiptMigration_RedactsLegacyArgs(t *testing.T) {
 	}
 	if storedArgs != "" {
 		t.Errorf("legacy args_json = %q after migration, want empty (redacted)", storedArgs)
+	}
+
+	// The redaction is marker-gated: exactly one marker row records that it
+	// ran, so later Opens skip the scan instead of re-scanning the table.
+	var markers int
+	if err := db.SQL().QueryRowContext(ctx,
+		`SELECT count(*) FROM migration_markers WHERE name = 'receipts_args_redacted'`).Scan(&markers); err != nil {
+		t.Fatalf("reading migration marker: %v", err)
+	}
+	if markers != 1 {
+		t.Errorf("migration_markers rows = %d, want 1", markers)
 	}
 
 	// Fingerprint-based replay dedup survives: the receipt is still
