@@ -631,7 +631,14 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 	// does not fire, so the recorded execution outcome is preserved. This
 	// backstop also covers the very first turn, where there is no prior
 	// "try again" intent to trigger Fix 1.
+	// The reconsideration contract is exactly one automatic re-prompt per
+	// turn. Both guards below can fire on the same output (an incident
+	// fixture that both claims inability and duplicates a prior answer);
+	// this flag records that the fresh-search guard already spent the turn's
+	// budget so the repeat guard never triggers a second pipeline run.
+	retried := false
 	if a.shouldFreshSearchRetry(turn) {
+		retried = true
 		prevOutput, prevTokens := turn.Output, bufferedTokens
 		// Guard against a double-append: when Fix 1 (retry-intent, above)
 		// already injected the fresh-search directive this turn, it is the
@@ -683,7 +690,16 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 		// buffered tokens so only the second attempt's output (or the stuck
 		// message) reaches the gateway via the drain block below.
 		bufferedTokens = nil
-		if turnHasRecordedToolAttempt(turn) {
+		if retried {
+			// The fresh-search guard above already spent this turn's single
+			// automatic re-prompt. Re-running the pipeline again would be a
+			// second reconsideration in one turn (contradicting the
+			// exactly-once contract and doubling LLM cost on the worst-case
+			// path), so replace the duplicate with the accurate stuck
+			// message instead of re-prompting.
+			log.Printf("[agent][%s] repeat guard: re-prompt budget already spent this turn (fresh-search retry ran) — delivering stuck message instead of a second re-prompt", a.user.Name)
+			turn.Output = repeatGuardStuckMessageFor(turn)
+		} else if turnHasRecordedToolAttempt(turn) {
 			// Defense in depth: a tool interaction is already recorded this
 			// turn (failed, uncertain, denied, skipped, pending, or success
 			// without evidence). Re-running the pipeline could re-execute a

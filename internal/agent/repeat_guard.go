@@ -39,6 +39,13 @@ const repeatStuckMessage = "I caught myself repeating an earlier answer without 
 // provenance gate deliberately records empty evidence as no evidence).
 const repeatToolSucceededStuckMessage = "A tool ran for me this turn, but it returned no verifiable result — and I caught myself repeating an earlier answer instead of re-checking. I can't confirm the current state right now. Ask me to re-check, or verify manually."
 
+// repeatToolBlockedStuckMessage replaces a duplicate on a turn where the tool
+// interaction never executed — denied, awaiting approval (pending), or
+// skipped. It must say so plainly instead of implying the model merely chose
+// to repeat itself: the action was blocked, and re-checking requires
+// resolving the block first (answer-reliability: never hide the real reason).
+const repeatToolBlockedStuckMessage = "The action I needed for this turn was blocked — denied, skipped, or awaiting approval — so I can't confirm the current state right now, and I won't repeat an earlier answer in place of verifying it. Ask me to re-check once the action is unblocked, or verify manually."
+
 // minRepeatGuardDuplicateRunes is the minimum normalized length (in runes) an
 // output must have to count as a stale re-emission. Short boilerplate replies
 // ("Yes, it's on your calendar.", "Sure — done.", "You're welcome.") can be
@@ -102,14 +109,37 @@ func (a *Agent) shouldRepeatGuard(history []*store.Message, turn *agentcore.Turn
 }
 
 // repeatGuardStuckMessageFor picks the accurate stuck message for a turn the
-// repeat guard is suppressing: when a tool DID run and succeed this turn
-// (even without verifiable evidence), the message must acknowledge that a
-// tool ran rather than imply no verification happened.
+// repeat guard is suppressing. The message must reflect what actually
+// happened: a tool that ran without verifiable evidence gets a message
+// acknowledging that; a tool that never executed (denied, pending approval,
+// skipped) gets a message naming the block rather than implying the model
+// simply repeated itself; otherwise the plain stuck message.
 func repeatGuardStuckMessageFor(turn *agentcore.Turn) string {
 	if turnHasToolSuccess(turn) {
 		return repeatToolSucceededStuckMessage
 	}
+	if turnHasBlockedToolCall(turn) {
+		return repeatToolBlockedStuckMessage
+	}
 	return repeatStuckMessage
+}
+
+// turnHasBlockedToolCall reports whether any tool call this turn was blocked
+// BEFORE executing — denied, awaiting approval (pending), or skipped. On such
+// turns the stuck message must name the block instead of implying the model
+// chose to repeat an earlier answer.
+func turnHasBlockedToolCall(turn *agentcore.Turn) bool {
+	if turn == nil {
+		return false
+	}
+	for i := range turn.ToolCalls {
+		tr := &turn.ToolCalls[i]
+		switch tr.Disposition {
+		case agentcore.DispositionDenied, agentcore.DispositionPending, agentcore.DispositionSkipped:
+			return true
+		}
+	}
+	return false
 }
 
 // turnHasToolSuccess reports whether any tool call this turn recorded an

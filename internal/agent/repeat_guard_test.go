@@ -26,6 +26,13 @@ import (
 // answer the model re-emitted verbatim in the incident.
 const repeatGuardStaleText = "OK, I just verified — there are two events on the calendar for tomorrow (Sunday). Both are on your primary calendar, 10:00 AM to 12:15 PM. This is likely a sync delay. Want me to delete the duplicate?"
 
+// doubleGuardText is an incident-shaped output that trips BOTH automatic
+// guards at once: it claims inability (fresh-search marker "i can't check")
+// AND duplicates a seeded assistant answer above the length floor. The
+// fresh-search guard spends the turn's single re-prompt with it; the repeat
+// guard must then deliver the stuck message without a second pipeline run.
+const doubleGuardText = "I can't check the calendar right now — the search tool is unavailable, but earlier I verified there are two events on your calendar for tomorrow, both on the primary calendar. This is likely a sync delay."
+
 // repeatGuardStuckWant is the honest assistant-voice stuck message expected
 // on the second offense. It must never contain the duplicate.
 const repeatGuardStuckWant = "I caught myself repeating an earlier answer without re-verifying it — I can't confirm the current state right now. Ask me to re-check, or verify manually."
@@ -153,10 +160,12 @@ func TestRepeatGuardStuckMessageFor(t *testing.T) {
 		{name: "tool succeeded with evidence acknowledges the tool ran", turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "t", Disposition: agentcore.DispositionAttempted, Outcome: agentcore.OutcomeSuccess, Evidence: `{"records":["a"]}`}}}, want: repeatToolSucceededStuckMessage},
 		{name: "failed tool attempt", turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "t", Disposition: agentcore.DispositionAttempted, Outcome: agentcore.OutcomeFailure}}}, want: repeatStuckMessage},
 		{name: "uncertain outcome", turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "t", Disposition: agentcore.DispositionAttempted, Outcome: agentcore.OutcomeUnknown}}}, want: repeatStuckMessage},
-		{name: "denied tool", turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "t", Disposition: agentcore.DispositionDenied}}}, want: repeatStuckMessage},
-		{name: "skipped tool", turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "t", Disposition: agentcore.DispositionSkipped}}}, want: repeatStuckMessage},
-		{name: "pending approval", turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "t", Disposition: agentcore.DispositionPending}}}, want: repeatStuckMessage},
+		{name: "denied tool names the block", turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "t", Disposition: agentcore.DispositionDenied}}}, want: repeatToolBlockedStuckMessage},
+		{name: "skipped tool names the block", turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "t", Disposition: agentcore.DispositionSkipped}}}, want: repeatToolBlockedStuckMessage},
+		{name: "pending approval names the block", turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "t", Disposition: agentcore.DispositionPending}}}, want: repeatToolBlockedStuckMessage},
 		{name: "one success among failures acknowledges the tool ran", turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "a", Disposition: agentcore.DispositionAttempted, Outcome: agentcore.OutcomeFailure}, {ToolName: "b", Disposition: agentcore.DispositionAttempted, Outcome: agentcore.OutcomeSuccess}}}, want: repeatToolSucceededStuckMessage},
+		{name: "success outranks a blocked call in the same turn", turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "a", Disposition: agentcore.DispositionAttempted, Outcome: agentcore.OutcomeSuccess}, {ToolName: "b", Disposition: agentcore.DispositionPending}}}, want: repeatToolSucceededStuckMessage},
+		{name: "blocked plus failed attempt still names the block", turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "a", Disposition: agentcore.DispositionDenied}, {ToolName: "b", Disposition: agentcore.DispositionAttempted, Outcome: agentcore.OutcomeFailure}}}, want: repeatToolBlockedStuckMessage},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -263,6 +272,11 @@ func TestRepeatGuard_RealChat(t *testing.T) {
 		// wantSavedNotDuplicate asserts the stored assistant message for this
 		// turn is not the duplicate.
 		wantSavedNotDuplicate bool
+		// seededDup names the duplicate text the seed history contains; when
+		// wantSavedNotDuplicate is set, exactly two seeded copies must remain
+		// stored and the turn must save the stuck message instead of a third.
+		// Empty defaults to the stale fixture.
+		seededDup string
 		// wantNotBareDuplicate asserts the delivered content is NOT exactly
 		// the duplicate (a provenance note or the stuck message may lead it).
 		wantNotBareDuplicate bool
@@ -363,6 +377,25 @@ func TestRepeatGuard_RealChat(t *testing.T) {
 			wantNoDirective:      true,
 		},
 		{
+			// Incident shape that trips BOTH automatic guards at once: the
+			// output claims inability (fresh-search marker) AND duplicates a
+			// seeded assistant answer. The fresh-search guard spends the
+			// turn's single re-prompt budget; the repeat guard must then
+			// deliver the stuck message WITHOUT a second pipeline run
+			// (exactly-once reconsideration contract).
+			name:      "both_guards_fire_single_reprompt_only",
+			seed:      [][2]string{{"assistant", doubleGuardText}, {"assistant", doubleGuardText}},
+			userMsg:   "are you sure you checked?",
+			toolName:  "record_lookup",
+			script:    []*llm.Message{{Role: "assistant", Content: doubleGuardText}, {Role: "assistant", Content: doubleGuardText}},
+			want:      repeatStuckMessage,
+			wantCall:  2,
+			seededDup: doubleGuardText,
+			// The stuck message replaces the duplicate in storage too: exactly
+			// the two seeded copies remain, never a third.
+			wantSavedNotDuplicate: true,
+		},
+		{
 			// The bounded re-prompt itself errors (script exhausted here,
 			// standing in for a model timeout). The first attempt's tokens
 			// were already dropped, so the stuck message — not the failed
@@ -435,6 +468,10 @@ func TestRepeatGuard_RealChat(t *testing.T) {
 				}
 			}
 			if tc.wantSavedNotDuplicate {
+				dupText := tc.seededDup
+				if dupText == "" {
+					dupText = stale
+				}
 				hist, err := db.GetConversationHistory("repeat-guard-conv", 100)
 				if err != nil {
 					t.Fatal(err)
@@ -444,13 +481,13 @@ func TestRepeatGuard_RealChat(t *testing.T) {
 				for _, m := range hist {
 					if m.Role == "assistant" {
 						lastAssistant = m.Content
-						if normalizeForRepeatCompare(m.Content) == normalizeForRepeatCompare(stale) {
+						if normalizeForRepeatCompare(m.Content) == normalizeForRepeatCompare(dupText) {
 							dupCount++
 						}
 					}
 				}
 				if dupCount != 2 {
-					t.Errorf("stored copies of the stale duplicate = %d, want exactly 2 (seeded only; the turn must save the stuck message, not a third copy)", dupCount)
+					t.Errorf("stored copies of the duplicate = %d, want exactly 2 (seeded only; the turn must save the stuck message, not a third copy)", dupCount)
 				}
 				if lastAssistant != stuck {
 					t.Errorf("stored assistant message = %q, want the stuck message %q", lastAssistant, stuck)
