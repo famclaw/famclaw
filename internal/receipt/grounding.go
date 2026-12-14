@@ -157,7 +157,8 @@ func UngroundedIDs(answer string, grounded []string) []string {
 // whose object points at in-reply content ("the helper below"), artifact-capable
 // claims whose object does not look like a concrete external entity ("I have
 // added error handling to the function", "I've created a summary"), and claims
-// the grounded corpus already carries verbatim.
+// the grounded corpus already carries in full (verb + object window, not just
+// a shared verb phrase).
 func HasUngroundedClaim(answer string, grounded []string) bool {
 	if strings.TrimSpace(answer) == "" {
 		return false
@@ -174,7 +175,7 @@ func HasUngroundedClaim(answer string, grounded []string) bool {
 
 // mutationClaimUngrounded reports whether answer contains a first-person
 // completed-mutation claim that is neither a question form, an in-reply
-// artifact reference, nor present verbatim in the lowercased corpus.
+// artifact reference, nor carried in full by the lowercased corpus.
 // Externally-mutating verbs (sent/booked/paid/...) always fire when
 // ungrounded. Artifact-capable verbs (created/added/saved/removed/
 // registered) use an inverted heuristic: they fire only when the claim's
@@ -210,8 +211,24 @@ func verbTail(answer string, end int) string {
 	return tail
 }
 
+// claimText returns the lowercased claim carried by the mutation verb at loc:
+// the verb phrase plus the words following it up to the first punctuation —
+// the claim's object window. Grounding compares against THIS text, not just
+// the bare verb phrase: a corpus that happens to contain "i sent" (the user
+// mentioning they sent a package) must not ground a fabricated "I sent the
+// payment" claim about a different object.
+func claimText(answer string, loc []int) string {
+	for i := loc[1]; i < len(answer); i++ {
+		switch answer[i] {
+		case '.', ',', ';', ':', '!', '?', '\n':
+			return strings.ToLower(answer[loc[0]:i])
+		}
+	}
+	return strings.ToLower(answer[loc[0]:])
+}
+
 // ungroundedMutationAt reports whether the mutation claim starting at loc is
-// neither a question form nor present verbatim in the lowercased corpus.
+// neither a question form nor carried in full by the lowercased corpus.
 func ungroundedMutationAt(answer, corpus string, loc []int) bool {
 	// Question forms ("Have I deleted anything?") are not claims.
 	prefix := strings.ToLower(strings.TrimRight(answer[:loc[0]], " \t"))
@@ -219,8 +236,10 @@ func ungroundedMutationAt(answer, corpus string, loc []int) bool {
 		return false
 	}
 	// A claim the grounded corpus already carries verbatim is truthful
-	// recall of an earlier, actually-reported action.
-	if strings.Contains(corpus, strings.ToLower(answer[loc[0]:loc[1]])) {
+	// recall of an earlier, actually-reported action. The comparison uses
+	// the full claim (verb + object window), not just the verb phrase, so a
+	// shared verb with a different object stays ungrounded.
+	if strings.Contains(corpus, claimText(answer, loc)) {
 		return false
 	}
 	return true

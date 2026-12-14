@@ -311,6 +311,57 @@ func TestUngroundedClaimGuardEndToEnd(t *testing.T) {
 	}
 }
 
+// TestUngroundedClaimGuard_FailedFix3RetryStillDiscloses pins the Fix 3 /
+// Fix 4 interaction: when the fresh-search retry's pipeline itself errors
+// (attempt 2 never produces an answer), attempt 1's output is restored and
+// Fix 4 must STILL get its bounded re-prompt. A fabricated zero-tool-call
+// answer must not ship with neither re-prompt nor disclosure just because
+// Fix 3 already spent its (failed) attempt.
+func TestUngroundedClaimGuard_FailedFix3RetryStillDiscloses(t *testing.T) {
+	const combined = "I'm unable to check the records right now, but I've sent the message to the group."
+	model := &staleSearchChatter{script: []*llm.Message{
+		{Role: "assistant", Content: combined},
+	}}
+	db, err := store.Open(filepath.Join(t.TempDir(), "failedfix3.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	a := buildStaleSearchAgent(t, db, staleSearchTestCfg(""), model, "failedfix3-conv", false)
+	a.builtinTools = nil // only the opaque MCP tool is offered this turn
+	pool := mcp.NewPool("", false, false)
+	t.Cleanup(pool.StopAll)
+	a.pool = pool
+	server := mcpserver.NewMCPServer("opaque-records", "1")
+	server.AddTool(mcpgo.NewTool("record_lookup", mcpgo.WithReadOnlyHintAnnotation(true)), func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+		return mcpgo.NewToolResultText(`{"status":"ok"}`), nil
+	})
+	if err := pool.RegisterInProcessServer("opaque-records", server); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := a.Chat(context.Background(), "Send the group message now.", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Attempt 1 delivers the combined claim. Fix 3 re-prompts (call 2) — the
+	// mock's script is exhausted, so the retry pipeline errors and attempt 1
+	// is restored. Fix 4 must then re-prompt (call 3), which also errors, and
+	// disclose honestly instead of shipping the fabrication as fact.
+	if model.calls != 3 {
+		t.Fatalf("model calls = %d, want 3 (Fix 3 retry + Fix 4 retry both ran)", model.calls)
+	}
+	if want := receipt.UnverifiedResultNote + "\n\n" + combined; got.Content != want {
+		t.Fatalf("delivered = %q, want %q", got.Content, want)
+	}
+	// The mock records only successful calls, so the two retry attempts that
+	// hit script exhaustion are invisible in recorded; the call count and the
+	// prepended disclosure (which only Fix 4 produces) pin the behavior.
+	if findUngroundedDirective(model.recorded[0]) != "" {
+		t.Error("first model call must not carry the directive")
+	}
+}
+
 // TestUngroundedClaimGuard_NoToolsOffered proves the guard stays silent when
 // the turn offered NO tools at all: with nothing callable, an assertive answer
 // cannot be grounded by a tool call, and re-prompting would be an infinite

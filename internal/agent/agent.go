@@ -640,11 +640,15 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 	retried := false
 	//
 	// reprompted tracks whether this turn already spent its single bounded
-	// re-prompt so Fix 4 never stacks a second pipeline run on top of Fix 3.
+	// re-prompt so Fix 4 never stacks a second pipeline run on top of a
+	// SUCCESSFUL Fix 3 retry. It is set only when the retry pipeline actually
+	// produced a new answer: when the retry itself errors, attempt 1's output
+	// is restored and no new answer exists, so Fix 4 still gets its bounded
+	// chance — otherwise a fabricated zero-tool-call answer would ship with
+	// neither re-prompt nor disclosure.
 	reprompted := false
 	if a.shouldFreshSearchRetry(turn) {
 		retried = true
-		reprompted = true
 		prevOutput, prevTokens := turn.Output, bufferedTokens
 		// Guard against a double-append: when Fix 1 (retry-intent, above)
 		// already injected the fresh-search directive this turn, it is the
@@ -663,6 +667,10 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 		bufferedTokens = nil
 		log.Printf("[agent][%s] tool reconsideration (retry 1/1): model claimed inability with zero attempted tools this turn", a.user.Name)
 		if err2 := pipeline.Run(ctx, turn); err2 == nil {
+			// The retry produced a new answer: spend the turn's single
+			// bounded re-prompt so Fix 4 never stacks another pipeline run
+			// on top of it.
+			reprompted = true
 			if resp, done := a.gateOutput(ctx, turn); done {
 				return resp, nil
 			}
@@ -671,6 +679,8 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 			// (e.g. context canceled, LLM timeout) — not when the output gate
 			// blocked it. The LLM never produced a new answer, so restore the
 			// first attempt's output and fall through to deliver that result.
+			// reprompted stays false: no new answer exists, so Fix 4 still
+			// gets its bounded re-prompt/disclosure chance below.
 			// A gate-block on attempt 2 is the separate `err2 == nil` path above:
 			// gateOutput returns done=true and we return the generic block
 			// response, intentionally discarding attempt 1's allowed output (a

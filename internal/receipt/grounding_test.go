@@ -115,13 +115,25 @@ func TestHasUngroundedClaim(t *testing.T) {
 			want:   true,
 		},
 		{
-			name:   "mutation phrase already in corpus is grounded",
-			answer: "As I deleted earlier, it's gone now.",
+			name:   "full mutation claim carried in corpus is grounded",
+			answer: "As I deleted the card yesterday, it's gone now.",
 			grounded: []string{
 				"user: please remove it",
 				`user: re: "I deleted the card yesterday" — do it again`,
 			},
 			want: false,
+		},
+		{
+			name:     "shared verb with different object is not grounded",
+			answer:   "I sent the payment to your neighbour.",
+			grounded: []string{"user: I sent the package yesterday, please track it"},
+			want:     true,
+		},
+		{
+			name:     "artifact verb with shared verb but different object is not grounded",
+			answer:   "I added the new event to your calendar.",
+			grounded: []string{"user: I added the list to my notes yesterday"},
+			want:     true,
 		},
 		{
 			name:     "ID grounded in the corpus does not fire",
