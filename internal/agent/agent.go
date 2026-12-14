@@ -699,7 +699,13 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 			}
 			log.Printf("[agent][%s] repeat guard fired (retry 1/1): output repeated an earlier assistant answer with no successful tool this turn", a.user.Name)
 			if err2 := pipeline.Run(ctx, turn); err2 != nil {
+				// The failed run's turn.Output is untrusted: it may still hold
+				// the first attempt's duplicate, or partial content from a
+				// stage that died mid-run (which would also bypass the output
+				// gate). Assign the stuck message explicitly so the delivered
+				// result matches the logged behavior.
 				log.Printf("[agent][%s] repeat guard retry pipeline error: %v (delivering stuck message)", a.user.Name, err2)
+				turn.Output = repeatStuckMessage
 			} else if resp, done := a.gateOutput(ctx, turn); done {
 				return resp, nil
 			}

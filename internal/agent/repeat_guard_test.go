@@ -315,6 +315,18 @@ func TestRepeatGuard_RealChat(t *testing.T) {
 			wantNoDirective:      true,
 		},
 		{
+			// The bounded re-prompt itself errors (script exhausted here,
+			// standing in for a model timeout). The first attempt's tokens
+			// were already dropped, so the stuck message — not the failed
+			// run's empty or partial output — must be what gets delivered.
+			name:     "retry_pipeline_error_delivers_stuck_message",
+			seed:     [][2]string{{"assistant", stale}},
+			userMsg:  "try again",
+			script:   []*llm.Message{{Role: "assistant", Content: stale}},
+			want:     repeatStuckMessage,
+			wantCall: 2,
+		},
+		{
 			name: "duplicate_outside_history_window_delivered",
 			// 12 seeded pairs; the window keeps the most recent 20 messages,
 			// so the oldest assistant answer falls out and repeating it is
