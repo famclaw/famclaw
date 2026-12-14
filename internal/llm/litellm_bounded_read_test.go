@@ -52,9 +52,10 @@ func (t *countingTransport) RoundTrip(*http.Request) (*http.Response, error) {
 // that LiteLLMClient.get buffered the response body with unbounded
 // io.ReadAll — a malicious or misconfigured endpoint could make a
 // low-memory target allocate in proportion to the response size — and that
-// the error body was read even though it is never used. The 200 body must
-// be capped at maxModelInfoBodyBytes; the non-200 body must not be read
-// at all.
+// the error body was read even though it is never used. A 200 body over the
+// cap must be rejected with an explicit error after reading exactly cap+1
+// sentinel bytes (never silently truncated into a confusing parse error);
+// the non-200 body must not be read at all.
 func TestLiteLLMBoundedBodyReads(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -65,12 +66,12 @@ func TestLiteLLMBoundedBodyReads(t *testing.T) {
 		wantRead   func(read int64) bool
 	}{
 		{
-			name:       "oversized 200 body is truncated at the cap",
+			name:       "oversized 200 body is rejected at the cap",
 			status:     http.StatusOK,
 			body:       strings.Repeat("x", maxModelInfoBodyBytes+1024),
 			wantErr:    true,
-			wantErrHas: "parsing",
-			wantRead:   func(read int64) bool { return read == maxModelInfoBodyBytes },
+			wantErrHas: "exceeds",
+			wantRead:   func(read int64) bool { return read == maxModelInfoBodyBytes+1 },
 		},
 		{
 			name:     "normal 200 body is read fully",
@@ -128,6 +129,7 @@ func TestLiteLLMBoundedBodyReads(t *testing.T) {
 	}
 }
 
-// describeBound names the expectation in the failure message: the reader
-// must not exceed maxModelInfoBodyBytes.
-const describeBound = "<= maxModelInfoBodyBytes"
+// describeBound names the expectation in the failure message: the oversized
+// case may read exactly cap+1 bytes (the sentinel probe), the normal case
+// the full body, and the error case nothing.
+const describeBound = "the per-case bound"

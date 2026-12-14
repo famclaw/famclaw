@@ -199,13 +199,19 @@ func (c *LiteLLMClient) get(ctx context.Context, path string, parse func([]byte)
 	// malicious or misconfigured endpoint must not be able to make us
 	// buffer it. The 200 body is read through a hard byte cap — model
 	// metadata is small JSON, and an oversized response must not consume
-	// memory in proportion to its size on low-memory targets.
+	// memory in proportion to its size on low-memory targets. The cap is
+	// probed with a +1 sentinel byte so an oversized body is rejected
+	// explicitly (never silently truncated into a confusing JSON parse
+	// error).
 	if resp.StatusCode != http.StatusOK {
 		return nil, resp.StatusCode, fmt.Errorf("model-info endpoint %s returned %d", path, resp.StatusCode)
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxModelInfoBodyBytes))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxModelInfoBodyBytes+1))
 	if err != nil {
 		return nil, resp.StatusCode, fmt.Errorf("reading model-info body from %s: %w", path, err)
+	}
+	if int64(len(body)) > maxModelInfoBodyBytes {
+		return nil, resp.StatusCode, fmt.Errorf("model-info body from %s exceeds %d-byte cap", path, maxModelInfoBodyBytes)
 	}
 	m, err := parse(body)
 	if err != nil {
