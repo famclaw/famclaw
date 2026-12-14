@@ -602,14 +602,44 @@ type chatResult struct {
 	finishReason string
 }
 
+// ProviderStatusError reports a non-2xx LLM provider response by status
+// only. The provider's raw error body is deliberately never read into the
+// error: it can echo request credentials or private request content, and
+// this error flows into process logs and vision-fallback notes that reach
+// the next model request. Callers get the status code and a fixed,
+// provider-neutral class instead.
+type ProviderStatusError struct {
+	StatusCode int
+}
+
+// Class returns a provider-neutral classification of the status code.
+func (e *ProviderStatusError) Class() string {
+	switch {
+	case e.StatusCode == http.StatusTooManyRequests:
+		return "rate_limited"
+	case e.StatusCode >= 500:
+		return "provider_server_error"
+	case e.StatusCode >= 400:
+		return "provider_request_error"
+	default:
+		return "provider_error"
+	}
+}
+
+func (e *ProviderStatusError) Error() string {
+	return fmt.Sprintf("LLM provider returned %d (%s)", e.StatusCode, e.Class())
+}
+
 // doLLMRequest builds and executes one LLM HTTP request, returning the raw
 // response for the caller to decode, along with the cancel func for the
 // per-call timeout context. That context governs the whole exchange,
 // including reading the (possibly long-lived streaming) body, so the
 // caller must defer cancel() BEFORE deferring resp.Body.Close() — an early
 // cancel makes body reads fail with "context canceled". Non-2xx responses
-// are read in full and surfaced as errors; no cleanup is needed by the
-// caller on those paths.
+// are surfaced as a *ProviderStatusError carrying only the status code —
+// the body is never read, so provider-supplied text (which may embed
+// credentials or private request content) cannot reach logs or the next
+// model request; no cleanup is needed by the caller on those paths.
 func (c *Client) doLLMRequest(ctx context.Context, req openaiRequest) (*http.Response, context.CancelFunc, error) {
 	body, err := json.Marshal(req)
 	if err != nil {
@@ -633,15 +663,9 @@ func (c *Client) doLLMRequest(ctx context.Context, req openaiRequest) (*http.Res
 		return nil, nil, fmt.Errorf("LLM request failed: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		b, readErr := io.ReadAll(resp.Body)
 		resp.Body.Close()
 		cancel()
-		if readErr != nil {
-			// Log the error for debugging while still returning the status error
-			log.Printf("LLM returned %d: failed to read error body: %v", resp.StatusCode, readErr)
-			return nil, nil, fmt.Errorf("LLM returned %d: reading error body: %w", resp.StatusCode, readErr)
-		}
-		return nil, nil, fmt.Errorf("LLM returned %d: %s", resp.StatusCode, string(b))
+		return nil, nil, &ProviderStatusError{StatusCode: resp.StatusCode}
 	}
 	return resp, cancel, nil
 }

@@ -3,6 +3,8 @@ package agentcore
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"log"
 	"strings"
 	"sync"
 	"testing"
@@ -82,6 +84,56 @@ func TestSplitMCPContent(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// errChatter is a minimal llm.Chatter whose ChatWithTools always fails
+// with a fixed error, carrying a planted fake secret so a test can prove
+// the error text never reaches the model-facing vision note.
+type errChatter struct {
+	err error
+}
+
+func (c *errChatter) Chat(context.Context, []llm.Message, float64, int, func(string)) (string, error) {
+	return "", c.err
+}
+func (c *errChatter) ChatMessage(context.Context, []llm.Message, float64, int) (*llm.Message, error) {
+	return nil, c.err
+}
+func (c *errChatter) ChatSync(context.Context, []llm.Message, float64, int) (string, error) {
+	return "", c.err
+}
+func (c *errChatter) ChatWithTools(context.Context, []llm.Message, float64, int, []llm.ToolDef) (*llm.Message, error) {
+	return nil, c.err
+}
+func (c *errChatter) Ping(context.Context) error { return nil }
+
+// TestDescribeBatchImages_ErrorNeverReachesModelInput is the regression
+// test for the audit finding that the describe-step error was logged with
+// %v AND interpolated into the vision note sent to the follow-up model
+// call — so a provider error body carrying credentials or private content
+// reached both the process log and the next LLM request. The note must be
+// fixed text; the error (if logged at all) must be redacted.
+func TestDescribeBatchImages_ErrorNeverReachesModelInput(t *testing.T) {
+	const plantedSecret = "sk-FAKE-LEAK-CHECK-0123456789abcdef"
+
+	var logBuf strings.Builder
+	orig := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(orig)
+
+	note := describeBatchImages(context.Background(),
+		&errChatter{err: fmt.Errorf("LLM provider returned 401: %s", plantedSecret)},
+		0.7, []string{"data:image/png;base64,QUJD"})
+
+	if strings.Contains(note, plantedSecret) {
+		t.Errorf("planted secret leaked into the model-facing vision note: %q", note)
+	}
+	if !strings.Contains(note, "describe step failed") || !strings.Contains(note, "screenshot dropped") {
+		t.Errorf("vision note must be the fixed honest failure message, got %q", note)
+	}
+	if strings.Contains(logBuf.String(), plantedSecret) {
+		t.Errorf("planted secret leaked into the process log: %q", logBuf.String())
 	}
 }
 

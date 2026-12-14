@@ -12,6 +12,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 
 	"github.com/famclaw/famclaw/internal/config"
+	"github.com/famclaw/famclaw/internal/diag"
 )
 
 // MaxToolCallIterations is the hard limit for tool-call loops in the agent
@@ -607,6 +608,14 @@ func (p *Pool) serverStates(withStderr bool) []ServerState {
 		}
 		if c.started() {
 			state.Status = StatusStarted
+			// A ready transport whose tools/list failed is not a silent
+			// zero-tool success: surface the (redacted) discovery failure
+			// so dashboard and boot-check callers can see it.
+			if withStderr {
+				if derr := c.DiscoveryError(); derr != nil {
+					state.Error = diag.RedactError(derr)
+				}
+			}
 		} else {
 			mc.stateMu.Lock()
 			if mc.lastError != nil {

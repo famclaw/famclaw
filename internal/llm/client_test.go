@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -284,8 +285,8 @@ func TestChatHTTPError(t *testing.T) {
 	if !contains(err.Error(), "429") {
 		t.Errorf("error should mention 429: %v", err)
 	}
-	if !contains(err.Error(), "rate limited") {
-		t.Errorf("error should include body detail: %v", err)
+	if contains(err.Error(), "rate limited") {
+		t.Errorf("provider error body must not be surfaced: %v", err)
 	}
 }
 
@@ -306,8 +307,8 @@ func TestChatMessageHTTPError(t *testing.T) {
 	if !contains(err.Error(), "500") {
 		t.Errorf("error should mention status 500: %v", err)
 	}
-	if !contains(err.Error(), "model overloaded") {
-		t.Errorf("error should include body detail: %v", err)
+	if contains(err.Error(), "model overloaded") {
+		t.Errorf("provider error body must not be surfaced: %v", err)
 	}
 }
 
@@ -564,46 +565,81 @@ func (failingReadCloser) Read([]byte) (int, error) {
 func (failingReadCloser) Close() error { return nil }
 
 // stubTransport returns a canned response without making a real request.
-type stubTransport struct{ status int }
+// An empty body keeps the historical failingReadCloser (body read always
+// errors); a non-empty body is served as-is so tests can plant content.
+type stubTransport struct {
+	status int
+	body   string
+}
 
 func (t stubTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	var body io.ReadCloser
+	if t.body == "" {
+		body = failingReadCloser{}
+	} else {
+		body = io.NopCloser(strings.NewReader(t.body))
+	}
 	return &http.Response{
 		StatusCode: t.status,
-		Body:       failingReadCloser{},
+		Body:       body,
 		Header:     make(http.Header),
 	}, nil
 }
 
-// TestHTTPErrorBodyReadFailure verifies that when io.ReadAll fails on the
-// error response body, the returned error still includes the status code
-// and the read error — it is never silently swallowed.
-func TestHTTPErrorBodyReadFailure(t *testing.T) {
-	client := &Client{
-		baseURL:        "http://fake",
-		model:          "test",
-		http:           &http.Client{Transport: stubTransport{status: http.StatusBadGateway}},
-		defaultTimeout: 5 * time.Minute,
+// TestHTTPErrorBodyNeverSurfaced verifies the provider-error contract: a
+// non-2xx response surfaces as a *ProviderStatusError carrying the status
+// code, and the provider's raw error body — even when it is unreadable or
+// carries a planted secret — never reaches the error text. Regression for
+// the audit finding that string(b) embedded the whole body, which flowed
+// into process logs and the vision-fallback note sent to the next model
+// request.
+func TestHTTPErrorBodyNeverSurfaced(t *testing.T) {
+	const plantedSecret = "sk-FAKE-LEAK-CHECK-0123456789abcdef"
+
+	newClient := func(body string) *Client {
+		return &Client{
+			baseURL: "http://fake",
+			model:   "test",
+			http: &http.Client{Transport: stubTransport{
+				status: http.StatusBadGateway,
+				body:   body,
+			}},
+			defaultTimeout: 5 * time.Minute,
+		}
 	}
 
 	tests := []struct {
 		name string
-		call func() error
+		body string
+		call func(*Client) error
 	}{
 		{
-			name: "Chat",
-			call: func() error {
-				_, err := client.Chat(context.Background(), []Message{
+			name: "Chat with secret-bearing error body",
+			body: `{"error":{"message":"Incorrect key applied: ` + plantedSecret + `"}}`,
+			call: func(c *Client) error {
+				_, err := c.Chat(context.Background(), []Message{
 					{Role: "user", Content: "hi"},
 				}, 0.7, 100, nil)
 				return err
 			},
 		},
 		{
-			name: "chatFull",
-			call: func() error {
-				_, err := client.ChatMessage(context.Background(), []Message{
+			name: "ChatMessage with secret-bearing error body",
+			body: `api_key=` + plantedSecret,
+			call: func(c *Client) error {
+				_, err := c.ChatMessage(context.Background(), []Message{
 					{Role: "user", Content: "hi"},
 				}, 0.7, 100)
+				return err
+			},
+		},
+		{
+			name: "unreadable body still surfaces the status",
+			body: "", // stubTransport with empty body falls back to failingReadCloser
+			call: func(c *Client) error {
+				_, err := c.Chat(context.Background(), []Message{
+					{Role: "user", Content: "hi"},
+				}, 0.7, 100, nil)
 				return err
 			},
 		},
@@ -611,15 +647,22 @@ func TestHTTPErrorBodyReadFailure(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := tt.call()
+			err := tt.call(newClient(tt.body))
 			if err == nil {
-				t.Fatal("expected error for body read failure")
+				t.Fatal("expected error for non-2xx provider response")
+			}
+			var pse *ProviderStatusError
+			if !errors.As(err, &pse) {
+				t.Fatalf("error should be *ProviderStatusError, got %T: %v", err, err)
+			}
+			if pse.StatusCode != http.StatusBadGateway {
+				t.Errorf("StatusCode = %d, want 502", pse.StatusCode)
 			}
 			if !contains(err.Error(), "502") {
 				t.Errorf("error should mention status 502: %v", err)
 			}
-			if !contains(err.Error(), "simulated body read failure") {
-				t.Errorf("error should include read error: %v", err)
+			if tt.body != "" && contains(err.Error(), plantedSecret) {
+				t.Errorf("provider error body leaked into error text: %v", err)
 			}
 		})
 	}

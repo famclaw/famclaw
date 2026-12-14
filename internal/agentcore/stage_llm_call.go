@@ -6,6 +6,7 @@ import (
 	"log"
 	"strings"
 
+	"github.com/famclaw/famclaw/internal/diag"
 	"github.com/famclaw/famclaw/internal/llm"
 )
 
@@ -41,7 +42,7 @@ func NewStageLLMCall(deps LLMCallDeps) Stage {
 				// Log the error, drop the image, and continue as a text-only
 				// turn — the fallback note tells the model the image was
 				// unreadable so it can ask the user to describe it.
-				log.Printf("[agentcore][stage_llm_call] vision describe failed: %v - dropping image, continuing as text-only", err)
+				log.Printf("[agentcore][stage_llm_call] vision describe failed: %s - dropping image, continuing as text-only", diag.RedactError(err))
 				llmMsgs = withImageDescription(llmMsgs, visionDescribeFallback)
 			} else if desc != "" {
 				llmMsgs = withImageDescription(llmMsgs, desc)
