@@ -51,6 +51,16 @@ func TestUngroundedIDs(t *testing.T) {
 			answer: "It rained all week, and the total was 1234567890123.",
 			want:   nil,
 		},
+		{
+			name:   "product and model names are not ID candidates",
+			answer: "The PS5Controller charges over USB and the v2beta3 firmware fixes it.",
+			want:   nil,
+		},
+		{
+			name:   "year-prefixed words are not ID candidates",
+			answer: "Check the 2026schedule file for details.",
+			want:   nil,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -142,6 +152,16 @@ func TestHasUngroundedClaim(t *testing.T) {
 		{
 			name:   "empty answer is untouched",
 			answer: "   ",
+			want:   false,
+		},
+		{
+			name:   "product name with one digit does not fire",
+			answer: "The PS5Controller is in stock.",
+			want:   false,
+		},
+		{
+			name:   "year-prefixed word does not fire",
+			answer: "The 2026schedule lists all events.",
 			want:   false,
 		},
 	}

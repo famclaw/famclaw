@@ -37,9 +37,12 @@ var (
 
 // UngroundedIDs returns the candidate identifier tokens in answer that appear
 // nowhere in the grounded corpus (joined, case-insensitive). Candidate classes
-// are structural only — UUIDs, 16–64-char hex runs, and shortLink-style alnum
-// tokens mixing letters and digits — so the detector never depends on a tool
-// name, provider, or natural-language semantics. Results are deduplicated and
+// are structural only — UUIDs, 16–64-char hex runs, and digit-dense
+// shortLink-style alnum tokens — so the detector never depends on a tool
+// name, provider, or natural-language semantics. The alnum class requires
+// ≥2 digits, ≥2 letters, and a digit ratio strictly above 1/3, which real
+// random IDs satisfy but product names (PS5Controller), version tags, and
+// year-prefixed words (2026schedule) do not. Results are deduplicated and
 // sorted for stable comparison in tests.
 func UngroundedIDs(answer string, grounded []string) []string {
 	corpus := strings.ToLower(strings.Join(grounded, "\n"))
@@ -73,19 +76,21 @@ func UngroundedIDs(answer string, grounded []string) []string {
 			continue
 		}
 		tok := answer[m[0]:m[1]]
-		var hasDigit, hasLetter bool
+		var digitCount, letterCount int
 		for _, r := range tok {
 			switch {
 			case r >= '0' && r <= '9':
-				hasDigit = true
+				digitCount++
 			case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z'):
-				hasLetter = true
-			}
-			if hasDigit && hasLetter {
-				break
+				letterCount++
 			}
 		}
-		if hasDigit && hasLetter {
+		// Real shortLink-style IDs are digit-dense. Product and model names
+		// (PS5Controller), version tags (v2beta3), year-prefixed words
+		// (2026schedule), and filenames carry few or no digits and must
+		// never qualify: require ≥2 digits, ≥2 letters, and a digit ratio
+		// strictly above 1/3.
+		if digitCount >= 2 && letterCount >= 2 && digitCount*3 > len(tok) {
 			add(tok)
 		}
 	}

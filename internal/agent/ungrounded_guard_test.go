@@ -25,6 +25,11 @@ import (
 
 const fabricatedID = "693ef2f11a20d0408b3d5159"
 
+// toolReturnedID is the identifier the opaque MCP tool actually returns in
+// the reprompt_leads_to_real_tool_call case — absent from the grounded
+// corpus, present only as tool evidence.
+const toolReturnedID = "a1b2c3d4e5f6a7b8c9d0e1f2"
+
 const fabrication = "I deleted the old item and created a new card with ID " + fabricatedID + ", due tomorrow."
 
 // findUngroundedDirective returns the zero-tool-call re-prompt directive
@@ -150,12 +155,16 @@ func TestUngroundedClaimGuardEndToEnd(t *testing.T) {
 					ID: "mk1", Type: "function",
 					Function: llm.ToolCallFunction{Name: "record_lookup", Arguments: map[string]any{}},
 				}}},
-				{Role: "assistant", Content: "Done — the new card now exists."},
+				// Evidenced answer: a mutation phrase + an identifier that
+				// only the tool result carries. Neither appears in the
+				// grounded corpus, so the disclosure MUST NOT be prepended —
+				// the recorded tool attempt governs provenance.
+				{Role: "assistant", Content: "Done — I deleted the old card. Your new card ID is " + toolReturnedID + "."},
 			},
 			userMsg:    "Delete the old card and create a new one.",
 			wantCalls:  3,
 			wantTool:   1,
-			wantAsIs:   "Done — the new card now exists.",
+			wantAsIs:   "Done — I deleted the old card. Your new card ID is " + toolReturnedID + ".",
 			wantRetool: true,
 		},
 		{
@@ -204,7 +213,7 @@ func TestUngroundedClaimGuardEndToEnd(t *testing.T) {
 			server := mcpserver.NewMCPServer("opaque-records", "1")
 			server.AddTool(mcpgo.NewTool("record_lookup", mcpgo.WithReadOnlyHintAnnotation(true)), func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
 				toolCalls++
-				return mcpgo.NewToolResultText(`{"card":"` + fabricatedID + `","status":"active"}`), nil
+				return mcpgo.NewToolResultText(`{"card":"` + toolReturnedID + `","status":"active"}`), nil
 			})
 			if err := pool.RegisterInProcessServer("opaque-records", server); err != nil {
 				t.Fatal(err)

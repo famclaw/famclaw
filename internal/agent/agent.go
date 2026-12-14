@@ -787,8 +787,13 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 		}
 		// A second ungrounded assertion is disclosed honestly instead of
 		// delivered as fact. The note is a trusted constant, so it is
-		// prepended after the output gate.
-		if receipt.HasUngroundedClaim(turn.Output, groundedCorpus(history, userMessage)) {
+		// prepended after the output gate. The disclosure applies ONLY to
+		// zero-tool-call turns: when the re-prompt made the model actually
+		// invoke a tool, turn.ToolCalls is non-empty and the answer is
+		// governed by the receipt-based provenance gate (which inspects the
+		// recorded attempts) — prepending "unverified" to an evidenced
+		// answer would itself be a false disclosure.
+		if len(turn.ToolCalls) == 0 && receipt.HasUngroundedClaim(turn.Output, groundedCorpus(history, userMessage)) {
 			turn.Output = receipt.UnverifiedResultNote + "\n\n" + turn.Output
 		}
 	}
