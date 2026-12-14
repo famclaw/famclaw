@@ -355,7 +355,7 @@ func TestRepeatGuard_RealChat(t *testing.T) {
 			script:               []*llm.Message{{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "u1", Type: "function", Function: llm.ToolCallFunction{Name: "record_update", Arguments: map[string]any{}}}}}, {Role: "assistant", Content: stale}},
 			want:                 "", // set by wantNotBareDuplicate below; content may carry a provenance note
 			wantCall:             2,
-			wantToolExecutions:   intPtr(0),
+			wantToolExecutions:   intPtr(1),
 			wantNotBareDuplicate: true,
 			wantNoDirective:      true,
 		},
@@ -372,7 +372,7 @@ func TestRepeatGuard_RealChat(t *testing.T) {
 			script:               []*llm.Message{{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "u1", Type: "function", Function: llm.ToolCallFunction{Name: "record_update", Arguments: map[string]any{}}}}}, {Role: "assistant", Content: stale}},
 			want:                 "",
 			wantCall:             2,
-			wantToolExecutions:   intPtr(0),
+			wantToolExecutions:   intPtr(1),
 			wantNotBareDuplicate: true,
 			wantNoDirective:      true,
 		},
@@ -411,11 +411,34 @@ func TestRepeatGuard_RealChat(t *testing.T) {
 				{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "g1", Type: "function", Function: llm.ToolCallFunction{Name: "record_lookup", Arguments: map[string]any{}}}}},
 				{Role: "assistant", Content: stale},
 			},
-			want:               stale,
-			wantCall:           3,
+			want:     stale,
+			wantCall: 3,
 			// The tool runs exactly once (inside the re-prompted pipeline);
 			// the grounded answer is delivered, never replaced.
-			wantToolExecutions: intPtr(0),
+			wantToolExecutions: intPtr(1),
+		},
+		{
+			// Second offense UNDER the provenance wrapper: the re-prompt makes
+			// the model call the offered tool, it succeeds with no verifiable
+			// evidence, and the model restates the duplicate — agentcore
+			// prefixes the honest unverified-result note. The guard must see
+			// through the wrapper and still replace: duplicates are never
+			// delivered or saved, wrapper or not. The tool-succeeded stuck
+			// message is the accurate one here (a tool DID run); saving
+			// mirrors delivery (same turn.Output).
+			name:     "second_offense_under_provenance_note_still_replaced",
+			seed:     [][2]string{{"assistant", stale}},
+			userMsg:  "try again",
+			toolName: "record_lookup",
+			toolOpts: repeatGuardToolOpts{emptyResult: true},
+			script: []*llm.Message{
+				{Role: "assistant", Content: stale},
+				{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "g1", Type: "function", Function: llm.ToolCallFunction{Name: "record_lookup", Arguments: map[string]any{}}}}},
+				{Role: "assistant", Content: stale},
+			},
+			want:               repeatToolSucceededStuckMessage,
+			wantCall:           3,
+			wantToolExecutions: intPtr(1),
 		},
 		{
 			// The bounded re-prompt itself errors (script exhausted here,
@@ -452,8 +475,9 @@ func TestRepeatGuard_RealChat(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			mock := &staleSearchChatter{script: tc.script}
 			opts := tc.toolOpts
+			executions := 0
 			if tc.wantToolExecutions != nil {
-				opts.calls = tc.wantToolExecutions
+				opts.calls = &executions
 			}
 			a, db := setupRepeatGuardChat(t, mock, tc.seed, tc.toolName, opts)
 			got, err := a.Chat(context.Background(), tc.userMsg, nil)
@@ -470,8 +494,8 @@ func TestRepeatGuard_RealChat(t *testing.T) {
 				t.Fatalf("model calls = %d, want %d", mock.calls, tc.wantCall)
 			}
 			if tc.wantToolExecutions != nil {
-				if *tc.wantToolExecutions != 1 {
-					t.Errorf("tool executions = %d, want exactly 1 (the guard must never re-execute a recorded tool interaction)", *tc.wantToolExecutions)
+				if executions != *tc.wantToolExecutions {
+					t.Errorf("tool executions = %d, want %d (the guard must never re-execute a recorded tool interaction)", executions, *tc.wantToolExecutions)
 				}
 			}
 			if tc.wantDirectiveOnce {

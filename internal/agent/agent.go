@@ -729,8 +729,13 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 			} else if resp, done := a.gateOutput(ctx, turn); done {
 				return resp, nil
 			}
-			if outputDuplicatesAssistantHistory(history, turn.Output) && !turnHasGroundedSuccess(turn) {
+			if outputDuplicatesAssistantHistory(history, stripProvenanceNote(turn.Output)) && !turnHasGroundedSuccess(turn) {
 				// Second offense: replace the duplicate with the stuck message.
+				// The check runs on the answer with the outbound provenance note
+				// stripped (stripProvenanceNote): the re-prompted model may call a
+				// tool that returns no evidence, and the honest unverified-result
+				// wrapper must not disguise a duplicate this check is committed to
+				// suppressing.
 				// The grounding gate mirrors shouldRepeatGuard's own contract
 				// ("receipts, not text, decide"): if the re-prompt turn recorded
 				// a real success receipt — the model re-verified with a tool

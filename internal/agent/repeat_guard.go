@@ -85,6 +85,22 @@ func outputDuplicatesAssistantHistory(history []*store.Message, output string) b
 	return false
 }
 
+// stripProvenanceNote removes the outbound provenance disclosure agentcore
+// prepends to an asserted answer when no tool returned evidence this turn
+// (receipt.UnverifiedResultNote — possibly behind a per-tool outcome warning,
+// which leads). Duplicate detection must compare the model's answer, not the
+// wrapper: a second duplicate wrapped in the honest unverified-result note is
+// still a duplicate, and the never-delivered-or-saved contract has to see
+// through the prefix. The tail after the note only counts as a duplicate under
+// the same exact-match rules, so a legitimate answer that merely quotes the
+// disclosure never fires the guard.
+func stripProvenanceNote(output string) string {
+	if i := strings.Index(output, receipt.UnverifiedResultNote); i >= 0 {
+		return strings.TrimPrefix(output[i+len(receipt.UnverifiedResultNote):], "\n\n")
+	}
+	return output
+}
+
 // turnHasGroundedSuccess reports whether any tool call this turn recorded a
 // real grounding receipt: succeeded (attempted + success outcome) AND returned
 // non-empty evidence to the model (receipt.ClaimLedger semantics). Grounded
