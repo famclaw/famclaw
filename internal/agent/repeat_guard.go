@@ -59,9 +59,10 @@ func outputDuplicatesAssistantHistory(history []*store.Message, output string) b
 }
 
 // turnHasGroundedSuccess reports whether any tool call this turn recorded a
-// real success receipt (disposition attempted + outcome success). Grounded
-// turns are exempt: the answer IS backed by fresh verification, so repeating
-// grounded content is legitimate. Receipts, not text, decide.
+// real grounding receipt: succeeded (attempted + success outcome) AND returned
+// non-empty evidence to the model (receipt.ClaimLedger semantics). Grounded
+// turns are exempt: the answer IS backed by fresh verifiable results, so
+// repeating grounded content is legitimate. Receipts, not text, decide.
 func turnHasGroundedSuccess(turn *agentcore.Turn) bool {
 	if turn == nil {
 		return false
@@ -69,7 +70,7 @@ func turnHasGroundedSuccess(turn *agentcore.Turn) bool {
 	led := receipt.NewClaimLedger()
 	for i := range turn.ToolCalls {
 		tr := &turn.ToolCalls[i]
-		led.Record(tr.Disposition == agentcore.DispositionAttempted && tr.Outcome == agentcore.OutcomeSuccess)
+		led.Record(tr.Disposition == agentcore.DispositionAttempted && tr.Outcome == agentcore.OutcomeSuccess, tr.Evidence)
 	}
 	return led.AnySuccess()
 }

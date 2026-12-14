@@ -91,13 +91,14 @@ func TestTurnHasGroundedSuccess(t *testing.T) {
 	}{
 		{name: "nil turn", turn: nil, want: false},
 		{name: "no tool calls", turn: &agentcore.Turn{}, want: false},
-		{name: "real tool_ok grounds the turn", turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "record_lookup", Disposition: agentcore.DispositionAttempted, Outcome: agentcore.OutcomeSuccess}}}, want: true},
+		{name: "real tool_ok with evidence grounds the turn", turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "record_lookup", Disposition: agentcore.DispositionAttempted, Outcome: agentcore.OutcomeSuccess, Evidence: `{"records":["a","b"]}`}}}, want: true},
+		{name: "success with empty evidence does not ground", turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "record_lookup", Disposition: agentcore.DispositionAttempted, Outcome: agentcore.OutcomeSuccess, Evidence: "   "}}}, want: false},
 		{name: "failed attempt does not ground", turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "record_lookup", Disposition: agentcore.DispositionAttempted, Outcome: agentcore.OutcomeFailure}}}, want: false},
 		{name: "unknown outcome does not ground", turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "record_lookup", Disposition: agentcore.DispositionAttempted, Outcome: agentcore.OutcomeUnknown}}}, want: false},
 		{name: "skipped does not ground", turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "record_lookup", Disposition: agentcore.DispositionSkipped}}}, want: false},
 		{name: "denied does not ground", turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "record_lookup", Disposition: agentcore.DispositionDenied}}}, want: false},
 		{name: "pending does not ground", turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "record_lookup", Disposition: agentcore.DispositionPending}}}, want: false},
-		{name: "one success among failures grounds", turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "a", Disposition: agentcore.DispositionAttempted, Outcome: agentcore.OutcomeFailure}, {ToolName: "b", Disposition: agentcore.DispositionAttempted, Outcome: agentcore.OutcomeSuccess}}}, want: true},
+		{name: "one success with evidence among failures grounds", turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "a", Disposition: agentcore.DispositionAttempted, Outcome: agentcore.OutcomeFailure}, {ToolName: "b", Disposition: agentcore.DispositionAttempted, Outcome: agentcore.OutcomeSuccess, Evidence: "result"}}}, want: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
