@@ -691,7 +691,11 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 			// applied, so skip the bounded re-prompt entirely and deliver
 			// the stuck message. Only pure-conversation turns re-prompt.
 			log.Printf("[agent][%s] repeat guard: tool interaction recorded this turn — skipping retry to avoid re-execution, delivering stuck message", a.user.Name)
-			turn.Output = repeatStuckMessage
+			// The message is chosen to match what actually happened this
+			// turn: a tool that ran without verifiable evidence gets a
+			// message acknowledging it, not one implying no verification
+			// occurred.
+			turn.Output = repeatGuardStuckMessageFor(turn)
 		} else {
 			n := len(turn.Messages)
 			if n == 0 || turn.Messages[n-1].Role != "system" || turn.Messages[n-1].Content != repeatGuardDirective {

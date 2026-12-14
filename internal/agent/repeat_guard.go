@@ -31,6 +31,14 @@ const repeatGuardDirective = "Your previous output repeated an earlier answer ve
 // assistant voice, and never contains the duplicate text itself.
 const repeatStuckMessage = "I caught myself repeating an earlier answer without re-verifying it — I can't confirm the current state right now. Ask me to re-check, or verify manually."
 
+// repeatToolSucceededStuckMessage replaces a SECOND duplicate on a turn where
+// a tool DID run and succeed but returned no verifiable evidence (empty or
+// whitespace-only result). It must acknowledge that a tool ran — claiming
+// "no verification happened" would be inaccurate, and treating the empty
+// evidence as grounding would contradict the receipt semantics (main's
+// provenance gate deliberately records empty evidence as no evidence).
+const repeatToolSucceededStuckMessage = "A tool ran for me this turn, but it returned no verifiable result — and I caught myself repeating an earlier answer instead of re-checking. I can't confirm the current state right now. Ask me to re-check, or verify manually."
+
 // minRepeatGuardDuplicateRunes is the minimum normalized length (in runes) an
 // output must have to count as a stale re-emission. Short boilerplate replies
 // ("Yes, it's on your calendar.", "Sure — done.", "You're welcome.") can be
@@ -91,6 +99,34 @@ func turnHasGroundedSuccess(turn *agentcore.Turn) bool {
 // assistant answer in the window and this turn recorded no tool success.
 func (a *Agent) shouldRepeatGuard(history []*store.Message, turn *agentcore.Turn) bool {
 	return turn != nil && outputDuplicatesAssistantHistory(history, turn.Output) && !turnHasGroundedSuccess(turn)
+}
+
+// repeatGuardStuckMessageFor picks the accurate stuck message for a turn the
+// repeat guard is suppressing: when a tool DID run and succeed this turn
+// (even without verifiable evidence), the message must acknowledge that a
+// tool ran rather than imply no verification happened.
+func repeatGuardStuckMessageFor(turn *agentcore.Turn) string {
+	if turnHasToolSuccess(turn) {
+		return repeatToolSucceededStuckMessage
+	}
+	return repeatStuckMessage
+}
+
+// turnHasToolSuccess reports whether any tool call this turn recorded an
+// attempted success — regardless of whether it returned evidence. Used to
+// pick an accurate stuck message: a tool DID run on such turns, so the
+// message must not imply that nothing was verified.
+func turnHasToolSuccess(turn *agentcore.Turn) bool {
+	if turn == nil {
+		return false
+	}
+	for i := range turn.ToolCalls {
+		tr := &turn.ToolCalls[i]
+		if tr.Disposition == agentcore.DispositionAttempted && tr.Outcome == agentcore.OutcomeSuccess {
+			return true
+		}
+	}
+	return false
 }
 
 // turnHasRecordedToolAttempt reports whether ANY tool interaction was

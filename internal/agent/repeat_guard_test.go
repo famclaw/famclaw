@@ -141,6 +141,32 @@ func TestTurnHasRecordedToolAttempt(t *testing.T) {
 	}
 }
 
+func TestRepeatGuardStuckMessageFor(t *testing.T) {
+	cases := []struct {
+		name string
+		turn *agentcore.Turn
+		want string
+	}{
+		{name: "nil turn", turn: nil, want: repeatStuckMessage},
+		{name: "no tool calls", turn: &agentcore.Turn{}, want: repeatStuckMessage},
+		{name: "tool succeeded without verifiable evidence acknowledges the tool ran", turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "t", Disposition: agentcore.DispositionAttempted, Outcome: agentcore.OutcomeSuccess, Evidence: "   "}}}, want: repeatToolSucceededStuckMessage},
+		{name: "tool succeeded with evidence acknowledges the tool ran", turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "t", Disposition: agentcore.DispositionAttempted, Outcome: agentcore.OutcomeSuccess, Evidence: `{"records":["a"]}`}}}, want: repeatToolSucceededStuckMessage},
+		{name: "failed tool attempt", turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "t", Disposition: agentcore.DispositionAttempted, Outcome: agentcore.OutcomeFailure}}}, want: repeatStuckMessage},
+		{name: "uncertain outcome", turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "t", Disposition: agentcore.DispositionAttempted, Outcome: agentcore.OutcomeUnknown}}}, want: repeatStuckMessage},
+		{name: "denied tool", turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "t", Disposition: agentcore.DispositionDenied}}}, want: repeatStuckMessage},
+		{name: "skipped tool", turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "t", Disposition: agentcore.DispositionSkipped}}}, want: repeatStuckMessage},
+		{name: "pending approval", turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "t", Disposition: agentcore.DispositionPending}}}, want: repeatStuckMessage},
+		{name: "one success among failures acknowledges the tool ran", turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "a", Disposition: agentcore.DispositionAttempted, Outcome: agentcore.OutcomeFailure}, {ToolName: "b", Disposition: agentcore.DispositionAttempted, Outcome: agentcore.OutcomeSuccess}}}, want: repeatToolSucceededStuckMessage},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := repeatGuardStuckMessageFor(tc.turn); got != tc.want {
+				t.Errorf("repeatGuardStuckMessageFor = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 // countRepeatGuardDirectives counts entries in a recorded LLM message list
 // that carry the repeat-guard directive (role + exact content).
 func countRepeatGuardDirectives(msgs []llm.Message) int {
@@ -154,12 +180,14 @@ func countRepeatGuardDirectives(msgs []llm.Message) int {
 }
 
 // repeatGuardToolOpts configures the optional in-process MCP tool offered by
-// setupRepeatGuardChat: fail makes the call return an error result; calls
-// (when non-nil) counts tool executions so tests can assert the guard never
-// re-executes a tool.
+// setupRepeatGuardChat: fail makes the call return an error result;
+// emptyResult makes a successful call return whitespace-only text (no
+// verifiable evidence); calls (when non-nil) counts tool executions so tests
+// can assert the guard never re-executes a tool.
 type repeatGuardToolOpts struct {
-	fail  bool
-	calls *int
+	fail        bool
+	emptyResult bool
+	calls       *int
 }
 
 // setupRepeatGuardChat builds an Agent with a fresh DB, the given seeded
@@ -195,6 +223,9 @@ func setupRepeatGuardChat(t *testing.T, mock *staleSearchChatter, seed [][2]stri
 			}
 			if o.fail {
 				return mcpgo.NewToolResultError("synthetic lookup failure"), nil
+			}
+			if o.emptyResult {
+				return mcpgo.NewToolResultText("   "), nil
 			}
 			return mcpgo.NewToolResultText(`{"records":["a","b"]}`), nil
 		})
@@ -309,6 +340,23 @@ func TestRepeatGuard_RealChat(t *testing.T) {
 			toolOpts:             repeatGuardToolOpts{fail: true},
 			script:               []*llm.Message{{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "u1", Type: "function", Function: llm.ToolCallFunction{Name: "record_update", Arguments: map[string]any{}}}}}, {Role: "assistant", Content: stale}},
 			want:                 "", // set by wantNotBareDuplicate below; content may carry a provenance note
+			wantCall:             2,
+			wantToolExecutions:   intPtr(0),
+			wantNotBareDuplicate: true,
+			wantNoDirective:      true,
+		},
+		{
+			// A tool DID succeed this turn but returned an empty result. The
+			// provenance gate prefixes the output with an unverified note,
+			// so it is not a bare duplicate and the guard must not fire;
+			// the note + answer is delivered instead.
+			name:                 "tool_succeeded_with_empty_result_delivers_note_prefixed_answer",
+			seed:                 [][2]string{{"assistant", stale}},
+			userMsg:              "check again",
+			toolName:             "record_update",
+			toolOpts:             repeatGuardToolOpts{emptyResult: true},
+			script:               []*llm.Message{{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "u1", Type: "function", Function: llm.ToolCallFunction{Name: "record_update", Arguments: map[string]any{}}}}}, {Role: "assistant", Content: stale}},
+			want:                 "",
 			wantCall:             2,
 			wantToolExecutions:   intPtr(0),
 			wantNotBareDuplicate: true,
