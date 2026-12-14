@@ -539,16 +539,25 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 						recordMutationReceipt(ctx, deps.ReceiptStore, turn, turnReadOnly, &turn.ToolCalls[len(turn.ToolCalls)-1])
 					} else {
 						log.Printf("[agentcore][%s] tool_ok: %s bytes=%d (%s)", turn.User.Name, tc.Function.Name, len(result), duration)
+						// An empty builtin result must not hand the model a
+						// blank tool message: it gets the same honest notice
+						// an empty MCP result gets, and the notice is
+						// recorded as no evidence so it cannot clear the
+						// outbound provenance gate.
+						toolContent, evidence := result, result
+						if strings.TrimSpace(result) == "" {
+							toolContent, evidence = mcpEmptyResultNote, ""
+						}
 						llmMsgs = append(llmMsgs, llm.Message{
 							Role:       "tool",
-							Content:    result,
+							Content:    toolContent,
 							ToolCallID: tc.ID,
 						})
 						turn.ToolCalls = append(turn.ToolCalls, ToolResult{
 							ToolName:    tc.Function.Name,
 							Args:        invocationArgs,
-							Output:      result,
-							Evidence:    result,
+							Output:      toolContent,
+							Evidence:    evidence,
 							Outcome:     OutcomeSuccess,
 							Disposition: DispositionAttempted,
 							Duration:    duration,

@@ -280,8 +280,8 @@ func TestStageToolLoop_ImageOnlyResultGroundsOnlyAfterDescribe(t *testing.T) {
 
 // TestStageToolLoop_BuiltinEmptySuccessDoesNotGroundClaim pins that every
 // success path obeys the evidence rule: a builtin tool_ok that returned no
-// content records no evidence and cannot clear the outbound provenance
-// gate, exactly like the MCP empty-result case.
+// content gives the model the same honest notice an empty MCP result gets,
+// records it as no evidence, and cannot clear the outbound provenance gate.
 func TestStageToolLoop_BuiltinEmptySuccessDoesNotGroundClaim(t *testing.T) {
 	chatter := &mockChatter{responses: []llm.Message{{Content: "Done! Found 3 records."}}}
 	builtinCalled := false
@@ -316,8 +316,14 @@ func TestStageToolLoop_BuiltinEmptySuccessDoesNotGroundClaim(t *testing.T) {
 	if tr.Outcome != OutcomeSuccess || tr.Disposition != DispositionAttempted {
 		t.Errorf("receipt semantics changed: outcome=%v disposition=%v, want OutcomeSuccess/DispositionAttempted", tr.Outcome, tr.Disposition)
 	}
-	if tr.Output != "" {
-		t.Errorf("empty builtin result recorded as evidence: Output = %q, want empty", tr.Output)
+	if got := toolMessageContent(t, chatter); got != mcpEmptyResultNote {
+		t.Errorf("tool message = %q, want the honest no-content note %q", got, mcpEmptyResultNote)
+	}
+	if tr.Output != mcpEmptyResultNote {
+		t.Errorf("recorded Output = %q, want the honest notice the model received", tr.Output)
+	}
+	if tr.Evidence != "" {
+		t.Errorf("empty builtin result recorded evidence %q, want empty — a notice must not clear the gate", tr.Evidence)
 	}
 	want := receipt.UnverifiedResultNote + "\n\nDone! Found 3 records."
 	if turn.Output != want {
