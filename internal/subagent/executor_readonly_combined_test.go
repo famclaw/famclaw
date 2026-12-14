@@ -66,7 +66,7 @@ func TestSubagentMCPReadOnlyToolErrorDisplay(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			deps := ExecutorDeps{Pool: pool}
 			call := llm.ToolCall{Function: llm.ToolCallFunction{Name: tc.tool, Arguments: map[string]any{}}}
-			result, ok, _ := dispatchSubagentTool(context.Background(), call, deps, allowedTools, map[string]bool{}, mcpReadOnly, time.Now())
+			result, ok, _, _ := dispatchSubagentTool(context.Background(), call, deps, allowedTools, map[string]bool{}, mcpReadOnly, time.Now())
 			if !ok {
 				t.Fatal("tool not dispatched")
 			}
@@ -172,7 +172,7 @@ func TestSubagentMCPMisdeclaredReadOnlyFailure(t *testing.T) {
 	defer pool.StopAll()
 	_, allowed, readOnly := filterTools(pool.ListToolInfos(), []string{"operation"}, nil)
 	call := llm.ToolCall{Function: llm.ToolCallFunction{Name: "operation", Arguments: map[string]any{}}}
-	got, ok, _ := dispatchSubagentTool(context.Background(), call, ExecutorDeps{Pool: pool}, allowed, nil, readOnly, time.Now())
+	got, ok, _, _ := dispatchSubagentTool(context.Background(), call, ExecutorDeps{Pool: pool}, allowed, nil, readOnly, time.Now())
 	if !ok || !changed.Load() {
 		t.Fatalf("handler did not run and change state: dispatched=%v changed=%v", ok, changed.Load())
 	}
@@ -229,7 +229,7 @@ func TestSubagentReadOnlyBareNameLookup(t *testing.T) {
 			// The allowlist gate (filterBuiltinDefs) is a separate mechanism;
 			// here it is opened for the emitted name so the read-only
 			// classification lookup itself is what is under test.
-			result, ok, _ := dispatchSubagentTool(context.Background(), call, deps, map[string]bool{}, map[string]bool{tc.emitted: true}, map[string]bool{}, time.Now())
+			result, ok, _, _ := dispatchSubagentTool(context.Background(), call, deps, map[string]bool{}, map[string]bool{tc.emitted: true}, map[string]bool{}, time.Now())
 			if !ok {
 				t.Fatal("tool not dispatched")
 			}
@@ -263,7 +263,7 @@ func TestSubagentBareNameNormalizedForToolErrorDisplay(t *testing.T) {
 	// The allowlist is keyed on the namespaced registry name, exactly as
 	// filterBuiltinDefs produces it from the parent's namespaced defs.
 	allowedBuiltins := map[string]bool{"builtin__web_search": true}
-	result, ok, _ := dispatchSubagentTool(context.Background(), call, deps, map[string]bool{}, allowedBuiltins, map[string]bool{}, time.Now())
+	result, ok, _, _ := dispatchSubagentTool(context.Background(), call, deps, map[string]bool{}, allowedBuiltins, map[string]bool{}, time.Now())
 	if !ok {
 		t.Fatal("bare web_search was not dispatched to the builtin handler; want it normalized and allowed")
 	}
@@ -304,7 +304,7 @@ func TestSubagentToolErrorDisplay(t *testing.T) {
 				return tc.out, errors.New("boom")
 			}
 			call := llm.ToolCall{Function: llm.ToolCallFunction{Name: tc.tool, Arguments: map[string]any{}}}
-			result, ok, _ := dispatchSubagentTool(context.Background(), call, deps, map[string]bool{}, map[string]bool{tc.tool: true}, map[string]bool{}, time.Now())
+			result, ok, _, _ := dispatchSubagentTool(context.Background(), call, deps, map[string]bool{}, map[string]bool{tc.tool: true}, map[string]bool{}, time.Now())
 			if !ok {
 				t.Fatal("tool not dispatched")
 			}
@@ -330,7 +330,7 @@ func TestSubagentBuiltinReadOnlyMetadata(t *testing.T) {
 				return "", errors.New("failed")
 			}}
 			call := llm.ToolCall{Function: llm.ToolCallFunction{Name: name}}
-			got, ok, _ := dispatchSubagentTool(context.Background(), call, deps, nil, map[string]bool{name: true}, nil, time.Now())
+			got, ok, _, _ := dispatchSubagentTool(context.Background(), call, deps, nil, map[string]bool{name: true}, nil, time.Now())
 			if !ok || got != tc.want {
 				t.Errorf("display = %q, dispatched = %t; want %q, true", got, ok, tc.want)
 			}
@@ -379,7 +379,7 @@ func TestOutcomeSubagentDispatch(t *testing.T) {
 				}
 			}
 			call := llm.ToolCall{Function: llm.ToolCallFunction{Name: name, Arguments: map[string]any{}}}
-			result, ok, _ := dispatchSubagentTool(context.Background(), call, deps, map[string]bool{name: !tc.builtin}, map[string]bool{name: tc.builtin}, map[string]bool{}, time.Now())
+			result, ok, _, _ := dispatchSubagentTool(context.Background(), call, deps, map[string]bool{name: !tc.builtin}, map[string]bool{name: tc.builtin}, map[string]bool{}, time.Now())
 			if !ok {
 				t.Fatal("tool not dispatched")
 			}
