@@ -594,7 +594,7 @@ func (t stubTransport) RoundTrip(*http.Request) (*http.Response, error) {
 // into process logs and the vision-fallback note sent to the next model
 // request.
 func TestHTTPErrorBodyNeverSurfaced(t *testing.T) {
-	const plantedSecret = "sk-FAKE-LEAK-CHECK-0123456789abcdef"
+	const plantedSecret = "sk-test-LEAKCHECK-0123456789abcdef"
 
 	newClient := func(body string) *Client {
 		return &Client{

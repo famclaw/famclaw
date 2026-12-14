@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -60,14 +61,14 @@ func newFlakyDiscoveryServer(t *testing.T, listStatus int, listBody string) *htt
 // the discovery failure must be visible separately: via
 // Client.DiscoveryError and via the pool's ServerStates snapshot.
 func TestToolsListFailureIsVisibleToCallers(t *testing.T) {
-	const plantedSecret = "sk-FAKE-LEAK-CHECK-0123456789abcdef"
+	const plantedSecret = "sk-test-LEAKCHECK-0123456789abcdef"
 
 	tests := []struct {
 		name     string
 		listBody string
 	}{
 		{name: "plain failure", listBody: "fixture unavailable"},
-		{name: "failure body echoing a secret", listBody: "upstream error: api_key=" + plantedSecret},
+		{name: "failure body echoing a secret", listBody: fmt.Sprintf("upstream error: api_key=%s", plantedSecret)},
 	}
 
 	for _, tt := range tests {

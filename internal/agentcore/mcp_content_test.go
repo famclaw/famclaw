@@ -115,7 +115,7 @@ func (c *errChatter) Ping(context.Context) error { return nil }
 // reached both the process log and the next LLM request. The note must be
 // fixed text; the error (if logged at all) must be redacted.
 func TestDescribeBatchImages_ErrorNeverReachesModelInput(t *testing.T) {
-	const plantedSecret = "sk-FAKE-LEAK-CHECK-0123456789abcdef"
+	const plantedSecret = "sk-test-LEAKCHECK-0123456789abcdef"
 
 	var logBuf strings.Builder
 	orig := log.Writer()
