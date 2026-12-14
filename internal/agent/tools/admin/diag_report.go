@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/famclaw/famclaw/internal/agentcore"
+	"github.com/famclaw/famclaw/internal/diag"
 )
 
 const toolNameDiagReport = "builtin__diag_report"
@@ -18,20 +19,84 @@ const toolNameDiagReport = "builtin__diag_report"
 // the tool result is sent to the configured LLM provider, and
 // diag.Redact is pattern-based (unrecognized secret shapes can pass
 // through), so captured log lines and raw MCP error details must not
-// take the chat path at all — only internally generated error classes
-// and their plain-language explanations do. Both remain available on
-// the session-gated /api/diagnostics JSON and dashboard.
+// take the chat path at all — only internally generated error classes,
+// their plain-language explanations, and redacted length-capped
+// identifiers do. Both remain available on the
+// session-gated /api/diagnostics JSON and dashboard.
 const maxDiagCalls = 50
+
+// maxDiagNameLen caps how many runes of a server or tool name the chat
+// report renders. Tool names come from each MCP server's tools/list
+// response, so they are server-controlled and untrusted: an overlong name
+// must not bloat the model context.
+const maxDiagNameLen = 64
+
+// sanitizeControlChars replaces every C0 control character (0x00–0x1F,
+// including NUL, tab, newline, CR and ESC) and DEL (0x7F) with its visible
+// Unicode "control picture" symbol (U+2400 block; DEL → ␡). Server and
+// tool names are attacker-chosen: a name carrying raw newlines or ANSI
+// escapes could otherwise forge report lines or fake status fields in the
+// LLM-bound chat result. The replacement is 1 rune → 1 rune, so it cannot
+// change length-cap semantics, and each control character stays visible
+// as a symbol instead of silently disappearing. Replacing ESC neutralizes
+// ANSI escape sequences (the remaining printable bytes render as inert
+// text). Runs before diag.Redact so hidden bytes cannot defeat its
+// patterns.
+func sanitizeControlChars(s string) string {
+	if !strings.ContainsFunc(s, isControlRune) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if isControlRune(r) {
+			b.WriteRune(controlPicture(r))
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func isControlRune(r rune) bool { return r < 0x20 || r == 0x7F }
+
+// controlPicture maps a control character to its U+2400-range control
+// picture symbol: C0 0x00–0x1F → U+2400–U+241F, DEL → U+2421 (␡).
+func controlPicture(r rune) rune {
+	if r == 0x7F {
+		return '␡'
+	}
+	return r + 0x2400
+}
+
+// diagName renders a server or tool identifier for the chat report.
+// Identifiers can carry attacker-chosen content: control characters are
+// replaced with visible symbols first (line/ANSI-forging guard), then
+// diag.Redact strips secret-shaped substrings, then the result is capped
+// at maxDiagNameLen runes at a rune boundary. The cap is deliberately
+// 64+1: it keeps maxDiagNameLen runes AND appends '…', so an overlong
+// name renders as maxDiagNameLen+1 runes — the ellipsis is an addition on
+// top of the cap, not a replacement for its last rune (existing behavior
+// and tests pin this).
+func diagName(s string) string {
+	r := []rune(diag.Redact(sanitizeControlChars(s)))
+	if len(r) > maxDiagNameLen {
+		r = append(r[:maxDiagNameLen], '…')
+	}
+	return string(r)
+}
 
 // DiagReportDefinition returns the parent-only self-diagnostics tool:
 // tool health and recent MCP call traces in plain language. Because the
 // chat result is sent to the configured external LLM provider, the tool
-// ships only internally generated text: failure classes with their
-// plain-language explanations. Arbitrary content that merely passed
-// through diag.Redact (raw MCP error details, captured log lines) is
-// excluded from this chat tool and only served to the authenticated
-// local web UI, since pattern-based redaction cannot guarantee safety
-// for unrecognized secret shapes.
+// ships only internally generated text — failure classes with their
+// plain-language explanations — plus server and tool identifiers after
+// diag.Redact and a length cap, since tool names come from each MCP
+// server's tools/list response and are server-controlled. Arbitrary
+// content that merely passed through diag.Redact (raw MCP error
+// details, captured log lines) is excluded from this chat tool and only
+// served to the authenticated local web UI, since pattern-based
+// redaction cannot guarantee safety for unrecognized secret shapes.
 func DiagReportDefinition() agentcore.Tool {
 	return agentcore.Tool{
 		Name: toolNameDiagReport,
@@ -81,7 +146,7 @@ func HandleDiagReport(ctx context.Context, deps Deps, args map[string]any) (stri
 	}
 	for _, s := range rep.Servers {
 		b.WriteString(fmt.Sprintf("  • %s — status=%s, tools=%d, calls=%d, failures=%d",
-			s.Name, s.Status, s.Tools, s.Calls, s.Failures))
+			diagName(s.Name), s.Status, s.Tools, s.Calls, s.Failures))
 		if s.ConsecutiveFailures > 0 {
 			b.WriteString(fmt.Sprintf(", consecutive_failures=%d", s.ConsecutiveFailures))
 		}
@@ -101,11 +166,11 @@ func HandleDiagReport(ctx context.Context, deps Deps, args map[string]any) (stri
 	for _, c := range rep.RecentCalls {
 		if c.OK {
 			b.WriteString(fmt.Sprintf("  • %s %s/%s — ok in %dms\n",
-				c.Time.UTC().Format(time.RFC3339), c.Server, c.Tool, c.DurationMS))
+				c.Time.UTC().Format(time.RFC3339), diagName(c.Server), diagName(c.Tool), c.DurationMS))
 			continue
 		}
 		b.WriteString(fmt.Sprintf("  • %s %s/%s — FAILED after %dms (%s): %s\n",
-			c.Time.UTC().Format(time.RFC3339), c.Server, c.Tool, c.DurationMS, c.ErrorClass, c.Explanation))
+			c.Time.UTC().Format(time.RFC3339), diagName(c.Server), diagName(c.Tool), c.DurationMS, c.ErrorClass, c.Explanation))
 	}
 
 	b.WriteString("\nRaw error details and log lines are not included in this chat report; view them on the local dashboard (session-gated).\n")
