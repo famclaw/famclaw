@@ -396,6 +396,28 @@ func TestRepeatGuard_RealChat(t *testing.T) {
 			wantSavedNotDuplicate: true,
 		},
 		{
+			// The re-prompt gives the model one chance to re-verify: it calls
+			// the offered tool, the tool succeeds with evidence, and the model
+			// restates the same answer — now GROUNDED. The second-offense
+			// check must not discard a grounded answer (receipts, not text,
+			// decide): the verified restatement is delivered and stored
+			// as-is instead of being replaced by the stuck message.
+			name:     "grounded_reprompt_delivers_verified_answer",
+			seed:     [][2]string{{"assistant", stale}},
+			userMsg:  "try again",
+			toolName: "record_lookup",
+			script: []*llm.Message{
+				{Role: "assistant", Content: stale},
+				{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "g1", Type: "function", Function: llm.ToolCallFunction{Name: "record_lookup", Arguments: map[string]any{}}}}},
+				{Role: "assistant", Content: stale},
+			},
+			want:               stale,
+			wantCall:           3,
+			// The tool runs exactly once (inside the re-prompted pipeline);
+			// the grounded answer is delivered, never replaced.
+			wantToolExecutions: intPtr(0),
+		},
+		{
 			// The bounded re-prompt itself errors (script exhausted here,
 			// standing in for a model timeout). The first attempt's tokens
 			// were already dropped, so the stuck message — not the failed
