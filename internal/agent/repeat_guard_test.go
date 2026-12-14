@@ -9,6 +9,7 @@ import (
 	"github.com/famclaw/famclaw/internal/agentcore"
 	"github.com/famclaw/famclaw/internal/llm"
 	"github.com/famclaw/famclaw/internal/mcp"
+	"github.com/famclaw/famclaw/internal/receipt"
 	"github.com/famclaw/famclaw/internal/store"
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
 	mcpserver "github.com/mark3labs/mcp-go/server"
@@ -441,6 +442,27 @@ func TestRepeatGuard_RealChat(t *testing.T) {
 			wantToolExecutions: intPtr(1),
 		},
 		{
+			// Second offense BEHIND the outcome warning: the re-prompted model
+			// calls the offered tool, it FAILS, and agentcore leads with the
+			// per-tool failure warning, then the unverified-result note, then
+			// the restated duplicate. The strip must see through both wrapper
+			// layers so the duplicate is still replaced — with the plain stuck
+			// message here, since no tool succeeded.
+			name:     "second_offense_behind_outcome_warning_still_replaced",
+			seed:     [][2]string{{"assistant", stale}},
+			userMsg:  "try again",
+			toolName: "record_lookup",
+			toolOpts: repeatGuardToolOpts{fail: true},
+			script: []*llm.Message{
+				{Role: "assistant", Content: stale},
+				{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "w1", Type: "function", Function: llm.ToolCallFunction{Name: "record_lookup", Arguments: map[string]any{}}}}},
+				{Role: "assistant", Content: stale},
+			},
+			want:               repeatStuckMessage,
+			wantCall:           3,
+			wantToolExecutions: intPtr(1),
+		},
+		{
 			// The bounded re-prompt itself errors (script exhausted here,
 			// standing in for a model timeout). The first attempt's tokens
 			// were already dropped, so the stuck message — not the failed
@@ -566,5 +588,33 @@ func TestRepeatGuard_StreamingEmitsStuckMessageNotDuplicate(t *testing.T) {
 	}
 	if got.Content != repeatGuardStuckWant {
 		t.Errorf("delivered content = %q, want the stuck message", got.Content)
+	}
+}
+
+// TestStripProvenanceNote pins the wrapper-position contract of
+// stripProvenanceNote: only a note leading the output (or sitting directly
+// behind agentcore's single-paragraph outcome warning) is stripped; any
+// other echo of the note text stays part of the compared text.
+func TestStripProvenanceNote(t *testing.T) {
+	note := receipt.UnverifiedResultNote
+	const sep = "\n\n"
+	cases := []struct {
+		name   string
+		output string
+		want   string
+	}{
+		{"no_note_unchanged", "The two events are on your primary calendar.", "The two events are on your primary calendar."},
+		{"empty_unchanged", "", ""},
+		{"leading_note_stripped", note + sep + "the answer", "the answer"},
+		{"warning_leading_note_stripped", "record_lookup (marked read-only) reported a failure; its effects are not verified." + sep + note + sep + "the answer", "the answer"},
+		{"mid_sentence_echo_unchanged", "As noted, " + note + " — still true.", "As noted, " + note + " — still true."},
+		{"later_paragraph_echo_unchanged", "First paragraph." + sep + "Second paragraph quoting " + note + " inline." + sep + "Third.", "First paragraph." + sep + "Second paragraph quoting " + note + " inline." + sep + "Third."},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := stripProvenanceNote(tc.output); got != tc.want {
+				t.Errorf("stripProvenanceNote(%q) = %q, want %q", tc.output, got, tc.want)
+			}
+		})
 	}
 }

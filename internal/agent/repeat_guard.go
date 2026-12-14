@@ -22,6 +22,15 @@ import (
 // Provider-neutral by construction: detection is string-structural and the
 // grounding exemption keys on recorded success receipts, never tool names —
 // MCP tool renames are invariant.
+//
+// Accepted degradation: string-structural detection cannot tell a stale
+// re-emission from a user-requested verbatim repetition ("repeat what you
+// just said"). Exempting repetition requests would require language-
+// dependent intent classification of user messages, which contradicts the
+// language-neutral design above, so the degradation is accepted: such turns
+// get the directive re-prompt, and only a VERBATIM second repetition is
+// replaced. Rephrasing satisfies a repetition request without tripping the
+// guard, and a tool-backed re-verification grounds the turn.
 
 // repeatGuardDirective is the pinned system directive appended to the turn
 // on the single bounded re-prompt. Double-append is guarded in Chat.
@@ -87,16 +96,31 @@ func outputDuplicatesAssistantHistory(history []*store.Message, output string) b
 
 // stripProvenanceNote removes the outbound provenance disclosure agentcore
 // prepends to an asserted answer when no tool returned evidence this turn
-// (receipt.UnverifiedResultNote — possibly behind a per-tool outcome warning,
-// which leads). Duplicate detection must compare the model's answer, not the
-// wrapper: a second duplicate wrapped in the honest unverified-result note is
-// still a duplicate, and the never-delivered-or-saved contract has to see
-// through the prefix. The tail after the note only counts as a duplicate under
-// the same exact-match rules, so a legitimate answer that merely quotes the
-// disclosure never fires the guard.
+// (receipt.UnverifiedResultNote), so duplicate detection compares the model's
+// answer, not the wrapper: a second duplicate wrapped in the honest
+// unverified-result note is still a duplicate, and the never-delivered-or-
+// saved contract has to see through it. The note is stripped ONLY from its
+// wrapper position — leading the output, or starting the second paragraph
+// behind agentcore's single-paragraph per-tool outcome warning (joined with
+// spaces, so the warning never contains the separator itself) — never from
+// anywhere else. Any other echo of the note stays part of the compared
+// text, so a mid-sentence quotation cannot truncate the comparison into an
+// unrelated history message. The one structural exception is an echo shaped
+// exactly like the wrapper (a single paragraph, then the note), which is
+// indistinguishable from the real wrapper; stripping it is still safe
+// because the tail must still exactly match history to fire the guard, and
+// the wrapper shape is exactly what must be stripped for a real duplicate
+// under it to be caught.
 func stripProvenanceNote(output string) string {
-	if i := strings.Index(output, receipt.UnverifiedResultNote); i >= 0 {
-		return strings.TrimPrefix(output[i+len(receipt.UnverifiedResultNote):], "\n\n")
+	const sep = "\n\n"
+	prefix := receipt.UnverifiedResultNote + sep
+	if strings.HasPrefix(output, prefix) {
+		return strings.TrimPrefix(output, prefix)
+	}
+	if i := strings.Index(output, prefix); i > 0 {
+		if head := output[:i]; strings.HasSuffix(head, sep) && !strings.Contains(head[:len(head)-len(sep)], "\n\n") {
+			return output[i+len(prefix):]
+		}
 	}
 	return output
 }
