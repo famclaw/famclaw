@@ -328,20 +328,22 @@ func TestStageToolLoop_MCPImageNoLeak(t *testing.T) {
 		}
 	}
 
-	// 3) Text transcript: the ToolResult holds only the note, and the text
-	//    description reaches the follow-up call.
+	// 3) Text transcript: Output carries what the model received (the note
+	//    plus the tool's text), Evidence carries only the grounding text,
+	//    and the text description reaches the follow-up call.
 	if len(turn.ToolCalls) != 1 || turn.ToolCalls[0].Error != nil {
 		t.Fatalf("expected 1 successful tool result, got %+v", turn.ToolCalls)
 	}
 	out := turn.ToolCalls[0].Output
-	if strings.Contains(out, b64) {
-		t.Errorf("base64 image leaked into ToolResult.Output: %q", out)
+	ev := turn.ToolCalls[0].Evidence
+	if strings.Contains(out, b64) || strings.Contains(ev, b64) {
+		t.Errorf("base64 image leaked into the recorded tool result: Output=%q Evidence=%q", out, ev)
 	}
-	if !strings.Contains(out, "Screenshot: 42 bytes of PNG.") {
-		t.Errorf("ToolResult.Output missing the tool's text evidence: %q", out)
+	if !strings.Contains(ev, "Screenshot: 42 bytes of PNG.") {
+		t.Errorf("ToolResult.Evidence missing the tool's text evidence: %q", ev)
 	}
-	if strings.Contains(out, "[screenshot returned by") {
-		t.Errorf("synthetic screenshot note must not be the recorded evidence: %q", out)
+	if strings.Contains(ev, "[screenshot returned by") {
+		t.Errorf("synthetic screenshot note must not be the recorded evidence: %q", ev)
 	}
 	descSeen := false
 	for _, m := range followUp.msgs {

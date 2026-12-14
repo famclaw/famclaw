@@ -548,6 +548,7 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 							ToolName:    tc.Function.Name,
 							Args:        invocationArgs,
 							Output:      result,
+							Evidence:    result,
 							Outcome:     OutcomeSuccess,
 							Disposition: DispositionAttempted,
 							Duration:    duration,
@@ -675,7 +676,8 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 					turn.ToolCalls = append(turn.ToolCalls, ToolResult{
 						ToolName:    tc.Function.Name,
 						Args:        invocationArgs,
-						Output:      evidence,
+						Output:      toolText,
+						Evidence:    evidence,
 						Outcome:     OutcomeSuccess,
 						Disposition: DispositionAttempted,
 						Duration:    duration,
@@ -717,7 +719,7 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 					// leaves them without evidence, so a fabricated screenshot
 					// description cannot clear the provenance gate.
 					for _, idx := range imageEvidenceIdxs {
-						turn.ToolCalls[idx].Output = visionNote
+						turn.ToolCalls[idx].Evidence = visionNote
 					}
 				}
 			}
@@ -1343,9 +1345,10 @@ func outboundProvenanceNote(toolCalls []ToolResult, modelStopped, asserted bool)
 	led := receipt.NewClaimLedger()
 	for _, tr := range toolCalls {
 		// Grounding is bound to the evidence each call actually returned:
-		// a tool_ok whose output is empty supplies no evidence and cannot
-		// clear the gate.
-		led.Record(tr.Disposition == DispositionAttempted && tr.Outcome == OutcomeSuccess, tr.Output)
+		// a tool_ok whose evidence is empty supplies no evidence and cannot
+		// clear the gate. Output carries what the model received — including
+		// honest notices — and never grounds on its own.
+		led.Record(tr.Disposition == DispositionAttempted && tr.Outcome == OutcomeSuccess, tr.Evidence)
 	}
 	return led.Note(modelStopped, asserted)
 }

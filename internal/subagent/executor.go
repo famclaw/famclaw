@@ -2,7 +2,6 @@ package subagent
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log"
 	"strings"
@@ -349,24 +348,33 @@ func dispatchSubagentTool(
 			return agentcore.ToolErrorDisplay(name, mcpReadOnly[name], ""), true, false, ""
 		}
 		if result != nil && len(result.Content) > 0 {
-			resultJSON, err := json.Marshal(result.Content)
-			if err == nil {
+			// Image blocks must never be marshaled into the tool message:
+			// the raw base64 would reach the subagent's LLM and its
+			// transcript. The subagent has no vision describe step, so
+			// images are dropped with an honest note and only textual
+			// content is evidence.
+			text, images := agentcore.SplitMCPContent(result.Content)
+			display := text
+			if len(images) > 0 {
+				note := fmt.Sprintf("[screenshot returned by %s; image content not viewable in this context]", name)
+				if display != "" {
+					display = note + ": " + display
+				} else {
+					display = note
+				}
+			}
+			if strings.TrimSpace(display) != "" {
 				log.Printf("[subagent] tool_ok: %s (%s)", name, duration)
-				s := string(resultJSON)
-				// Evidence is the textual result only: image blocks marshal to
-				// a non-empty array, but no textual result reached the model
-				// and the subagent has no vision describe step to ground a
-				// description, so an image-only result is not evidence.
 				evidence := ""
-				if text, _ := agentcore.SplitMCPContent(result.Content); strings.TrimSpace(text) != "" {
+				if strings.TrimSpace(text) != "" {
 					evidence = text
 				}
-				return s, true, true, evidence
+				return display, true, true, evidence
 			}
-			// Unmarshalable content is not evidence; fall through so the
+			// Content blocks carried no textual result: fall through so the
 			// structured-content and no-output paths below classify the
-			// result instead of swallowing the failure.
-			log.Printf("[subagent] tool %s returned unreadable content (%s)", name, duration)
+			// result instead of swallowing it.
+			log.Printf("[subagent] tool %s returned no textual content (%s)", name, duration)
 		}
 		// A tool may return its answer solely as structured content;
 		// preserve it as evidence instead of dropping it.

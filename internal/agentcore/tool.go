@@ -44,7 +44,12 @@ type ToolResult struct {
 	// The tool loop records arguments with best-effort snapshots; unsupported
 	// values may retain aliases. Treat Args as turn-owned: map identity and
 	// concurrent access are not guaranteed.
-	Args        map[string]any
+	Args map[string]any
+	// Output carries what the model actually received, including honest
+	// notices (empty-result, screenshot). Evidence is the textual result a
+	// successful call actually returned, recorded separately so a notice can
+	// never clear the outbound provenance gate. Empty means no evidence.
+	Evidence    string
 	Output      string
 	Error       error // private diagnostic; never render directly
 	Outcome     ExecutionOutcome

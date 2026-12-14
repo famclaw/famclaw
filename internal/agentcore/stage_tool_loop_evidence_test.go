@@ -137,8 +137,11 @@ func TestStageToolLoop_EmptySuccessDoesNotGroundClaim(t *testing.T) {
 			if tr.Outcome != OutcomeSuccess || tr.Disposition != DispositionAttempted {
 				t.Errorf("receipt semantics changed: outcome=%v disposition=%v, want OutcomeSuccess/DispositionAttempted", tr.Outcome, tr.Disposition)
 			}
-			if tr.Output != "" {
-				t.Errorf("empty result recorded as evidence: Output = %q, want empty", tr.Output)
+			if tr.Output != emptyResultNote {
+				t.Errorf("recorded Output = %q, want the honest notice the model received (%q)", tr.Output, emptyResultNote)
+			}
+			if tr.Evidence != "" {
+				t.Errorf("empty result recorded evidence %q, want empty — a notice must not clear the gate", tr.Evidence)
 			}
 			want := receipt.UnverifiedResultNote + "\n\nDone! Found 3 records."
 			if turn.Output != want {
@@ -252,9 +255,12 @@ func TestStageToolLoop_ImageOnlyResultGroundsOnlyAfterDescribe(t *testing.T) {
 			if tr.Outcome != OutcomeSuccess {
 				t.Errorf("outcome = %v, want OutcomeSuccess", tr.Outcome)
 			}
+			if !strings.Contains(tr.Output, "screenshot returned by") {
+				t.Errorf("recorded Output = %q, want the screenshot notice the model received", tr.Output)
+			}
 			if tc.wantGated {
-				if tr.Output != "" {
-					t.Errorf("failed describe recorded evidence %q, want empty", tr.Output)
+				if tr.Evidence != "" {
+					t.Errorf("failed describe recorded evidence %q, want empty", tr.Evidence)
 				}
 				want := receipt.UnverifiedResultNote + "\n\nAll set."
 				if turn.Output != want {
@@ -262,8 +268,8 @@ func TestStageToolLoop_ImageOnlyResultGroundsOnlyAfterDescribe(t *testing.T) {
 				}
 				return
 			}
-			if !strings.Contains(tr.Output, "A cat sits on a mat.") {
-				t.Errorf("recorded evidence = %q, want the vision description", tr.Output)
+			if !strings.Contains(tr.Evidence, "A cat sits on a mat.") {
+				t.Errorf("recorded evidence = %q, want the vision description", tr.Evidence)
 			}
 			if turn.Output != "All set." {
 				t.Errorf("output = %q, want the ungated answer (describe success grounds the claim)", turn.Output)

@@ -62,6 +62,9 @@ func TestDispatchSubagentTool_EvidenceBinding(t *testing.T) {
 		wantEvidence         string // exact match when wantEvidenceSet
 		wantEvidenceSet      bool
 		wantEvidenceContains string
+		wantDisplay          string // exact match when wantDisplaySet
+		wantDisplaySet       bool
+		wantDisplayLacks     string // must not appear in the tool message
 	}{
 		{
 			name:            "builtin empty output is a placeholder, not evidence",
@@ -116,21 +119,24 @@ func TestDispatchSubagentTool_EvidenceBinding(t *testing.T) {
 			wantEvidenceContains: "hello",
 		},
 		{
-			name:            "MCP image-only result is not evidence",
+			name:            "MCP image-only result is not evidence and carries no base64",
 			call:            llm.ToolCall{Function: llm.ToolCallFunction{Name: "image_only"}},
 			deps:            ExecutorDeps{Pool: pool},
 			wantOK:          true,
 			wantSucceeded:   true,
 			wantEvidence:    "",
 			wantEvidenceSet: true,
+			wantDisplay:     "[screenshot returned by image_only; image content not viewable in this context]",
+			wantDisplaySet:  true,
 		},
 		{
-			name:                 "MCP image+text result is grounded by its text",
+			name:                 "MCP image+text result is grounded by its text and carries no base64",
 			call:                 llm.ToolCall{Function: llm.ToolCallFunction{Name: "image_with_text"}},
 			deps:                 ExecutorDeps{Pool: pool},
 			wantOK:               true,
 			wantSucceeded:        true,
 			wantEvidenceContains: "Screenshot: 42 bytes of PNG.",
+			wantDisplayLacks:     "QUJD",
 		},
 		{
 			name:            "unknown tool is not evidence",
@@ -157,6 +163,12 @@ func TestDispatchSubagentTool_EvidenceBinding(t *testing.T) {
 			}
 			if tc.wantEvidenceContains != "" && !strings.Contains(evidence, tc.wantEvidenceContains) {
 				t.Errorf("evidence = %q, want it to contain %q", evidence, tc.wantEvidenceContains)
+			}
+			if tc.wantDisplaySet && text != tc.wantDisplay {
+				t.Errorf("tool message = %q, want %q", text, tc.wantDisplay)
+			}
+			if tc.wantDisplayLacks != "" && strings.Contains(text, tc.wantDisplayLacks) {
+				t.Errorf("tool message %q must not contain %q (raw image data reached the model)", text, tc.wantDisplayLacks)
 			}
 		})
 	}
