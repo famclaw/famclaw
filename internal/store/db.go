@@ -599,13 +599,11 @@ func (d *DB) migrate() error {
 	// Gated by a migration_markers row so the table is scanned exactly once
 	// per database instead of on every Open. The predicate also covers a NULL
 	// args_json (a NULL comparison yields NULL, so `!= ''` alone would skip
-	// such rows), and any redacted rows are followed by a best-effort VACUUM:
-	// SQLite leaves the old bytes on freed pages after an UPDATE, so without
-	// the rewrite the secrets would remain recoverable from the file. VACUUM
-	// needs an exclusive lock and a full file rewrite, so a failure here must
-	// not abort startup — the redaction itself is already durable; log the
-	// warning and continue. VACUUM cannot run inside a transaction, hence the
-	// separate autocommit exec.
+	// such rows). The old bytes remain recoverable from freed pages until
+	// VACUUM rewrites the file; VACUUM is deliberately NOT run here — it
+	// needs an exclusive lock and rewrites the whole database, which would
+	// stall or fail startup — so a warning tells the operator to vacuum
+	// during a maintenance window instead.
 	var marker int
 	markerErr := d.sql.QueryRowContext(context.Background(),
 		`SELECT 1 FROM migration_markers WHERE name = 'receipts_args_redacted'`).Scan(&marker)
@@ -621,9 +619,7 @@ func (d *DB) migrate() error {
 			return fmt.Errorf("migrate redact legacy receipt args: %w", err)
 		}
 		if n, _ := res.RowsAffected(); n > 0 {
-			if _, err := d.sql.ExecContext(context.Background(), `VACUUM`); err != nil {
-				log.Printf("store: warning: vacuum after receipt arg redaction failed; redacted values are cleared but may remain recoverable from the database file until a vacuum succeeds: %v", err)
-			}
+			log.Printf("store: warning: redacted %d legacy receipt argument row(s); their former values remain recoverable from the database file until VACUUM runs — schedule a VACUUM during a maintenance window (service stopped)", n)
 		}
 		if _, err := d.sql.ExecContext(context.Background(),
 			`INSERT OR IGNORE INTO migration_markers (name, applied_at) VALUES ('receipts_args_redacted', ?)`,
