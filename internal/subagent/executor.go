@@ -203,9 +203,10 @@ func Execute(ctx context.Context, cfg Config, deps ExecutorDeps) (string, error)
 	// The subagent's final narration reaches the parent as its spawn
 	// result, so it obeys the same outbound provenance gate as the
 	// parent's own answer (DEP-145 b): a result-bearing final answer must
-	// map to a real tool_ok recorded somewhere in this conversation. The
-	// ledger tracks success flags only — never tool names or semantics —
-	// so the rule is identical to the parent's and language-neutral.
+	// map to a real tool_ok whose evidence the call actually returned. The
+	// ledger tracks success plus evidence-emptiness — never tool names or
+	// semantics — so the rule is identical to the parent's and
+	// language-neutral.
 	led := receipt.NewClaimLedger()
 	for i := 0; i < maxTurns; i++ {
 		var msg *llm.Message
@@ -246,11 +247,11 @@ func Execute(ctx context.Context, cfg Config, deps ExecutorDeps) (string, error)
 		for _, tc := range msg.ToolCalls {
 			log.Printf("[subagent] tool_call: %s", tc.Function.Name)
 			start := time.Now()
-			toolText, ok, succeeded := dispatchSubagentTool(ctx, tc, deps, allowedTools, allowedBuiltins, mcpReadOnly, start)
+			toolText, ok, succeeded, evidence := dispatchSubagentTool(ctx, tc, deps, allowedTools, allowedBuiltins, mcpReadOnly, start)
 			if !ok {
 				toolText = fmt.Sprintf("Error: unknown tool %q", tc.Function.Name)
 			}
-			led.Record(succeeded)
+			led.Record(succeeded, evidence)
 			messages = append(messages, llm.Message{
 				Role:       "tool",
 				Content:    toolText,
@@ -277,11 +278,14 @@ func Execute(ctx context.Context, cfg Config, deps ExecutorDeps) (string, error)
 // dispatchSubagentTool routes one tool call to either the parent's builtin
 // handler or the MCP pool, applying the call-time allowlist. Returns the
 // stringified tool reply, ok=false when the name matches neither path (so
-// the caller can emit a uniform "unknown tool" reply to the model), and
+// the caller can emit a uniform "unknown tool" reply to the model),
 // succeeded=true only for a real tool_ok — a builtin or MCP tool that
-// dispatched and reported success. Failures and uncertain outcomes report
-// ok=true, succeeded=false, so the caller's provenance ledger can tell an
-// executed-then-failed tool apart from a result that was never obtained.
+// dispatched and reported success — and the evidence string: the result text
+// the call actually returned, or "" when it returned none (the "OK"
+// placeholder for an empty output is a runtime placeholder, not evidence).
+// Failures and uncertain outcomes report ok=true, succeeded=false, evidence=""
+// so the caller's provenance ledger can tell an executed-then-failed tool
+// apart from a result that was never obtained.
 func dispatchSubagentTool(
 	ctx context.Context,
 	tc llm.ToolCall,
@@ -289,7 +293,7 @@ func dispatchSubagentTool(
 	allowedTools, allowedBuiltins map[string]bool,
 	mcpReadOnly map[string]bool,
 	start time.Time,
-) (string, bool, bool) {
+) (string, bool, bool, string) {
 	name := tc.Function.Name
 
 	// Local LLMs occasionally emit the bare tool name ("web_search")
@@ -316,13 +320,13 @@ func dispatchSubagentTool(
 		duration := time.Since(start)
 		if err != nil {
 			log.Printf("[subagent] builtin tool %s reported an error (%s)", name, duration)
-			return agentcore.ToolErrorDisplayWithCause(name, deps.BuiltinReadOnly[name], out, err), true, false
+			return agentcore.ToolErrorDisplayWithCause(name, deps.BuiltinReadOnly[name], out, err), true, false, ""
 		}
 		log.Printf("[subagent] tool_ok: %s (%s)", name, duration)
 		if out == "" {
-			return "OK", true, true
+			return "OK", true, true, ""
 		}
-		return out, true, true
+		return out, true, true, out
 	}
 
 	if allowedTools[name] && deps.Pool != nil && deps.Pool.HasTool(name) {
@@ -335,26 +339,33 @@ func dispatchSubagentTool(
 				cause = agentcore.MCPUncertainCauseSuffix(err)
 			}
 			if mcpReadOnly[name] {
-				return fmt.Sprintf("Tool %q outcome uncertain. It is marked read-only; its effects are not verified. Verify before trying again.%s", name, cause), true, false
+				return fmt.Sprintf("Tool %q outcome uncertain. It is marked read-only; its effects are not verified. Verify before trying again.%s", name, cause), true, false, ""
 			}
-			return fmt.Sprintf("Tool %q outcome uncertain; some changes may have occurred. Verify before trying again.%s", name, cause), true, false
+			return fmt.Sprintf("Tool %q outcome uncertain; some changes may have occurred. Verify before trying again.%s", name, cause), true, false, ""
 		}
 		if result.IsError {
 			log.Printf("[subagent] tool %s reported an error (%s)", name, duration)
 			// This branch dispatched an MCP tool, so only its own metadata applies.
-			return agentcore.ToolErrorDisplay(name, mcpReadOnly[name], ""), true, false
+			return agentcore.ToolErrorDisplay(name, mcpReadOnly[name], ""), true, false, ""
 		}
 		if result != nil && len(result.Content) > 0 {
 			resultJSON, _ := json.Marshal(result.Content)
 			log.Printf("[subagent] tool_ok: %s (%s)", name, duration)
-			return string(resultJSON), true, true
+			s := string(resultJSON)
+			return s, true, true, s
+		}
+		// A tool may return its answer solely as structured content;
+		// preserve it as evidence instead of dropping it.
+		if structured := agentcore.StructuredEvidenceText(result); structured != "" {
+			log.Printf("[subagent] tool_ok: %s (structured, %s)", name, duration)
+			return structured, true, true, structured
 		}
 		log.Printf("[subagent] tool_ok: %s (no output, %s)", name, duration)
-		return "OK", true, true
+		return "OK", true, true, ""
 	}
 
 	log.Printf("[subagent] tool_unknown: %s", name)
-	return "", false, false
+	return "", false, false, ""
 }
 
 // uniqueStrings returns the input slice with duplicates removed, preserving

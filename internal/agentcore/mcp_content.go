@@ -1,7 +1,9 @@
 package agentcore
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"strings"
@@ -10,6 +12,35 @@ import (
 
 	"github.com/famclaw/famclaw/internal/llm"
 )
+
+// mcpEmptyResultNote is the honest tool-role message for a call that
+// completed successfully but returned no content at all. It tells the model
+// the truth without inventing a result, and it is deliberately NOT recorded
+// as tool evidence: an empty result must not clear the outbound provenance
+// gate.
+const mcpEmptyResultNote = "Tool completed successfully but returned no content."
+
+// StructuredEvidenceText renders a tool result's structured content as text
+// evidence. An MCP tool may return its answer solely as structuredContent;
+// reading only Content would hand the model an empty tool message and discard
+// the result before answer generation. Prefers the original wire bytes
+// (RawStructuredContent) so numeric fidelity is preserved, falling back to
+// marshaling the decoded value. Returns "" when the result carries no
+// structured content, so callers can distinguish "no evidence" from evidence.
+func StructuredEvidenceText(result *mcpgo.CallToolResult) string {
+	if result == nil {
+		return ""
+	}
+	if trimmed := bytes.TrimSpace(result.RawStructuredContent); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+		return string(trimmed)
+	}
+	if result.StructuredContent != nil {
+		if b, err := json.Marshal(result.StructuredContent); err == nil {
+			return string(b)
+		}
+	}
+	return ""
+}
 
 // splitMCPContent splits an MCP tool result's content blocks into joined
 // text and base64 image payloads (returned as data: URIs). Before this,

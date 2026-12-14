@@ -1,0 +1,228 @@
+package agentcore
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	"github.com/famclaw/famclaw/internal/config"
+	"github.com/famclaw/famclaw/internal/llm"
+	"github.com/famclaw/famclaw/internal/mcp"
+	"github.com/famclaw/famclaw/internal/policy"
+	"github.com/famclaw/famclaw/internal/receipt"
+	mcpgo "github.com/mark3labs/mcp-go/mcp"
+	mcpgoserver "github.com/mark3labs/mcp-go/server"
+)
+
+// emptyResultNote is the honest tool-role message a successful MCP call with
+// no content must hand the model. Pinned as a literal so the regression test
+// fails against the old behavior (an empty tool message) instead of merely
+// failing to compile against a not-yet-existing constant.
+const emptyResultNote = "Tool completed successfully but returned no content."
+
+// evidenceMCPFixture builds an in-process MCP pool whose single tool returns
+// the test-supplied result, plus a chatter that captures the messages the
+// tool loop hands the model.
+func evidenceMCPFixture(t *testing.T, toolName string, result *mcpgo.CallToolResult, finalAnswer string) (*mcp.Pool, Tool, *mockChatter) {
+	t.Helper()
+	srv := mcpgoserver.NewMCPServer("evidencefix", "1")
+	srv.AddTool(mcpgo.NewTool(toolName, mcpgo.WithReadOnlyHintAnnotation(true)),
+		func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+			return result, nil
+		})
+	pool := mcp.NewPool("", false, false)
+	if err := pool.RegisterInProcessServer("evidencefix", srv); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.StopAll)
+	infos := pool.ListToolInfos()
+	if len(infos) != 1 {
+		t.Fatalf("expected 1 tool info, got %d", len(infos))
+	}
+	chatter := &mockChatter{responses: []llm.Message{{Content: finalAnswer}}}
+	return pool, Tool{Name: infos[0].Name, Source: "mcp", ReadOnly: true}, chatter
+}
+
+// toolMessageContent returns the single tool-role message the loop sent the
+// model on its last ChatWithTools call.
+func toolMessageContent(t *testing.T, ch *mockChatter) string {
+	t.Helper()
+	var contents []string
+	for _, m := range ch.lastMsgs {
+		if m.Role == "tool" {
+			contents = append(contents, m.Content)
+		}
+	}
+	if len(contents) != 1 {
+		t.Fatalf("expected 1 tool-role message, got %d (msgs=%+v)", len(contents), ch.lastMsgs)
+	}
+	return contents[0]
+}
+
+// runEvidenceTurn executes one tool-loop turn for the fixture tool and
+// returns the turn and chatter for assertions.
+func runEvidenceTurn(t *testing.T, pool *mcp.Pool, tool Tool, chatter *mockChatter) *Turn {
+	t.Helper()
+	turn := &Turn{
+		User:  &config.UserConfig{Name: "tester", Role: "child"},
+		Tools: []Tool{tool},
+	}
+	turn.SetMeta("pending_tool_calls", []llm.ToolCall{{
+		ID:       "call1",
+		Function: llm.ToolCallFunction{Name: tool.Name, Arguments: map[string]any{}},
+	}})
+	turn.SetMeta("llm_messages", []llm.Message{{Role: "user", Content: "hello"}})
+	deps := ToolLoopDeps{
+		MaxIterations: 1,
+		Pool:          pool,
+		ClientFactory: func(*Turn) llm.Chatter { return chatter },
+	}
+	if err := NewStageToolLoop(deps)(context.Background(), turn); err != nil {
+		t.Fatal(err)
+	}
+	return turn
+}
+
+// TestStageToolLoop_EmptySuccessDoesNotGroundClaim pins the evidence-binding
+// fix: a tool_ok that returned no content supplies no evidence, so it must
+// not clear the outbound provenance gate, and the model must receive an
+// honest no-content notice instead of an empty tool message. The receipt
+// semantics (OutcomeSuccess on an attempted call) are unchanged. Behavior is
+// identical under a renamed tool — the gate inspects evidence, never names.
+func TestStageToolLoop_EmptySuccessDoesNotGroundClaim(t *testing.T) {
+	cases := []struct {
+		name           string
+		registeredName string
+		result         *mcpgo.CallToolResult
+	}{
+		{
+			name:           "empty result supplies no evidence; English claim is gated",
+			registeredName: "real_query",
+			result:         &mcpgo.CallToolResult{},
+		},
+		{
+			name:           "renamed tool behaves identically",
+			registeredName: "totally_different_v2",
+			result:         &mcpgo.CallToolResult{},
+		},
+		{
+			name:           "whitespace-only content counts as no evidence",
+			registeredName: "ws_query",
+			result:         mcpgo.NewToolResultText("   "),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pool, tool, chatter := evidenceMCPFixture(t, tc.registeredName, tc.result, "Done! Found 3 records.")
+			turn := runEvidenceTurn(t, pool, tool, chatter)
+
+			if got := toolMessageContent(t, chatter); got != emptyResultNote {
+				t.Errorf("tool message = %q, want the honest no-content note %q", got, emptyResultNote)
+			}
+			if len(turn.ToolCalls) != 1 {
+				t.Fatalf("ToolCalls len = %d, want 1", len(turn.ToolCalls))
+			}
+			tr := turn.ToolCalls[0]
+			if tr.Outcome != OutcomeSuccess || tr.Disposition != DispositionAttempted {
+				t.Errorf("receipt semantics changed: outcome=%v disposition=%v, want OutcomeSuccess/DispositionAttempted", tr.Outcome, tr.Disposition)
+			}
+			if tr.Output != "" {
+				t.Errorf("empty result recorded as evidence: Output = %q, want empty", tr.Output)
+			}
+			want := receipt.UnverifiedResultNote + "\n\nDone! Found 3 records."
+			if turn.Output != want {
+				t.Errorf("output = %q, want %q", turn.Output, want)
+			}
+		})
+	}
+}
+
+// TestStageToolLoop_StructuredOnlyResultPreserved pins the structured-evidence
+// fix: a tool returning its answer solely as structuredContent must hand that
+// evidence to the model and to the provenance gate instead of an empty tool
+// message. Rename-invariant like the rest of the gate.
+func TestStageToolLoop_StructuredOnlyResultPreserved(t *testing.T) {
+	cases := []struct {
+		name           string
+		registeredName string
+	}{
+		{name: "structured-only answer reaches the model and grounds the claim", registeredName: "records_tool"},
+		{name: "renamed tool behaves identically", registeredName: "records_tool_v2"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pool, tool, chatter := evidenceMCPFixture(t, tc.registeredName,
+				&mcpgo.CallToolResult{StructuredContent: map[string]any{"records": 3}}, "All set.")
+			turn := runEvidenceTurn(t, pool, tool, chatter)
+
+			got := toolMessageContent(t, chatter)
+			if !strings.Contains(got, `"records":3`) {
+				t.Errorf("tool message = %q, want it to carry the structured evidence", got)
+			}
+			if len(turn.ToolCalls) != 1 {
+				t.Fatalf("ToolCalls len = %d, want 1", len(turn.ToolCalls))
+			}
+			tr := turn.ToolCalls[0]
+			if tr.Outcome != OutcomeSuccess {
+				t.Errorf("outcome = %v, want OutcomeSuccess", tr.Outcome)
+			}
+			if !strings.Contains(tr.Output, `"records":3`) {
+				t.Errorf("recorded evidence = %q, want the structured content preserved", tr.Output)
+			}
+			if turn.Output != "All set." {
+				t.Errorf("output = %q, want the ungated answer (structured evidence grounds the claim)", turn.Output)
+			}
+		})
+	}
+}
+
+// TestToolLoop_PendingApprovalReportsOnlyConfirmedState pins the pending-
+// approval honesty fix: the pending branch may report only what is confirmed
+// — an approval is awaiting a decision and the tool did not run. It must not
+// claim a parent was notified (no delivery receipt exists on this path) nor
+// promise a retry (none is scheduled), and it must not execute the tool or
+// re-request the approval.
+func TestToolLoop_PendingApprovalReportsOnlyConfirmedState(t *testing.T) {
+	eval := &approvalToolEval{
+		decisions: map[string]policy.ToolDecision{
+			"file_read": {Allow: false, Action: "pending"},
+		},
+	}
+	store := &fakeApprovalStore{}
+	chatter := &mockChatter{responses: []llm.Message{{Content: "done"}}}
+	builtinCalled := false
+	deps := &ToolLoopDeps{
+		MaxIterations:   1,
+		PolicyEvaluator: eval,
+		ApprovalStore:   store,
+		BuiltinHandler: func(_ context.Context, _ string, _ map[string]any) (string, error) {
+			builtinCalled = true
+			return "ok", nil
+		},
+		ClientFactory: func(*Turn) llm.Chatter { return chatter },
+	}
+	turn := makeApprovalTurn("child", "age_8_12", "file_read")
+
+	if err := NewStageToolLoop(*deps)(context.Background(), turn); err != nil {
+		t.Fatalf("stage error: %v", err)
+	}
+	if builtinCalled {
+		t.Error("pending tool must not execute")
+	}
+	if len(store.created) != 0 {
+		t.Errorf("pending branch must not re-request the approval, created %d", len(store.created))
+	}
+	if len(turn.ToolCalls) != 1 || turn.ToolCalls[0].Disposition != DispositionPending {
+		t.Fatalf("expected one DispositionPending result, got %+v", turn.ToolCalls)
+	}
+
+	got := strings.ToLower(toolMessageContent(t, chatter))
+	for _, forbidden := range []string{"notified", "try again"} {
+		if strings.Contains(got, forbidden) {
+			t.Errorf("pending message claims unconfirmed state %q: %q", forbidden, got)
+		}
+	}
+	if !strings.Contains(got, "awaiting") && !strings.Contains(got, "pending") && !strings.Contains(got, "waiting") {
+		t.Errorf("pending message should report the confirmed awaiting-decision state, got %q", got)
+	}
+}
