@@ -764,12 +764,13 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 	// ZERO tool calls could deliver a fabricated confirmation of an external
 	// mutation or identifier unflagged. When tools were offered this turn,
 	// no tool call ran, and the answer asserts a concrete external action or
-	// identifier the grounded corpus (user prompt + conversation history)
-	// does not carry, re-prompt exactly once with the point-in-time
-	// directive. If the bounded re-prompt still yields an ungrounded
-	// assertion, prepend the honest unverified-provenance note rather than
-	// delivering the fabrication as fact. Never stacks on Fix 3 (reprompted).
-	if !reprompted && shouldUngroundedClaimRetry(turn, groundedCorpus(history, userMessage)) {
+	// identifier the grounded corpus (user prompt + user-authored history +
+	// this turn's tool receipts) does not carry, re-prompt exactly once with
+	// the point-in-time directive. If the bounded re-prompt still yields an
+	// ungrounded assertion, prepend the honest unverified-provenance note
+	// rather than delivering the fabrication as fact. Never stacks on Fix 3
+	// (reprompted).
+	if !reprompted && shouldUngroundedClaimRetry(turn, groundedCorpus(history, userMessage, turn)) {
 		prevOutput, prevTokens := turn.Output, bufferedTokens
 		turn.Messages = append(turn.Messages, agentcore.Message{Role: "system", Content: ungroundedActionDirective})
 		bufferedTokens = nil
@@ -786,14 +787,17 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 			turn.Output, bufferedTokens = prevOutput, prevTokens
 		}
 		// A second ungrounded assertion is disclosed honestly instead of
-		// delivered as fact. The note is a trusted constant, so it is
-		// prepended after the output gate. The disclosure applies ONLY to
-		// zero-tool-call turns: when the re-prompt made the model actually
-		// invoke a tool, turn.ToolCalls is non-empty and the answer is
-		// governed by the receipt-based provenance gate (which inspects the
-		// recorded attempts) — prepending "unverified" to an evidenced
-		// answer would itself be a false disclosure.
-		if len(turn.ToolCalls) == 0 && receipt.HasUngroundedClaim(turn.Output, groundedCorpus(history, userMessage)) {
+		// delivered as fact. The note is a trusted compile-time constant
+		// (receipt.UnverifiedResultNote), so prepending it after the output
+		// gate is safe: the model's text was already gated above, and the
+		// only additional bytes added are the trusted disclosure itself.
+		// The disclosure applies ONLY to zero-tool-call turns: when the
+		// re-prompt made the model actually invoke a tool, turn.ToolCalls
+		// is non-empty and the answer is governed by the receipt-based
+		// provenance gate (which inspects the recorded attempts) —
+		// prepending "unverified" to an evidenced answer would itself be a
+		// false disclosure.
+		if len(turn.ToolCalls) == 0 && receipt.HasUngroundedClaim(turn.Output, groundedCorpus(history, userMessage, turn)) {
 			turn.Output = receipt.UnverifiedResultNote + "\n\n" + turn.Output
 		}
 	}

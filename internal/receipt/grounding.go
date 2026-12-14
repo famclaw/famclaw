@@ -33,6 +33,15 @@ var (
 	// was deleted") and future intentions ("I will delete") do not match, and
 	// question forms ("Have I deleted anything?") are excluded by the caller.
 	mutationRe = regexp.MustCompile(`(?i)\bi(?:'ve| have| just)?\s+(?:deleted|created|removed|sent|scheduled|booked|reserved|ordered|submitted|posted|published|uploaded|emailed|transferred|cancelled|canceled|registered|invited|paid|forwarded|added|saved)\b`)
+	// fenceRe matches fenced code spans (```...```) including their markers.
+	// The exemption for coding answers is scoped to these spans: only the
+	// prose OUTSIDE the fence is analyzed, so a fenced snippet cannot be used
+	// as a decoy to bypass the guard for fabricated prose beside it.
+	fenceRe = regexp.MustCompile("(?s)```.*?```")
+	// inReplyRefRe matches references to content inside the answer itself
+	// ("the helper below", "the following snippet"). A mutation claim whose
+	// object points at in-reply content is not an external-mutation claim.
+	inReplyRefRe = regexp.MustCompile(`(?i)\b(below|above|here|following|attached|enclosed)\b`)
 )
 
 // UngroundedIDs returns the candidate identifier tokens in answer that appear
@@ -101,34 +110,43 @@ func UngroundedIDs(answer string, grounded []string) []string {
 // HasUngroundedClaim reports whether answer asserts a concrete external action
 // or identifier with no grounding: either an identifier token absent from the
 // grounded corpus, or a first-person completed-mutation claim that the corpus
-// does not already carry. Answers containing fenced code blocks are exempt —
-// coding answers legitimately describe code they wrote in the reply, and the
-// fabrication class this guard targets is prose confirmations of external
-// state. The mutation check skips question forms ("Have I deleted anything?")
-// and claims the grounded corpus already contains verbatim (truthful
-// cross-turn recall of an action reported earlier).
+// does not already carry. Fenced code spans are stripped before analysis —
+// coding answers legitimately contain code in their reply, but the exemption
+// is scoped to the fenced spans only, so fabricated prose OUTSIDE a fence is
+// still caught (a whole-answer fence exemption would be a trivial bypass).
+// The mutation check skips question forms ("Have I deleted anything?"), claims
+// whose object references in-reply content ("the helper below"), and claims
+// the grounded corpus already carries verbatim.
 func HasUngroundedClaim(answer string, grounded []string) bool {
 	if strings.TrimSpace(answer) == "" {
 		return false
 	}
-	if strings.Contains(answer, "```") {
-		return false
-	}
+	prose := fenceRe.ReplaceAllString(answer, " ")
 	corpus := strings.ToLower(strings.Join(grounded, "\n"))
-	if mutationClaimUngrounded(answer, corpus) {
+	if mutationClaimUngrounded(prose, corpus) {
 		return true
 	}
-	return len(UngroundedIDs(answer, grounded)) > 0
+	return len(UngroundedIDs(prose, grounded)) > 0
 }
 
 // mutationClaimUngrounded reports whether answer contains a first-person
-// completed-mutation claim that is neither a question form nor present
-// verbatim in the lowercased corpus.
+// completed-mutation claim that is neither a question form, an in-reply
+// artifact reference, nor present verbatim in the lowercased corpus.
 func mutationClaimUngrounded(answer, corpus string) bool {
 	for _, loc := range mutationRe.FindAllStringIndex(answer, -1) {
 		// Question forms ("Have I deleted anything?") are not claims.
 		prefix := strings.ToLower(strings.TrimRight(answer[:loc[0]], " \t"))
 		if strings.HasSuffix(prefix, "have") || strings.HasSuffix(prefix, "has") {
+			continue
+		}
+		// Claims whose object points at content inside the reply itself
+		// ("I have created the helper below") are not external mutations.
+		// Bounded scan window right after the verb (~40 chars ≈ 8 words).
+		tail := answer[loc[1]:]
+		if len(tail) > 40 {
+			tail = tail[:40]
+		}
+		if inReplyRefRe.MatchString(tail) {
 			continue
 		}
 		// A claim the grounded corpus already carries verbatim is truthful

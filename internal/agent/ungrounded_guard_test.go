@@ -119,6 +119,10 @@ func TestShouldUngroundedClaimRetry(t *testing.T) {
 //     fabricated ID/mutation claim → one bounded re-prompt; the second answer
 //     still asserts → the honest unverified disclosure is prepended instead of
 //     delivering the fabrication as fact.
+//   - assistant_history_cannot_launder_repeated_fabrication: an
+//     assistant-authored history claim is NOT grounding — repeating it still
+//     triggers the disclosure, and the disclosure reaches streaming clients
+//     through the drain path.
 //   - reprompt_leads_to_real_tool_call: the re-prompt makes the model invoke
 //     the real tool; the evidenced answer flows through unchanged.
 //   - normal / grounded-ID / coding answers: untouched, single model call.
@@ -126,16 +130,18 @@ func TestUngroundedClaimGuardEndToEnd(t *testing.T) {
 	const normalAnswer = "The capital of France is Paris."
 
 	cases := []struct {
-		name       string
-		script     []*llm.Message
-		userMsg    string
-		seedUser   string
-		seedAsst   string
-		wantCalls  int
-		wantTool   int
-		wantNote   bool
-		wantAsIs   string
-		wantRetool bool
+		name          string
+		script        []*llm.Message
+		userMsg       string
+		seedUser      string
+		seedAsst      string
+		wantCalls     int
+		wantTool      int
+		wantNote      bool
+		wantDelivered string
+		wantAsIs      string
+		wantRetool    bool
+		stream        bool
 	}{
 		{
 			name: "fabricated_confirmation_reprompted_then_disclosed",
@@ -143,9 +149,23 @@ func TestUngroundedClaimGuardEndToEnd(t *testing.T) {
 				{Role: "assistant", Content: fabrication},
 				{Role: "assistant", Content: fabrication},
 			},
-			userMsg:   "Delete the old card and create a new one.",
-			wantCalls: 2,
-			wantNote:  true,
+			userMsg:       "Delete the old card and create a new one.",
+			wantCalls:     2,
+			wantNote:      true,
+			wantDelivered: fabrication,
+		},
+		{
+			name: "assistant_history_cannot_launder_repeated_fabrication",
+			script: []*llm.Message{
+				{Role: "assistant", Content: "Yes, card " + fabricatedID + " is active."},
+				{Role: "assistant", Content: "Yes, card " + fabricatedID + " is active."},
+			},
+			userMsg:       "Confirm my card is still active.",
+			seedAsst:      "Card " + fabricatedID + " is active.",
+			wantCalls:     2,
+			wantNote:      true,
+			wantDelivered: "Yes, card " + fabricatedID + " is active.",
+			stream:        true,
 		},
 		{
 			name: "reprompt_leads_to_real_tool_call",
@@ -222,12 +242,19 @@ func TestUngroundedClaimGuardEndToEnd(t *testing.T) {
 				if err := db.SaveMessage("ungrounded-conv", "parent", "user", tc.seedUser, "", "", ""); err != nil {
 					t.Fatal(err)
 				}
+			}
+			if tc.seedAsst != "" {
 				if err := db.SaveMessage("ungrounded-conv", "parent", "assistant", tc.seedAsst, "", "allow", ""); err != nil {
 					t.Fatal(err)
 				}
 			}
 
-			got, err := a.Chat(context.Background(), tc.userMsg, nil)
+			var chunks []string
+			var onToken func(string)
+			if tc.stream {
+				onToken = func(s string) { chunks = append(chunks, s) }
+			}
+			got, err := a.Chat(context.Background(), tc.userMsg, onToken)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -242,7 +269,7 @@ func TestUngroundedClaimGuardEndToEnd(t *testing.T) {
 				if !strings.HasPrefix(got.Content, receipt.UnverifiedResultNote) {
 					t.Fatalf("delivered = %q, want the unverified disclosure prepended", got.Content)
 				}
-				if !strings.Contains(got.Content, fabrication) {
+				if !strings.Contains(got.Content, tc.wantDelivered) {
 					t.Errorf("delivered content lost the model answer: %q", got.Content)
 				}
 				// The re-prompt must have carried the zero-tool directive.
@@ -252,6 +279,15 @@ func TestUngroundedClaimGuardEndToEnd(t *testing.T) {
 				// Bounded: exactly one re-prompt, never a loop.
 				if findUngroundedDirective(model.recorded[0]) != "" {
 					t.Error("first model call must not carry the directive")
+				}
+				if tc.stream {
+					// The disclosure must reach streaming clients through
+					// the same drain path as gated output: the emitted
+					// stream is the trusted note + the model's answer.
+					wantStream := receipt.UnverifiedResultNote + "\n\n" + tc.wantDelivered
+					if joined := strings.Join(chunks, ""); joined != wantStream {
+						t.Errorf("streamed = %q, want %q", joined, wantStream)
+					}
 				}
 			} else if tc.wantAsIs != "" {
 				if got.Content != tc.wantAsIs {
@@ -304,15 +340,25 @@ func TestUngroundedClaimGuard_NoToolsOffered(t *testing.T) {
 	}
 }
 
-// TestGroundedCorpus pins the corpus builder: the user message plus every
-// history message content, in order, is what ID grounding is checked against.
+// TestGroundedCorpus pins the corpus builder: the user message plus the
+// USER-authored history is what ID grounding is checked against.
+// Assistant-authored history is deliberately excluded — an earlier
+// unverified claim must not launder itself into the corpus and exempt every
+// later repetition. Tool receipts (role "tool") from the current turn ARE
+// grounding evidence: an identifier a tool actually returned is not a
+// fabrication.
 func TestGroundedCorpus(t *testing.T) {
 	history := []*store.Message{
 		{Role: "user", Content: "first"},
 		{Role: "assistant", Content: "second"},
 	}
-	got := groundedCorpus(history, "latest")
-	want := []string{"latest", "first", "second"}
+	turn := &agentcore.Turn{Messages: []agentcore.Message{
+		{Role: "user", Content: "current ask"},
+		{Role: "tool", Content: `{"card":"` + toolReturnedID + `"}`},
+		{Role: "assistant", Content: "ignored"},
+	}}
+	got := groundedCorpus(history, "latest", turn)
+	want := []string{"latest", "first", `{"card":"` + toolReturnedID + `"}`}
 	if len(got) != len(want) {
 		t.Fatalf("groundedCorpus = %v, want %v", got, want)
 	}
@@ -321,7 +367,7 @@ func TestGroundedCorpus(t *testing.T) {
 			t.Fatalf("groundedCorpus = %v, want %v", got, want)
 		}
 	}
-	if got := groundedCorpus(nil, "only"); len(got) != 1 || got[0] != "only" {
+	if got := groundedCorpus(nil, "only", nil); len(got) != 1 || got[0] != "only" {
 		t.Fatalf("groundedCorpus(nil) = %v, want [only]", got)
 	}
 }

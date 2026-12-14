@@ -114,7 +114,7 @@ func TestHasUngroundedClaim(t *testing.T) {
 			answer: "As I deleted earlier, it's gone now.",
 			grounded: []string{
 				"user: please remove it",
-				"assistant: I deleted the card yesterday.",
+				`user: re: "I deleted the card yesterday" — do it again`,
 			},
 			want: false,
 		},
@@ -148,6 +148,11 @@ func TestHasUngroundedClaim(t *testing.T) {
 			name:   "coding answer with a fenced code block is untouched",
 			answer: "I have created the helper below:\n```go\nfunc helper() string { return \"693ef2f11a20d0408b3d5159\" }\n```",
 			want:   false,
+		},
+		{
+			name:   "fence cannot launder fabricated prose outside the span",
+			answer: "I deleted the card with ID 693ef2f11a20d0408b3d5159.\n```json\n{\"id\":\"693ef2f11a20d0408b3d5159\"}\n```",
+			want:   true,
 		},
 		{
 			name:   "empty answer is untouched",

@@ -13,9 +13,12 @@ import (
 // receipt.ClaimLedger.Note only inspects recorded attempts. This guard adds
 // the structural counterpart: when tools were offered this turn, no tool call
 // ran, and the answer asserts something the grounded corpus (the user's
-// prompt plus conversation history) does not carry, the model gets exactly one
-// bounded re-prompt; a second ungrounded assertion is disclosed with the
-// honest provenance note instead of being delivered as fact.
+// prompt, the user-authored conversation history, and this turn's tool
+// receipts) does not carry, the model gets exactly one bounded re-prompt; a
+// second ungrounded assertion is disclosed with the honest provenance note
+// instead of being delivered as fact. Assistant-authored history is
+// deliberately NOT grounding, so an earlier unverified claim cannot launder
+// itself into the corpus and exempt its own repetition.
 //
 // Like the other reconsideration guards, it is provider-neutral: it fires on
 // ANY offered tool (builtin or opaque MCP) and never on a tool name.
@@ -29,14 +32,26 @@ import (
 const ungroundedActionDirective = "Your last reply described an external action or identifier, but you made ZERO tool calls this turn — nothing was performed or retrieved. Do not confirm actions you have not taken or identifiers you have not received. Either call the appropriate offered tool now, or state plainly that you cannot perform or verify it. Never invent IDs, confirmations, or results."
 
 // groundedCorpus builds the strings an outbound assertion may be grounded in:
-// the current user message plus every conversation-history message. An
-// identifier token or mutation phrase the corpus already carries is not a
-// fabrication (the user supplied it, or an earlier turn actually reported it).
-func groundedCorpus(history []*store.Message, userMessage string) []string {
-	parts := make([]string, 0, len(history)+1)
+// the current user message, the user-authored conversation history, and the
+// tool receipts (role "tool") produced this turn. Assistant-authored history
+// is deliberately NOT grounding: an earlier unverified claim would otherwise
+// launder itself into the corpus and exempt every later repetition of the
+// same fabrication. Identifiers a tool actually returned this turn ARE
+// grounded — they are evidence, not claims.
+func groundedCorpus(history []*store.Message, userMessage string, turn *agentcore.Turn) []string {
+	parts := make([]string, 0, len(history)+2)
 	parts = append(parts, userMessage)
 	for _, m := range history {
-		parts = append(parts, m.Content)
+		if m.Role == "user" {
+			parts = append(parts, m.Content)
+		}
+	}
+	if turn != nil {
+		for _, m := range turn.Messages {
+			if m.Role == "tool" {
+				parts = append(parts, m.Content)
+			}
+		}
 	}
 	return parts
 }
