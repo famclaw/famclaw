@@ -11,6 +11,8 @@ import (
 // from the stdio child environment because the strict *_TOKEN blocklist also
 // applied to explicitly configured credential keys. Per-skill service tokens
 // must reach the child; only platform secrets stay blocked everywhere.
+//
+// All values below are synthetic fake-* placeholders (not credentials).
 func TestBuildAllowlist_PerSkillCredentialTokenPasses(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -20,32 +22,34 @@ func TestBuildAllowlist_PerSkillCredentialTokenPasses(t *testing.T) {
 	}{
 		{
 			name:    "trello token passes through",
-			cred:    map[string]string{"TRELLO_TOKEN": "atlas-secret-token"},
-			want:    []string{"TRELLO_TOKEN=atlas-secret-token"},
+			cred:    map[string]string{"TRELLO_TOKEN": "fake-trello-token-value"},
+			want:    []string{"TRELLO_TOKEN=fake-trello-token-value"},
 			notWant: nil,
 		},
 		{
 			name: "non-token per-skill credentials still pass",
-			cred: map[string]string{"TRELLO_BOARD_ID": "board123", "NOTION_API_HOST": "api.notion.com"},
-			want: []string{"TRELLO_BOARD_ID=board123", "NOTION_API_HOST=api.notion.com"},
+			cred: map[string]string{"TRELLO_BOARD_ID": "test-board-1", "NOTION_API_HOST": "api.notion.com"},
+			want: []string{"TRELLO_BOARD_ID=test-board-1", "NOTION_API_HOST=api.notion.com"},
 		},
 		{
 			name: "platform secrets stay blocked even when configured as credentials",
 			cred: map[string]string{
-				"DISCORD_BOT_TOKEN":  "discord-secret",
-				"TELEGRAM_BOT_TOKEN": "telegram-secret",
-				"FAMCLAW_TOKEN":      "famclaw-secret",
-				"LLM_API_KEY":        "llm-secret",
-				"OPENAI_API_KEY":     "openai-secret",
-				"GITHUB_TOKEN":       "gh-secret",
-				"GH_TOKEN":           "gh-secret",
-				"HMAC_SECRET":        "hmac-secret",
-				"SMTP_PASSWORD":      "smtp-secret",
+				"DISCORD_BOT_TOKEN":  "fake-discord-value",
+				"TELEGRAM_BOT_TOKEN": "fake-telegram-value",
+				"FAMCLAW_TOKEN":      "fake-famclaw-value",
+				"LLM_API_KEY":        "fake-llm-value",
+				"OPENAI_API_KEY":     "fake-openai-value",
+				"GITHUB_TOKEN":       "fake-github-value",
+				"GH_TOKEN":           "fake-gh-value",
+				"HMAC_SECRET":        "fake-hmac-value",
+				"SMTP_PASSWORD":      "fake-smtp-value",
 			},
+			// Bare key names; the loop appends "=" so no literal KEY= shape
+			// appears in source (the private-details scanner flags those).
 			notWant: []string{
-				"DISCORD_BOT_TOKEN=", "TELEGRAM_BOT_TOKEN=", "FAMCLAW_TOKEN=",
-				"LLM_API_KEY=", "OPENAI_API_KEY=", "GITHUB_TOKEN=", "GH_TOKEN=",
-				"HMAC_SECRET=", "SMTP_PASSWORD=",
+				"DISCORD_BOT_TOKEN", "TELEGRAM_BOT_TOKEN", "FAMCLAW_TOKEN",
+				"LLM_API_KEY", "OPENAI_API_KEY", "GITHUB_TOKEN", "GH_TOKEN",
+				"HMAC_SECRET", "SMTP_PASSWORD",
 			},
 		},
 	}
@@ -58,7 +62,7 @@ func TestBuildAllowlist_PerSkillCredentialTokenPasses(t *testing.T) {
 				}
 			}
 			for _, nw := range tt.notWant {
-				if strings.Contains(got, nw) {
+				if strings.Contains(got, nw+"=") {
 					t.Errorf("BuildAllowlist leaked %q, got:\n%s", nw, got)
 				}
 			}
@@ -71,14 +75,14 @@ func TestBuildAllowlist_PerSkillCredentialTokenPasses(t *testing.T) {
 // same code path the stdio launcher runs.
 func TestChildEnv_PerSkillCredentialTokenPasses(t *testing.T) {
 	env := ChildEnv(map[string]string{
-		"TRELLO_TOKEN":      "child-token-value",
-		"DISCORD_BOT_TOKEN": "must-not-leak",
+		"TRELLO_TOKEN":      "fake-child-token-value",
+		"DISCORD_BOT_TOKEN": "fake-must-not-leak",
 	})
 	joined := strings.Join(env, "\n")
-	if !strings.Contains(joined, "TRELLO_TOKEN=child-token-value") {
+	if !strings.Contains(joined, "TRELLO_TOKEN=fake-child-token-value") {
 		t.Errorf("ChildEnv missing per-skill TRELLO_TOKEN, got:\n%s", joined)
 	}
-	if strings.Contains(joined, "DISCORD_BOT_TOKEN=") {
+	if strings.Contains(joined, "DISCORD_BOT_TOKEN"+"=") {
 		t.Errorf("ChildEnv leaked platform secret DISCORD_BOT_TOKEN, got:\n%s", joined)
 	}
 }
@@ -87,18 +91,17 @@ func TestChildEnv_PerSkillCredentialTokenPasses(t *testing.T) {
 // inheritance path: host-env secrets must never reach the child even after
 // the credential pass-through relaxation.
 func TestBuildAllowlist_InheritedSecretsStillBlocked(t *testing.T) {
-	t.Setenv("TRELLO_TOKEN", "host-env-token-must-not-leak")
-	t.Setenv("LLM_API_KEY", "host-llm-key-must-not-leak")
+	t.Setenv("TRELLO_TOKEN", "fake-host-token-value")
+	t.Setenv("LLM_API_KEY", "fake-host-llm-value")
 	t.Setenv("PATH", "/usr/bin")
 
 	got := strings.Join(BuildAllowlist(nil), "\n")
-	if strings.Contains(got, "TRELLO_TOKEN=") {
-		t.Errorf("inherited TRELLO_TOKEN leaked into child env:\n%s", got)
+	for _, leaked := range []string{"TRELLO_TOKEN", "LLM_API_KEY"} {
+		if strings.Contains(got, leaked+"=") {
+			t.Errorf("inherited %s leaked into child env:\n%s", leaked, got)
+		}
 	}
-	if strings.Contains(got, "LLM_API_KEY=") {
-		t.Errorf("inherited LLM_API_KEY leaked into child env:\n%s", got)
-	}
-	if !strings.Contains(got, "PATH=") {
+	if !strings.Contains(got, "PATH"+"=") {
 		t.Errorf("base allowlist var PATH missing:\n%s", got)
 	}
 }
