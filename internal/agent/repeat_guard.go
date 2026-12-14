@@ -143,9 +143,13 @@ func turnHasGroundedSuccess(turn *agentcore.Turn) bool {
 }
 
 // shouldRepeatGuard is the guard predicate: the output duplicates an earlier
-// assistant answer in the window and this turn recorded no tool success.
+// assistant answer in the window and this turn recorded no tool success. Both
+// the first-offense check in Chat and the second-offense check after the
+// bounded re-prompt run on this single predicate, so the provenance wrapper
+// never disguises a duplicate at either stage: stripProvenanceNote is applied
+// here (not at the call sites), keeping the two checks symmetric.
 func (a *Agent) shouldRepeatGuard(history []*store.Message, turn *agentcore.Turn) bool {
-	return turn != nil && outputDuplicatesAssistantHistory(history, turn.Output) && !turnHasGroundedSuccess(turn)
+	return turn != nil && outputDuplicatesAssistantHistory(history, stripProvenanceNote(turn.Output)) && !turnHasGroundedSuccess(turn)
 }
 
 // repeatGuardStuckMessageFor picks the accurate stuck message for a turn the

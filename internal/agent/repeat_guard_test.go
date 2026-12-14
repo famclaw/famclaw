@@ -348,13 +348,17 @@ func TestRepeatGuard_RealChat(t *testing.T) {
 			// A recorded tool interaction this turn (here: a failing call)
 			// forbids the retry: the pipeline must not re-run and the tool
 			// must execute exactly once — no re-execution of side effects.
+			// The restated duplicate is wrapped (outcome warning + provenance
+			// note); the first-offense check sees through the wrapper, so the
+			// delivered content is the accurate stuck message, not the
+			// wrapped duplicate.
 			name:                 "recorded_tool_attempt_forbids_retry_no_reexecution",
 			seed:                 [][2]string{{"assistant", stale}},
 			userMsg:              "try updating it again",
 			toolName:             "record_update",
 			toolOpts:             repeatGuardToolOpts{fail: true},
 			script:               []*llm.Message{{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "u1", Type: "function", Function: llm.ToolCallFunction{Name: "record_update", Arguments: map[string]any{}}}}}, {Role: "assistant", Content: stale}},
-			want:                 "", // set by wantNotBareDuplicate below; content may carry a provenance note
+			want:                 repeatStuckMessage,
 			wantCall:             2,
 			wantToolExecutions:   intPtr(1),
 			wantNotBareDuplicate: true,
@@ -362,16 +366,18 @@ func TestRepeatGuard_RealChat(t *testing.T) {
 		},
 		{
 			// A tool DID succeed this turn but returned an empty result. The
-			// provenance gate prefixes the output with an unverified note,
-			// so it is not a bare duplicate and the guard must not fire;
-			// the note + answer is delivered instead.
-			name:                 "tool_succeeded_with_empty_result_delivers_note_prefixed_answer",
+			// provenance gate prefixes the output with an unverified note —
+			// the wrapper must not disguise the restated duplicate from the
+			// first-offense check either (symmetric with the second-offense
+			// contract): the tool-succeeded stuck message is delivered and
+			// saved instead of the note-prefixed duplicate.
+			name:                 "tool_succeeded_with_empty_result_replaces_wrapped_duplicate",
 			seed:                 [][2]string{{"assistant", stale}},
 			userMsg:              "check again",
 			toolName:             "record_update",
 			toolOpts:             repeatGuardToolOpts{emptyResult: true},
 			script:               []*llm.Message{{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "u1", Type: "function", Function: llm.ToolCallFunction{Name: "record_update", Arguments: map[string]any{}}}}}, {Role: "assistant", Content: stale}},
-			want:                 "",
+			want:                 repeatToolSucceededStuckMessage,
 			wantCall:             2,
 			wantToolExecutions:   intPtr(1),
 			wantNotBareDuplicate: true,

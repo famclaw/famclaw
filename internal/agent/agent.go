@@ -729,23 +729,24 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 			} else if resp, done := a.gateOutput(ctx, turn); done {
 				return resp, nil
 			}
-			if outputDuplicatesAssistantHistory(history, stripProvenanceNote(turn.Output)) && !turnHasGroundedSuccess(turn) {
+			if a.shouldRepeatGuard(history, turn) {
 				// Second offense: replace the duplicate with the stuck message.
-				// The check runs on the answer with the outbound provenance note
-				// stripped (stripProvenanceNote): the re-prompted model may call a
-				// tool that returns no evidence, and the honest unverified-result
-				// wrapper must not disguise a duplicate this check is committed to
-				// suppressing.
-				// The grounding gate mirrors shouldRepeatGuard's own contract
-				// ("receipts, not text, decide"): if the re-prompt turn recorded
-				// a real success receipt — the model re-verified with a tool
-				// that returned evidence and restated the now-VERIFIED answer —
-				// the duplicate check alone must not discard it. The stuck
-				// message would also be factually wrong here (it asserts the
-				// model repeated "without re-verifying"). When replacing, use
-				// the message matching what actually happened this turn.
-				// bufferedTokens is nil, so the drain emits the replacement
-				// because turn.Output != raw ("" join).
+				// The check goes through the same predicate as the first offense
+				// (shouldRepeatGuard, which strips the outbound provenance note
+				// before comparing): the re-prompted model may call a tool that
+				// returns no evidence, and the honest unverified-result wrapper
+				// must not disguise a duplicate this check is committed to
+				// suppressing — symmetric with the first-offense contract.
+				// The grounding gate in the predicate mirrors shouldRepeatGuard's
+				// own contract ("receipts, not text, decide"): if the re-prompt
+				// turn recorded a real success receipt — the model re-verified
+				// with a tool that returned evidence and restated the now-
+				// VERIFIED answer — the duplicate check alone must not discard
+				// it. The stuck message would also be factually wrong here (it
+				// asserts the model repeated "without re-verifying"). When
+				// replacing, use the message matching what actually happened
+				// this turn. bufferedTokens is nil, so the drain emits the
+				// replacement because turn.Output != raw ("" join).
 				log.Printf("[agent][%s] repeat guard: second ungrounded duplicate — delivering stuck message", a.user.Name)
 				turn.Output = repeatGuardStuckMessageFor(turn)
 			}
