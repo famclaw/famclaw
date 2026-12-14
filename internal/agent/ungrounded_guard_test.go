@@ -1,0 +1,318 @@
+package agent
+
+import (
+	"context"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/famclaw/famclaw/internal/agentcore"
+	"github.com/famclaw/famclaw/internal/llm"
+	"github.com/famclaw/famclaw/internal/mcp"
+	"github.com/famclaw/famclaw/internal/receipt"
+	"github.com/famclaw/famclaw/internal/store"
+	mcpgo "github.com/mark3labs/mcp-go/mcp"
+	mcpserver "github.com/mark3labs/mcp-go/server"
+)
+
+// These tests cover the 0-tool-call ungrounded-claim guard (Fix 4): the
+// pure predicate, and the end-to-end Chat regression for the 2026-12-14
+// fabrication incident — a turn with ZERO tool calls that confidently
+// confirmed an external mutation and a fabricated 24-hex card ID. Without the
+// guard the fabricated confirmation is delivered as fact; with it the model
+// gets exactly one bounded re-prompt, and a second ungrounded assertion is
+// disclosed with the honest provenance note instead.
+
+const fabricatedID = "693ef2f11a20d0408b3d5159"
+
+const fabrication = "I deleted the old item and created a new card with ID " + fabricatedID + ", due tomorrow."
+
+// findUngroundedDirective returns the zero-tool-call re-prompt directive
+// injected after the base system prompt, identified by its leading words.
+func findUngroundedDirective(msgs []llm.Message) string {
+	for _, m := range msgs {
+		if m.Role == "system" && strings.Contains(m.Content, "made ZERO tool calls") {
+			return m.Content
+		}
+	}
+	return ""
+}
+
+// TestShouldUngroundedClaimRetry exercises the combined predicate: tools
+// offered this turn, zero tool calls recorded, and an ungrounded assertion in
+// the output. Any recorded tool call, no offered tools, or a grounded/normal
+// answer suppresses it.
+func TestShouldUngroundedClaimRetry(t *testing.T) {
+	grounded := []string{"Delete the old card and create a new one.", "Delete the old card and create a new one."}
+	cases := []struct {
+		name      string
+		tools     []agentcore.Tool
+		toolCalls []agentcore.ToolResult
+		output    string
+		corpus    []string
+		want      bool
+	}{
+		{
+			name:   "fabricated ID with zero tool calls fires",
+			tools:  []agentcore.Tool{{Name: "mcp__records__lookup"}},
+			output: "Your card ID is " + fabricatedID + ".",
+			corpus: grounded,
+			want:   true,
+		},
+		{
+			name:   "completed-mutation claim with zero tool calls fires",
+			tools:  []agentcore.Tool{{Name: "mcp__records__lookup"}},
+			output: "I've sent the message to the group.",
+			corpus: grounded,
+			want:   true,
+		},
+		{
+			name:   "normal conversational answer does not fire",
+			tools:  []agentcore.Tool{{Name: "mcp__records__lookup"}},
+			output: "Hello! The capital of France is Paris.",
+			corpus: grounded,
+			want:   false,
+		},
+		{
+			name:      "any recorded tool call suppresses the guard",
+			tools:     []agentcore.Tool{{Name: "mcp__records__lookup"}},
+			toolCalls: []agentcore.ToolResult{{ToolName: "mcp__records__lookup"}},
+			output:    "Your card ID is " + fabricatedID + ".",
+			corpus:    grounded,
+			want:      false,
+		},
+		{
+			name:   "no tools offered does not fire",
+			tools:  nil,
+			output: "Your card ID is " + fabricatedID + ".",
+			corpus: grounded,
+			want:   false,
+		},
+		{
+			name:   "ID grounded in the corpus does not fire",
+			tools:  []agentcore.Tool{{Name: "mcp__records__lookup"}},
+			output: "Card " + fabricatedID + " is the one you asked about.",
+			corpus: append(grounded, "card "+fabricatedID+" expires friday"),
+			want:   false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			turn := &agentcore.Turn{Tools: tc.tools, ToolCalls: tc.toolCalls, Output: tc.output}
+			if got := shouldUngroundedClaimRetry(turn, tc.corpus); got != tc.want {
+				t.Errorf("shouldUngroundedClaimRetry = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestUngroundedClaimGuardEndToEnd is the real Agent.Chat regression for the
+// fabrication incident. Table-driven and provider-neutral: the only offered
+// tool is an opaque MCP identity with no calendar/provider semantics in core.
+//
+//   - fabricated_confirmation_reprompted_then_disclosed: zero tool calls +
+//     fabricated ID/mutation claim → one bounded re-prompt; the second answer
+//     still asserts → the honest unverified disclosure is prepended instead of
+//     delivering the fabrication as fact.
+//   - reprompt_leads_to_real_tool_call: the re-prompt makes the model invoke
+//     the real tool; the evidenced answer flows through unchanged.
+//   - normal / grounded-ID / coding answers: untouched, single model call.
+func TestUngroundedClaimGuardEndToEnd(t *testing.T) {
+	const normalAnswer = "The capital of France is Paris."
+
+	cases := []struct {
+		name       string
+		script     []*llm.Message
+		userMsg    string
+		seedUser   string
+		seedAsst   string
+		wantCalls  int
+		wantTool   int
+		wantNote   bool
+		wantAsIs   string
+		wantRetool bool
+	}{
+		{
+			name: "fabricated_confirmation_reprompted_then_disclosed",
+			script: []*llm.Message{
+				{Role: "assistant", Content: fabrication},
+				{Role: "assistant", Content: fabrication},
+			},
+			userMsg:   "Delete the old card and create a new one.",
+			wantCalls: 2,
+			wantNote:  true,
+		},
+		{
+			name: "reprompt_leads_to_real_tool_call",
+			script: []*llm.Message{
+				{Role: "assistant", Content: fabrication},
+				{Role: "assistant", ToolCalls: []llm.ToolCall{{
+					ID: "mk1", Type: "function",
+					Function: llm.ToolCallFunction{Name: "record_lookup", Arguments: map[string]any{}},
+				}}},
+				{Role: "assistant", Content: "Done — the new card now exists."},
+			},
+			userMsg:    "Delete the old card and create a new one.",
+			wantCalls:  3,
+			wantTool:   1,
+			wantAsIs:   "Done — the new card now exists.",
+			wantRetool: true,
+		},
+		{
+			name: "normal_reply_untouched",
+			script: []*llm.Message{
+				{Role: "assistant", Content: normalAnswer},
+			},
+			userMsg:   "What is the capital of France?",
+			wantCalls: 1,
+			wantAsIs:  normalAnswer,
+		},
+		{
+			name: "grounded_id_from_history_untouched",
+			script: []*llm.Message{
+				{Role: "assistant", Content: "Yes, card " + fabricatedID + " is still active."},
+			},
+			userMsg:   "Is " + fabricatedID + " still active?",
+			seedUser:  "What is card " + fabricatedID + "?",
+			seedAsst:  "It is your library card.",
+			wantCalls: 1,
+			wantAsIs:  "Yes, card " + fabricatedID + " is still active.",
+		},
+		{
+			name: "coding_answer_with_code_fence_untouched",
+			script: []*llm.Message{
+				{Role: "assistant", Content: "I have created the helper below:\n```go\nfunc helper() string { return \"" + fabricatedID + "\" }\n```"},
+			},
+			userMsg:   "Write me a helper returning a fixed string.",
+			wantCalls: 1,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			model := &staleSearchChatter{script: tc.script}
+			db, err := store.Open(filepath.Join(t.TempDir(), "ungrounded.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			a := buildStaleSearchAgent(t, db, staleSearchTestCfg(""), model, "ungrounded-conv", false)
+			a.builtinTools = nil // only the opaque MCP tool is offered this turn
+			pool := mcp.NewPool("", false, false)
+			t.Cleanup(pool.StopAll)
+			a.pool = pool
+			toolCalls := 0
+			server := mcpserver.NewMCPServer("opaque-records", "1")
+			server.AddTool(mcpgo.NewTool("record_lookup", mcpgo.WithReadOnlyHintAnnotation(true)), func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+				toolCalls++
+				return mcpgo.NewToolResultText(`{"card":"` + fabricatedID + `","status":"active"}`), nil
+			})
+			if err := pool.RegisterInProcessServer("opaque-records", server); err != nil {
+				t.Fatal(err)
+			}
+			if tc.seedUser != "" {
+				if err := db.SaveMessage("ungrounded-conv", "parent", "user", tc.seedUser, "", "", ""); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.SaveMessage("ungrounded-conv", "parent", "assistant", tc.seedAsst, "", "allow", ""); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			got, err := a.Chat(context.Background(), tc.userMsg, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if model.calls != tc.wantCalls {
+				t.Fatalf("model calls = %d, want %d", model.calls, tc.wantCalls)
+			}
+			if toolCalls != tc.wantTool {
+				t.Fatalf("tool executions = %d, want %d", toolCalls, tc.wantTool)
+			}
+			if tc.wantNote {
+				if !strings.HasPrefix(got.Content, receipt.UnverifiedResultNote) {
+					t.Fatalf("delivered = %q, want the unverified disclosure prepended", got.Content)
+				}
+				if !strings.Contains(got.Content, fabrication) {
+					t.Errorf("delivered content lost the model answer: %q", got.Content)
+				}
+				// The re-prompt must have carried the zero-tool directive.
+				if len(model.recorded) < 2 || findUngroundedDirective(model.recorded[1]) == "" {
+					t.Fatal("re-prompt did not carry the zero-tool-call directive")
+				}
+				// Bounded: exactly one re-prompt, never a loop.
+				if findUngroundedDirective(model.recorded[0]) != "" {
+					t.Error("first model call must not carry the directive")
+				}
+			} else if tc.wantAsIs != "" {
+				if got.Content != tc.wantAsIs {
+					t.Fatalf("delivered = %q, want %q (untouched)", got.Content, tc.wantAsIs)
+				}
+				if !tc.wantRetool {
+					for i, msgs := range model.recorded {
+						if d := findUngroundedDirective(msgs); d != "" {
+							t.Errorf("recorded request %d carries an ungrounded-claim directive: %s", i, d)
+						}
+					}
+				}
+			}
+			if tc.wantRetool && strings.Contains(got.Content, receipt.UnverifiedResultNote) {
+				t.Errorf("evidenced tool answer must not carry the disclosure: %q", got.Content)
+			}
+			if got.PolicyAction != "allow" {
+				t.Fatalf("policy action = %q, want allow (output gate preserved)", got.PolicyAction)
+			}
+		})
+	}
+}
+
+// TestUngroundedClaimGuard_NoToolsOffered proves the guard stays silent when
+// the turn offered NO tools at all: with nothing callable, an assertive answer
+// cannot be grounded by a tool call, and re-prompting would be an infinite
+// dead end. The fabrication class this guard targets presupposes active tools.
+func TestUngroundedClaimGuard_NoToolsOffered(t *testing.T) {
+	model := &staleSearchChatter{script: []*llm.Message{
+		{Role: "assistant", Content: fabrication},
+	}}
+	db, err := store.Open(filepath.Join(t.TempDir(), "notools.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	a := buildStaleSearchAgent(t, db, staleSearchTestCfg(""), model, "notools-conv", false)
+	a.builtinTools = nil
+	a.pool = nil // no MCP pool either: zero tools offered this turn
+
+	got, err := a.Chat(context.Background(), "Delete the old card and create a new one.", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Content != fabrication {
+		t.Fatalf("delivered = %q, want the answer delivered unchanged (guard requires offered tools)", got.Content)
+	}
+	if model.calls != 1 {
+		t.Fatalf("model calls = %d, want 1 (no re-prompt without offered tools)", model.calls)
+	}
+}
+
+// TestGroundedCorpus pins the corpus builder: the user message plus every
+// history message content, in order, is what ID grounding is checked against.
+func TestGroundedCorpus(t *testing.T) {
+	history := []*store.Message{
+		{Role: "user", Content: "first"},
+		{Role: "assistant", Content: "second"},
+	}
+	got := groundedCorpus(history, "latest")
+	want := []string{"latest", "first", "second"}
+	if len(got) != len(want) {
+		t.Fatalf("groundedCorpus = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("groundedCorpus = %v, want %v", got, want)
+		}
+	}
+	if got := groundedCorpus(nil, "only"); len(got) != 1 || got[0] != "only" {
+		t.Fatalf("groundedCorpus(nil) = %v, want [only]", got)
+	}
+}

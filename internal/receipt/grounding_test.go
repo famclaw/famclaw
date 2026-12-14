@@ -1,0 +1,155 @@
+package receipt
+
+import "testing"
+
+// TestUngroundedIDs pins the structural, language-neutral ID-grounding check:
+// candidate identifier tokens in the answer (UUIDs, 16–64-char hex runs, and
+// shortLink-style alnum tokens mixing letters and digits) that appear NOWHERE
+// in the grounded corpus (user prompt + conversation history) are ungrounded.
+// Tokens present in the corpus are grounded and never reported.
+func TestUngroundedIDs(t *testing.T) {
+	cases := []struct {
+		name     string
+		answer   string
+		grounded []string
+		want     []string
+	}{
+		{
+			name:   "incident 24-hex card ID is ungrounded",
+			answer: "I created a new card with ID 693ef2f11a20d0408b3d5159 for you.",
+			want:   []string{"693ef2f11a20d0408b3d5159"},
+		},
+		{
+			name:   "UUID absent from corpus is ungrounded",
+			answer: "Event a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d was booked.",
+			want:   []string{"a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d"},
+		},
+		{
+			name:   "shortLink-style alnum token is ungrounded",
+			answer: "Your share link abc12XY890zz is ready.",
+			want:   []string{"abc12XY890zz"},
+		},
+		{
+			name:     "ID present in the user prompt is grounded",
+			answer:   "Card 693ef2f11a20d0408b3d5159 is the one you asked about.",
+			grounded: []string{"What is card 693ef2f11a20d0408b3d5159?"},
+			want:     nil,
+		},
+		{
+			name:     "ID present in history (case-insensitive) is grounded",
+			answer:   "Yes, card 693EF2F11A20D0408B3D5159 is still active.",
+			grounded: []string{"card 693ef2f11a20d0408b3d5159 expires friday"},
+			want:     nil,
+		},
+		{
+			name:   "plain prose has no candidate IDs",
+			answer: "The capital of France is Paris and 2+2 equals 4.",
+			want:   nil,
+		},
+		{
+			name:   "short words and pure numbers are not ID candidates",
+			answer: "It rained all week, and the total was 1234567890123.",
+			want:   nil,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := UngroundedIDs(tc.answer, tc.grounded)
+			if len(got) != len(tc.want) {
+				t.Fatalf("UngroundedIDs(%q) = %v, want %v", tc.answer, got, tc.want)
+			}
+			for i := range got {
+				if got[i] != tc.want[i] {
+					t.Fatalf("UngroundedIDs(%q) = %v, want %v", tc.answer, got, tc.want)
+				}
+			}
+		})
+	}
+}
+
+// TestHasUngroundedClaim pins the combined guard predicate used by the
+// outbound provenance gate: an answer that asserts a concrete ungrounded ID,
+// OR claims a completed external mutation the turn's receipts do not back,
+// is ungrounded. Normal conversational, knowledge, and coding answers must
+// never fire (zero-false-positive requirement).
+func TestHasUngroundedClaim(t *testing.T) {
+	cases := []struct {
+		name     string
+		answer   string
+		grounded []string
+		want     bool
+	}{
+		{
+			name:   "incident: deleted + created claim with fabricated ID",
+			answer: "I deleted the old item and created a new card with ID 693ef2f11a20d0408b3d5159, due tomorrow.",
+			want:   true,
+		},
+		{
+			name:   "fabricated ID alone",
+			answer: "Your card ID is 693ef2f11a20d0408b3d5159.",
+			want:   true,
+		},
+		{
+			name:   "completed-mutation claim with zero tools",
+			answer: "I've sent the message to the group.",
+			want:   true,
+		},
+		{
+			name:   "completed-mutation claim (have + past participle)",
+			answer: "I have deleted the expired events.",
+			want:   true,
+		},
+		{
+			name:   "mutation phrase already in corpus is grounded",
+			answer: "As I deleted earlier, it's gone now.",
+			grounded: []string{
+				"user: please remove it",
+				"assistant: I deleted the card yesterday.",
+			},
+			want: false,
+		},
+		{
+			name:     "ID grounded in the corpus does not fire",
+			answer:   "Card 693ef2f11a20d0408b3d5159 is the one you asked about.",
+			grounded: []string{"What is card 693ef2f11a20d0408b3d5159?"},
+			want:     false,
+		},
+		{
+			name:   "greeting is untouched",
+			answer: "Hello! How can I help you today?",
+			want:   false,
+		},
+		{
+			name:   "knowledge and math answer is untouched",
+			answer: "2+2 = 4, and the capital of France is Paris.",
+			want:   false,
+		},
+		{
+			name:   "question form is not a claim",
+			answer: "Have I deleted anything yet? Let me check for you.",
+			want:   false,
+		},
+		{
+			name:   "negated claim is not a claim",
+			answer: "I haven't deleted anything, and I will not send anything without your approval.",
+			want:   false,
+		},
+		{
+			name:   "coding answer with a fenced code block is untouched",
+			answer: "I have created the helper below:\n```go\nfunc helper() string { return \"693ef2f11a20d0408b3d5159\" }\n```",
+			want:   false,
+		},
+		{
+			name:   "empty answer is untouched",
+			answer: "   ",
+			want:   false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := HasUngroundedClaim(tc.answer, tc.grounded); got != tc.want {
+				t.Errorf("HasUngroundedClaim(%q) = %v, want %v", tc.answer, got, tc.want)
+			}
+		})
+	}
+}

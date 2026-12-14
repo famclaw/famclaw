@@ -40,6 +40,7 @@ import (
 	"github.com/famclaw/famclaw/internal/mcp"
 	"github.com/famclaw/famclaw/internal/policy"
 	"github.com/famclaw/famclaw/internal/prompt"
+	"github.com/famclaw/famclaw/internal/receipt"
 	"github.com/famclaw/famclaw/internal/reminder"
 	"github.com/famclaw/famclaw/internal/sandboxpath"
 	"github.com/famclaw/famclaw/internal/sendmsg"
@@ -637,8 +638,13 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 	// this flag records that the fresh-search guard already spent the turn's
 	// budget so the repeat guard never triggers a second pipeline run.
 	retried := false
+	//
+	// reprompted tracks whether this turn already spent its single bounded
+	// re-prompt so Fix 4 never stacks a second pipeline run on top of Fix 3.
+	reprompted := false
 	if a.shouldFreshSearchRetry(turn) {
 		retried = true
+		reprompted = true
 		prevOutput, prevTokens := turn.Output, bufferedTokens
 		// Guard against a double-append: when Fix 1 (retry-intent, above)
 		// already injected the fresh-search directive this turn, it is the
@@ -750,6 +756,40 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 				log.Printf("[agent][%s] repeat guard: second ungrounded duplicate — delivering stuck message", a.user.Name)
 				turn.Output = repeatGuardStuckMessageFor(turn)
 			}
+		}
+	}
+
+	// Fix 4 — zero-tool-call ungrounded-claim guard. The receipt-based
+	// provenance gate only inspects recorded attempts, so a turn that ran
+	// ZERO tool calls could deliver a fabricated confirmation of an external
+	// mutation or identifier unflagged. When tools were offered this turn,
+	// no tool call ran, and the answer asserts a concrete external action or
+	// identifier the grounded corpus (user prompt + conversation history)
+	// does not carry, re-prompt exactly once with the point-in-time
+	// directive. If the bounded re-prompt still yields an ungrounded
+	// assertion, prepend the honest unverified-provenance note rather than
+	// delivering the fabrication as fact. Never stacks on Fix 3 (reprompted).
+	if !reprompted && shouldUngroundedClaimRetry(turn, groundedCorpus(history, userMessage)) {
+		prevOutput, prevTokens := turn.Output, bufferedTokens
+		turn.Messages = append(turn.Messages, agentcore.Message{Role: "system", Content: ungroundedActionDirective})
+		bufferedTokens = nil
+		log.Printf("[agent][%s] ungrounded-claim guard (retry 1/1): model asserted an external action/identifier with zero tool calls this turn", a.user.Name)
+		if err2 := pipeline.Run(ctx, turn); err2 == nil {
+			if resp, done := a.gateOutput(ctx, turn); done {
+				return resp, nil
+			}
+		} else {
+			// Attempt 2's pipeline.Run itself errored — no new answer
+			// exists, so restore attempt 1's output and fall through to
+			// deliver that result.
+			log.Printf("[agent][%s] ungrounded-claim retry pipeline error: %v (keeping first-attempt output)", a.user.Name, err2)
+			turn.Output, bufferedTokens = prevOutput, prevTokens
+		}
+		// A second ungrounded assertion is disclosed honestly instead of
+		// delivered as fact. The note is a trusted constant, so it is
+		// prepended after the output gate.
+		if receipt.HasUngroundedClaim(turn.Output, groundedCorpus(history, userMessage)) {
+			turn.Output = receipt.UnverifiedResultNote + "\n\n" + turn.Output
 		}
 	}
 
