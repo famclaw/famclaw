@@ -58,21 +58,29 @@ func TestNormalizeForRepeatCompare(t *testing.T) {
 }
 
 func TestOutputDuplicatesAssistantHistory(t *testing.T) {
+	stale := repeatGuardStaleText // ~200 runes, far above the length floor
 	cases := []struct {
 		name    string
 		history []*store.Message
 		output  string
 		want    bool
 	}{
-		{name: "exact duplicate of trailing assistant", history: []*store.Message{{Role: "assistant", Content: "Answer X"}}, output: "Answer X", want: true},
-		{name: "duplicate two turns back", history: []*store.Message{{Role: "assistant", Content: "Answer X"}, {Role: "user", Content: "q"}, {Role: "assistant", Content: "Answer Y"}, {Role: "user", Content: "q2"}}, output: "Answer X", want: true},
-		{name: "case and whitespace variant", history: []*store.Message{{Role: "assistant", Content: "Answer X"}}, output: "  answer   x ", want: true},
-		{name: "multibyte variant", history: []*store.Message{{Role: "assistant", Content: "Café ☕ vérifié"}}, output: "CAFÉ  ☕ VÉRIFIÉ", want: true},
-		{name: "novel text", history: []*store.Message{{Role: "assistant", Content: "Answer X"}}, output: "A different answer.", want: false},
-		{name: "empty history", history: nil, output: "Answer X", want: false},
+		{name: "exact duplicate of trailing assistant", history: []*store.Message{{Role: "assistant", Content: stale}}, output: stale, want: true},
+		{name: "duplicate two turns back", history: []*store.Message{{Role: "assistant", Content: stale}, {Role: "user", Content: "q"}, {Role: "assistant", Content: "Another long but different assistant answer that is also above the length floor."}, {Role: "user", Content: "q2"}}, output: stale, want: true},
+		{name: "case and whitespace variant", history: []*store.Message{{Role: "assistant", Content: stale}}, output: "  " + strings.ToUpper(stale) + "  ", want: true},
+		{name: "multibyte variant", history: []*store.Message{{Role: "assistant", Content: "Café déjà vu ☕ vérifié deux fois maintenant avec des accents pour dépasser le seuil de longueur minimal requis par le garde."}}, output: "CAFÉ  DÉJÀ  VU ☕ VÉRIFIÉ DEUX FOIS MAINTENANT AVEC DES ACCENTS POUR DÉPASSER LE SEUIL DE LONGUEUR MINIMAL REQUIS PAR LE GARDE.", want: true},
+		{name: "novel text", history: []*store.Message{{Role: "assistant", Content: stale}}, output: "A different answer that is also comfortably above the length floor of the guard.", want: false},
+		{name: "empty history", history: nil, output: stale, want: false},
 		{name: "empty output never duplicates", history: []*store.Message{{Role: "assistant", Content: ""}}, output: "", want: false},
-		{name: "user-role text does not count", history: []*store.Message{{Role: "user", Content: "Answer X"}}, output: "Answer X", want: false},
-		{name: "nil message in history tolerated", history: []*store.Message{nil, {Role: "assistant", Content: "Answer X"}}, output: "Answer X", want: true},
+		{name: "user-role text does not count", history: []*store.Message{{Role: "user", Content: stale}}, output: stale, want: false},
+		{name: "nil message in history tolerated", history: []*store.Message{nil, {Role: "assistant", Content: stale}}, output: stale, want: true},
+		// Short boilerplate replies can be legitimately identical when the
+		// user repeats a question; flagging them would degrade a correct
+		// answer into the stuck message (review feedback).
+		{name: "short repeat below length floor is legitimate", history: []*store.Message{{Role: "assistant", Content: "Yes, it's on your calendar."}}, output: "Yes, it's on your calendar.", want: false},
+		{name: "short boilerplate 'Sure — done.' repeat", history: []*store.Message{{Role: "assistant", Content: "Sure — done."}}, output: "Sure — done.", want: false},
+		{name: "exactly at floor counts", history: []*store.Message{{Role: "assistant", Content: strings.Repeat("a", minRepeatGuardDuplicateRunes)}}, output: strings.Repeat("a", minRepeatGuardDuplicateRunes), want: true},
+		{name: "one below floor does not count", history: []*store.Message{{Role: "assistant", Content: strings.Repeat("a", minRepeatGuardDuplicateRunes)}}, output: strings.Repeat("a", minRepeatGuardDuplicateRunes-1), want: false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -109,6 +117,30 @@ func TestTurnHasGroundedSuccess(t *testing.T) {
 	}
 }
 
+func TestTurnHasRecordedToolAttempt(t *testing.T) {
+	cases := []struct {
+		name string
+		turn *agentcore.Turn
+		want bool
+	}{
+		{name: "nil turn", turn: nil, want: false},
+		{name: "no tool calls", turn: &agentcore.Turn{}, want: false},
+		{name: "attempted success counts", turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "t", Disposition: agentcore.DispositionAttempted, Outcome: agentcore.OutcomeSuccess}}}, want: true},
+		{name: "failed attempt counts", turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "t", Disposition: agentcore.DispositionAttempted, Outcome: agentcore.OutcomeFailure}}}, want: true},
+		{name: "unknown outcome counts", turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "t", Disposition: agentcore.DispositionAttempted, Outcome: agentcore.OutcomeUnknown}}}, want: true},
+		{name: "denied counts", turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "t", Disposition: agentcore.DispositionDenied}}}, want: true},
+		{name: "skipped counts", turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "t", Disposition: agentcore.DispositionSkipped}}}, want: true},
+		{name: "pending counts", turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "t", Disposition: agentcore.DispositionPending}}}, want: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := turnHasRecordedToolAttempt(tc.turn); got != tc.want {
+				t.Errorf("turnHasRecordedToolAttempt = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 // countRepeatGuardDirectives counts entries in a recorded LLM message list
 // that carry the repeat-guard directive (role + exact content).
 func countRepeatGuardDirectives(msgs []llm.Message) int {
@@ -121,11 +153,24 @@ func countRepeatGuardDirectives(msgs []llm.Message) int {
 	return n
 }
 
+// repeatGuardToolOpts configures the optional in-process MCP tool offered by
+// setupRepeatGuardChat: fail makes the call return an error result; calls
+// (when non-nil) counts tool executions so tests can assert the guard never
+// re-executes a tool.
+type repeatGuardToolOpts struct {
+	fail  bool
+	calls *int
+}
+
 // setupRepeatGuardChat builds an Agent with a fresh DB, the given seeded
 // conversation history, the scripted chatter, and (optionally) one opaque
 // in-process MCP tool offered under toolName. No builtin tools are offered.
-func setupRepeatGuardChat(t *testing.T, mock *staleSearchChatter, seed [][2]string, toolName string) (*Agent, *store.DB) {
+func setupRepeatGuardChat(t *testing.T, mock *staleSearchChatter, seed [][2]string, toolName string, opts ...repeatGuardToolOpts) (*Agent, *store.DB) {
 	t.Helper()
+	var o repeatGuardToolOpts
+	if len(opts) > 0 {
+		o = opts[0]
+	}
 	db, err := store.Open(filepath.Join(t.TempDir(), "repeat.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -145,6 +190,12 @@ func setupRepeatGuardChat(t *testing.T, mock *staleSearchChatter, seed [][2]stri
 		a.pool = pool
 		server := mcpserver.NewMCPServer("opaque-lookup", "1")
 		server.AddTool(mcpgo.NewTool(toolName, mcpgo.WithReadOnlyHintAnnotation(true)), func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+			if o.calls != nil {
+				*o.calls++
+			}
+			if o.fail {
+				return mcpgo.NewToolResultError("synthetic lookup failure"), nil
+			}
 			return mcpgo.NewToolResultText(`{"records":["a","b"]}`), nil
 		})
 		if err := pool.RegisterInProcessServer("opaque-lookup", server); err != nil {
@@ -154,6 +205,10 @@ func setupRepeatGuardChat(t *testing.T, mock *staleSearchChatter, seed [][2]stri
 	return a, db
 }
 
+// intPtr is a small helper for pinning execution-count expectations in the
+// table (Go has no address-of-literal).
+func intPtr(i int) *int { return &i }
+
 func TestRepeatGuard_RealChat(t *testing.T) {
 	stale := repeatGuardStaleText
 	stuck := repeatGuardStuckWant
@@ -162,9 +217,13 @@ func TestRepeatGuard_RealChat(t *testing.T) {
 		seed     [][2]string
 		userMsg  string
 		toolName string
+		toolOpts repeatGuardToolOpts
 		script   []*llm.Message
 		want     string
 		wantCall int
+		// wantToolExecutions, when non-nil, pins how many times the offered
+		// tool actually ran — the no-re-execution proof.
+		wantToolExecutions *int
 		// wantDirectiveOnce asserts the pinned directive appears exactly once
 		// in the re-prompt input (recorded[1]).
 		wantDirectiveOnce bool
@@ -173,6 +232,9 @@ func TestRepeatGuard_RealChat(t *testing.T) {
 		// wantSavedNotDuplicate asserts the stored assistant message for this
 		// turn is not the duplicate.
 		wantSavedNotDuplicate bool
+		// wantNotBareDuplicate asserts the delivered content is NOT exactly
+		// the duplicate (a provenance note or the stuck message may lead it).
+		wantNotBareDuplicate bool
 	}{
 		{
 			name:     "stale_duplicate_blocked_on_first_offense_cycle",
@@ -226,6 +288,33 @@ func TestRepeatGuard_RealChat(t *testing.T) {
 			wantNoDirective: true,
 		},
 		{
+			// A short boilerplate answer legitimately repeated (user asks the
+			// same question twice) must be delivered as-is: below the length
+			// floor, repetition is not the stale re-emission shape.
+			name:     "short_repeat_below_floor_delivered",
+			seed:     [][2]string{{"assistant", "Yes, it's on your calendar."}},
+			userMsg:  "is it actually on there?",
+			script:   []*llm.Message{{Role: "assistant", Content: "Yes, it's on your calendar."}},
+			want:     "Yes, it's on your calendar.",
+			wantCall: 1,
+		},
+		{
+			// A recorded tool interaction this turn (here: a failing call)
+			// forbids the retry: the pipeline must not re-run and the tool
+			// must execute exactly once — no re-execution of side effects.
+			name:                 "recorded_tool_attempt_forbids_retry_no_reexecution",
+			seed:                 [][2]string{{"assistant", stale}},
+			userMsg:              "try updating it again",
+			toolName:             "record_update",
+			toolOpts:             repeatGuardToolOpts{fail: true},
+			script:               []*llm.Message{{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "u1", Type: "function", Function: llm.ToolCallFunction{Name: "record_update", Arguments: map[string]any{}}}}}, {Role: "assistant", Content: stale}},
+			want:                 "", // set by wantNotBareDuplicate below; content may carry a provenance note
+			wantCall:             2,
+			wantToolExecutions:   intPtr(0),
+			wantNotBareDuplicate: true,
+			wantNoDirective:      true,
+		},
+		{
 			name: "duplicate_outside_history_window_delivered",
 			// 12 seeded pairs; the window keeps the most recent 20 messages,
 			// so the oldest assistant answer falls out and repeating it is
@@ -247,16 +336,28 @@ func TestRepeatGuard_RealChat(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			mock := &staleSearchChatter{script: tc.script}
-			a, db := setupRepeatGuardChat(t, mock, tc.seed, tc.toolName)
+			opts := tc.toolOpts
+			if tc.wantToolExecutions != nil {
+				opts.calls = tc.wantToolExecutions
+			}
+			a, db := setupRepeatGuardChat(t, mock, tc.seed, tc.toolName, opts)
 			got, err := a.Chat(context.Background(), tc.userMsg, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got.Content != tc.want {
+			if tc.want != "" && got.Content != tc.want {
 				t.Fatalf("delivered = %q, want %q", got.Content, tc.want)
+			}
+			if tc.wantNotBareDuplicate && got.Content == repeatGuardStaleText {
+				t.Fatalf("bare stale duplicate delivered: %q — a provenance note or the stuck message must lead", got.Content)
 			}
 			if mock.calls != tc.wantCall {
 				t.Fatalf("model calls = %d, want %d", mock.calls, tc.wantCall)
+			}
+			if tc.wantToolExecutions != nil {
+				if *tc.wantToolExecutions != 1 {
+					t.Errorf("tool executions = %d, want exactly 1 (the guard must never re-execute a recorded tool interaction)", *tc.wantToolExecutions)
+				}
 			}
 			if tc.wantDirectiveOnce {
 				if len(mock.recorded) < 2 {

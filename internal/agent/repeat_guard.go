@@ -2,6 +2,7 @@ package agent
 
 import (
 	"strings"
+	"unicode/utf8"
 
 	"github.com/famclaw/famclaw/internal/agentcore"
 	"github.com/famclaw/famclaw/internal/receipt"
@@ -30,6 +31,15 @@ const repeatGuardDirective = "Your previous output repeated an earlier answer ve
 // assistant voice, and never contains the duplicate text itself.
 const repeatStuckMessage = "I caught myself repeating an earlier answer without re-verifying it — I can't confirm the current state right now. Ask me to re-check, or verify manually."
 
+// minRepeatGuardDuplicateRunes is the minimum normalized length (in runes) an
+// output must have to count as a stale re-emission. Short boilerplate replies
+// ("Yes, it's on your calendar.", "Sure — done.", "You're welcome.") can be
+// legitimately identical when the user repeats a question and the correct
+// answer is short; flagging those would degrade a correct answer into the
+// stuck message. The incident shape re-emitted a ~200-rune verification
+// paragraph, far above this floor.
+const minRepeatGuardDuplicateRunes = 100
+
 // normalizeForRepeatCompare canonicalizes text for duplicate comparison:
 // case-fold and collapse all whitespace runs. Unicode-safe via
 // strings.Fields (splits on unicode.IsSpace).
@@ -40,11 +50,13 @@ func normalizeForRepeatCompare(s string) string {
 // outputDuplicatesAssistantHistory reports whether output duplicates an
 // assistant message in the conversation window under
 // normalizeForRepeatCompare. Only assistant-role messages count: a user
-// repeating their own question is not the model anchoring. Empty output
-// never counts as a duplicate — the empty-response guard owns that case.
+// repeating their own question is not the model anchoring. Empty output never
+// counts as a duplicate — the empty-response guard owns that case — and
+// output shorter than minRepeatGuardDuplicateRunes is treated as legitimate
+// short-answer repetition, never as the stale re-emission shape.
 func outputDuplicatesAssistantHistory(history []*store.Message, output string) bool {
 	norm := normalizeForRepeatCompare(output)
-	if norm == "" {
+	if utf8.RuneCountInString(norm) < minRepeatGuardDuplicateRunes {
 		return false
 	}
 	for _, m := range history {
@@ -79,4 +91,15 @@ func turnHasGroundedSuccess(turn *agentcore.Turn) bool {
 // assistant answer in the window and this turn recorded no tool success.
 func (a *Agent) shouldRepeatGuard(history []*store.Message, turn *agentcore.Turn) bool {
 	return turn != nil && outputDuplicatesAssistantHistory(history, turn.Output) && !turnHasGroundedSuccess(turn)
+}
+
+// turnHasRecordedToolAttempt reports whether ANY tool interaction was
+// recorded this turn (attempted, failed, uncertain, denied, skipped, or
+// pending — not just successes). When the repeat guard fires on such a turn,
+// Chat must NOT re-run the pipeline: a second tool stage could re-execute a
+// mutating call whose first outcome was uncertain or partially applied. The
+// stuck message is delivered instead. Pure-conversation turns (no tool
+// interaction at all) are the only ones eligible for the bounded re-prompt.
+func turnHasRecordedToolAttempt(turn *agentcore.Turn) bool {
+	return turn != nil && len(turn.ToolCalls) > 0
 }

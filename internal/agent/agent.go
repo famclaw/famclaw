@@ -679,26 +679,37 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 	// is receipt-based: no tool names, no provider semantics, so MCP tool
 	// renames are invariant.
 	if a.shouldRepeatGuard(history, turn) {
-		n := len(turn.Messages)
-		if n == 0 || turn.Messages[n-1].Role != "system" || turn.Messages[n-1].Content != repeatGuardDirective {
-			turn.Messages = append(turn.Messages, agentcore.Message{Role: "system", Content: repeatGuardDirective})
-		}
 		// The first attempt's duplicate must not be emitted: drop its
 		// buffered tokens so only the second attempt's output (or the stuck
 		// message) reaches the gateway via the drain block below.
 		bufferedTokens = nil
-		log.Printf("[agent][%s] repeat guard fired (retry 1/1): output repeated an earlier assistant answer with no successful tool this turn", a.user.Name)
-		if err2 := pipeline.Run(ctx, turn); err2 != nil {
-			log.Printf("[agent][%s] repeat guard retry pipeline error: %v (delivering stuck message)", a.user.Name, err2)
-		} else if resp, done := a.gateOutput(ctx, turn); done {
-			return resp, nil
-		}
-		if outputDuplicatesAssistantHistory(history, turn.Output) {
-			// Second offense: replace the duplicate with the stuck message.
-			// Setting bufferedTokens to nil (already done) makes the drain
-			// emit the stuck message because turn.Output != raw ("" join).
-			log.Printf("[agent][%s] repeat guard: second duplicate — delivering stuck message", a.user.Name)
+		if turnHasRecordedToolAttempt(turn) {
+			// Defense in depth: a tool interaction is already recorded this
+			// turn (failed, uncertain, denied, skipped, pending, or success
+			// without evidence). Re-running the pipeline could re-execute a
+			// mutating call whose first outcome was uncertain or partially
+			// applied, so skip the bounded re-prompt entirely and deliver
+			// the stuck message. Only pure-conversation turns re-prompt.
+			log.Printf("[agent][%s] repeat guard: tool interaction recorded this turn — skipping retry to avoid re-execution, delivering stuck message", a.user.Name)
 			turn.Output = repeatStuckMessage
+		} else {
+			n := len(turn.Messages)
+			if n == 0 || turn.Messages[n-1].Role != "system" || turn.Messages[n-1].Content != repeatGuardDirective {
+				turn.Messages = append(turn.Messages, agentcore.Message{Role: "system", Content: repeatGuardDirective})
+			}
+			log.Printf("[agent][%s] repeat guard fired (retry 1/1): output repeated an earlier assistant answer with no successful tool this turn", a.user.Name)
+			if err2 := pipeline.Run(ctx, turn); err2 != nil {
+				log.Printf("[agent][%s] repeat guard retry pipeline error: %v (delivering stuck message)", a.user.Name, err2)
+			} else if resp, done := a.gateOutput(ctx, turn); done {
+				return resp, nil
+			}
+			if outputDuplicatesAssistantHistory(history, turn.Output) {
+				// Second offense: replace the duplicate with the stuck message.
+				// bufferedTokens is nil, so the drain emits the stuck message
+				// because turn.Output != raw ("" join).
+				log.Printf("[agent][%s] repeat guard: second duplicate — delivering stuck message", a.user.Name)
+				turn.Output = repeatStuckMessage
+			}
 		}
 	}
 
