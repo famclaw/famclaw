@@ -645,7 +645,9 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 	// produced a new answer: when the retry itself errors, attempt 1's output
 	// is restored and no new answer exists, so Fix 4 still gets its bounded
 	// chance — otherwise a fabricated zero-tool-call answer would ship with
-	// neither re-prompt nor disclosure.
+	// neither re-prompt nor disclosure. Fix 4's DISCLOSURE is not gated on
+	// this flag: a retry's new answer that is still an ungrounded assertion
+	// gets the honest provenance note without burning another pipeline run.
 	reprompted := false
 	if a.shouldFreshSearchRetry(turn) {
 		retried = true
@@ -775,29 +777,35 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 	// mutation or identifier unflagged. When tools were offered this turn,
 	// no tool call ran, and the answer asserts a concrete external action or
 	// identifier the grounded corpus (user prompt + user-authored history +
-	// this turn's tool receipts) does not carry, re-prompt exactly once with
-	// the point-in-time directive. If the bounded re-prompt still yields an
-	// ungrounded assertion, prepend the honest unverified-provenance note
-	// rather than delivering the fabrication as fact. Never stacks on Fix 3
-	// (reprompted).
-	if !reprompted && shouldUngroundedClaimRetry(turn, groundedCorpus(history, userMessage, turn)) {
-		prevOutput, prevTokens := turn.Output, bufferedTokens
-		turn.Messages = append(turn.Messages, agentcore.Message{Role: "system", Content: ungroundedActionDirective})
-		bufferedTokens = nil
-		log.Printf("[agent][%s] ungrounded-claim guard (retry 1/1): model asserted an external action/identifier with zero tool calls this turn", a.user.Name)
-		if err2 := pipeline.Run(ctx, turn); err2 == nil {
-			if resp, done := a.gateOutput(ctx, turn); done {
-				return resp, nil
+	// this turn's tool receipts + the injected stored-fact snapshots) does
+	// not carry, re-prompt exactly once with the point-in-time directive.
+	// If the answer is still an ungrounded assertion, prepend the honest
+	// unverified-provenance note rather than delivering the fabrication as
+	// fact. The re-prompt never stacks on a SUCCESSFUL Fix 3 retry
+	// (reprompted) — but the disclosure still applies to that retry's new
+	// answer, so a fabrication surviving Fix 3 is disclosed instead of
+	// shipping with neither re-prompt nor note.
+	corpus := groundedCorpus(history, userMessage, turn, a.injectedGrounding(ctx)...)
+	if shouldUngroundedClaimRetry(turn, corpus) {
+		if !reprompted {
+			prevOutput, prevTokens := turn.Output, bufferedTokens
+			turn.Messages = append(turn.Messages, agentcore.Message{Role: "system", Content: ungroundedActionDirective})
+			bufferedTokens = nil
+			log.Printf("[agent][%s] ungrounded-claim guard (retry 1/1): model asserted an external action/identifier with zero tool calls this turn", a.user.Name)
+			if err2 := pipeline.Run(ctx, turn); err2 == nil {
+				if resp, done := a.gateOutput(ctx, turn); done {
+					return resp, nil
+				}
+			} else {
+				// Attempt 2's pipeline.Run itself errored — no new answer
+				// exists, so restore attempt 1's output and fall through to
+				// deliver that result.
+				log.Printf("[agent][%s] ungrounded-claim retry pipeline error: %v (keeping first-attempt output)", a.user.Name, err2)
+				turn.Output, bufferedTokens = prevOutput, prevTokens
 			}
-		} else {
-			// Attempt 2's pipeline.Run itself errored — no new answer
-			// exists, so restore attempt 1's output and fall through to
-			// deliver that result.
-			log.Printf("[agent][%s] ungrounded-claim retry pipeline error: %v (keeping first-attempt output)", a.user.Name, err2)
-			turn.Output, bufferedTokens = prevOutput, prevTokens
 		}
-		// A second ungrounded assertion is disclosed honestly instead of
-		// delivered as fact. The note is a trusted compile-time constant
+		// An ungrounded assertion is disclosed honestly instead of delivered
+		// as fact. The note is a trusted compile-time constant
 		// (receipt.UnverifiedResultNote), so prepending it after the output
 		// gate is safe: the model's text was already gated above, and the
 		// only additional bytes added are the trusted disclosure itself.
@@ -806,8 +814,10 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 		// is non-empty and the answer is governed by the receipt-based
 		// provenance gate (which inspects the recorded attempts) —
 		// prepending "unverified" to an evidenced answer would itself be a
-		// false disclosure.
-		if len(turn.ToolCalls) == 0 && receipt.HasUngroundedClaim(turn.Output, groundedCorpus(history, userMessage, turn)) {
+		// false disclosure. A single corpus is safe here: tool receipts can
+		// only exist alongside recorded tool calls, which this condition
+		// already excludes.
+		if len(turn.ToolCalls) == 0 && receipt.HasUngroundedClaim(turn.Output, corpus) {
 			turn.Output = receipt.UnverifiedResultNote + "\n\n" + turn.Output
 		}
 	}
@@ -2495,6 +2505,28 @@ func (a *Agent) buildPromptSnapshots(ctx context.Context) (*familystate.Snapshot
 	}
 
 	return fsSnap, umSnap
+}
+
+// injectedGrounding renders the stored-fact snapshots that prompt.Build
+// injects into the system prompt this turn (the family-state safety block
+// and the user-memory block). Stored facts are evidence, not claims: they
+// are written by parents/users (or approved proposals), never by the
+// model's own prose — and the model cannot write to these stores mid-turn
+// without a recorded tool call, which disarms the ungrounded-claim guard
+// anyway. Seeding the guard corpus with them prevents false positives when
+// the model truthfully recites a stored value (e.g. a saved library-card
+// number) with zero tool calls. Nil-safe: disabled stores and snapshot
+// errors degrade to nil, and Render on nil returns "".
+func (a *Agent) injectedGrounding(ctx context.Context) []string {
+	fsSnap, umSnap := a.buildPromptSnapshots(ctx)
+	parts := make([]string, 0, 2)
+	if r := fsSnap.Render(); r != "" {
+		parts = append(parts, r)
+	}
+	if r := umSnap.Render(); r != "" {
+		parts = append(parts, r)
+	}
+	return parts
 }
 
 func (a *Agent) buildMessages(ctx context.Context, history []*store.Message, currentMessage string) []llm.Message {

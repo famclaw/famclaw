@@ -11,6 +11,7 @@ import (
 	"github.com/famclaw/famclaw/internal/mcp"
 	"github.com/famclaw/famclaw/internal/receipt"
 	"github.com/famclaw/famclaw/internal/store"
+	"github.com/famclaw/famclaw/internal/usermemory"
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
 	mcpserver "github.com/mark3labs/mcp-go/server"
 )
@@ -420,5 +421,116 @@ func TestGroundedCorpus(t *testing.T) {
 	}
 	if got := groundedCorpus(nil, "only", nil); len(got) != 1 || got[0] != "only" {
 		t.Fatalf("groundedCorpus(nil) = %v, want [only]", got)
+	}
+	// Injected context (stored facts rendered into the system prompt —
+	// family state, user memories) is evidence, not claims: reciting a
+	// stored value must not be flagged as a fabrication.
+	got = groundedCorpus(nil, "only", nil, "stored card: "+fabricatedID, "second fact")
+	want = []string{"only", "stored card: " + fabricatedID, "second fact"}
+	if len(got) != len(want) {
+		t.Fatalf("groundedCorpus with injected = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("groundedCorpus with injected = %v, want %v", got, want)
+		}
+	}
+}
+
+// TestUngroundedClaimGuard_Fix3SuccessStillUngroundedGetsDisclosed pins the
+// Fix 3 / Fix 4 interaction on the SUCCESS path: when the fresh-search retry
+// produces a new answer that is STILL an ungrounded zero-tool-call
+// fabrication, the turn's single bounded re-prompt is already spent (no third
+// pipeline run may stack on top), but the fabrication must still be
+// disclosed with the honest provenance note instead of shipping as fact.
+func TestUngroundedClaimGuard_Fix3SuccessStillUngroundedGetsDisclosed(t *testing.T) {
+	const fabrication = "I've sent the message to the group."
+	model := &staleSearchChatter{script: []*llm.Message{
+		{Role: "assistant", Content: "I'm unable to check the records right now."},
+		{Role: "assistant", Content: fabrication},
+	}}
+	db, err := store.Open(filepath.Join(t.TempDir(), "fix3success.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	a := buildStaleSearchAgent(t, db, staleSearchTestCfg(""), model, "fix3success-conv", false)
+	a.builtinTools = nil // only the opaque MCP tool is offered this turn
+	pool := mcp.NewPool("", false, false)
+	t.Cleanup(pool.StopAll)
+	a.pool = pool
+	server := mcpserver.NewMCPServer("opaque-records", "1")
+	server.AddTool(mcpgo.NewTool("record_lookup", mcpgo.WithReadOnlyHintAnnotation(true)), func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+		return mcpgo.NewToolResultText(`{"status":"ok"}`), nil
+	})
+	if err := pool.RegisterInProcessServer("opaque-records", server); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := a.Chat(context.Background(), "Send the group message now.", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Attempt 1 claims inability, so Fix 3 re-prompts (call 2) and the retry
+	// SUCCEEDS with a fresh fabrication. reprompted=true suppresses any
+	// second pipeline run, but the disclosure must still apply: exactly two
+	// model calls, and the delivered answer carries the note.
+	if model.calls != 2 {
+		t.Fatalf("model calls = %d, want 2 (Fix 3 retry ran, no third pipeline run stacked)", model.calls)
+	}
+	if want := receipt.UnverifiedResultNote + "\n\n" + fabrication; got.Content != want {
+		t.Fatalf("delivered = %q, want %q", got.Content, want)
+	}
+}
+
+// TestUngroundedClaimGuard_StoredMemoryIdIsGrounded pins the corpus-widening
+// fix for injected-context false positives: an identifier stored in user
+// memory (rendered into the system prompt by prompt.Build) is evidence, not
+// a claim. Reciting it back with zero tool calls must NOT burn the bounded
+// re-prompt or prepend the unverified-provenance disclosure.
+func TestUngroundedClaimGuard_StoredMemoryIdIsGrounded(t *testing.T) {
+	model := &staleSearchChatter{script: []*llm.Message{
+		{Role: "assistant", Content: "Your library card number is " + fabricatedID + "."},
+	}}
+	db, err := store.Open(filepath.Join(t.TempDir(), "memorygrounding.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	a := buildStaleSearchAgent(t, db, staleSearchTestCfg(""), model, "memorygrounding-conv", false)
+	a.builtinTools = nil // only the opaque MCP tool is offered this turn
+	pool := mcp.NewPool("", false, false)
+	t.Cleanup(pool.StopAll)
+	a.pool = pool
+	server := mcpserver.NewMCPServer("opaque-records", "1")
+	server.AddTool(mcpgo.NewTool("record_lookup", mcpgo.WithReadOnlyHintAnnotation(true)), func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+		return mcpgo.NewToolResultText(`{"status":"ok"}`), nil
+	})
+	if err := pool.RegisterInProcessServer("opaque-records", server); err != nil {
+		t.Fatal(err)
+	}
+	// Seed the stored fact the way the remember tool would: the value lives
+	// in user_memories and reaches the model only via the injected snapshot.
+	a.userMemory = usermemory.NewStore(db)
+	if err := a.userMemory.UpsertMemory(context.Background(), &usermemory.Memory{
+		UserName: "parent",
+		Category: "identifiers",
+		Label:    "library-card",
+		Value:    fabricatedID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := a.Chat(context.Background(), "What is my library card number?", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The recited ID is grounded in the injected memory snapshot: no
+	// re-prompt, no disclosure, exactly one model call.
+	if model.calls != 1 {
+		t.Fatalf("model calls = %d, want 1 (stored-memory ID must not burn the re-prompt)", model.calls)
+	}
+	if want := "Your library card number is " + fabricatedID + "."; got.Content != want {
+		t.Fatalf("delivered = %q, want %q", got.Content, want)
 	}
 }
