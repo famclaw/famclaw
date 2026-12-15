@@ -162,6 +162,31 @@ func TestHasUngroundedClaim(t *testing.T) {
 			want:   false,
 		},
 		{
+			name:   "modal-perfect question is not a claim",
+			answer: "Should I have sent the payment to the contractor?",
+			want:   false,
+		},
+		{
+			name:   "could-question with modal perfect is not a claim",
+			answer: "Could I have booked the event by now?",
+			want:   false,
+		},
+		{
+			name:   "inverted copula question is not a claim",
+			answer: "Am I paid for the order yet?",
+			want:   false,
+		},
+		{
+			name:   "past-inversion question is not a claim",
+			answer: "Was I invited to the booking?",
+			want:   false,
+		},
+		{
+			name:   "conditional clause ending in a question is not a claim",
+			answer: "If I have booked the event, will it sync?",
+			want:   false,
+		},
+		{
 			name:   "negated claim is not a claim",
 			answer: "I haven't deleted anything, and I will not send anything without your approval.",
 			want:   false,

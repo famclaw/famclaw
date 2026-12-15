@@ -94,6 +94,12 @@ var (
 	// ("the helper below", "the following snippet"). A mutation claim whose
 	// object points at in-reply content is not an external-mutation claim.
 	inReplyRefRe = regexp.MustCompile(`(?i)\b(below|above|here|following|attached|enclosed)\b`)
+	// interrogativeAuxRe matches a trimmed prefix that ends with an
+	// interrogative auxiliary or conditional marker — subject-auxiliary
+	// inversion ("Have I deleted anything?", "Should I have sent the
+	// payment?", "Am I paid?") or a leading "if" clause marks a question or
+	// hypothetical, not an assertion.
+	interrogativeAuxRe = regexp.MustCompile(`(?i)(?:^|\s)(?:have|has|had|do|does|did|will|would|shall|should|can|could|am|is|are|was|were|might|must|if)\s*$`)
 )
 
 // UngroundedIDs returns the candidate identifier tokens in answer that appear
@@ -286,9 +292,15 @@ func claimText(answer string, loc []int) string {
 // ungroundedMutationAt reports whether the mutation claim starting at loc is
 // neither a question form nor carried in full by the lowercased corpus.
 func ungroundedMutationAt(answer, corpus string, loc []int) bool {
-	// Question forms ("Have I deleted anything?") are not claims.
+	// Question forms are not claims. Two independent markers cover every
+	// interrogative auxiliary: subject-auxiliary inversion in the preceding
+	// text ("Have I deleted anything?", "Should I have sent it?", "Am I
+	// paid?"), and a clause ending with "?" after the verb.
 	prefix := strings.ToLower(strings.TrimRight(answer[:loc[0]], " \t"))
-	if strings.HasSuffix(prefix, "have") || strings.HasSuffix(prefix, "has") {
+	if interrogativeAuxRe.MatchString(prefix) {
+		return false
+	}
+	if questionTerminated(answer[loc[1]:]) {
 		return false
 	}
 	// A claim the grounded corpus already carries verbatim is truthful
@@ -299,4 +311,13 @@ func ungroundedMutationAt(answer, corpus string, loc []int) bool {
 		return false
 	}
 	return true
+}
+
+// questionTerminated reports whether the text following a mutation verb ends
+// its clause with "?" before any other sentence terminator — the shape of an
+// interrogative clause ("...sent the payment to the contractor?"). Commas do
+// not end a clause, so "If I have booked the event, will it sync?" counts.
+func questionTerminated(rest string) bool {
+	i := strings.IndexAny(rest, ".!?\n")
+	return i >= 0 && rest[i] == '?'
 }
