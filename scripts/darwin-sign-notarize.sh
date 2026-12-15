@@ -128,7 +128,46 @@ if [ -n "$missing" ]; then
     codesign --verify --strict "$BIN" || die "ad-hoc codesign verification failed on $BIN"
     echo "OK: $BIN is ad-hoc signed (verified via codesign; no notarization)."
   else
-    echo "OK: $BIN uses Go linker built-in ad-hoc Mach-O signature (non-macOS runner; no notarization)."
+    # Verify on non-macOS runners that the Mach-O 64-bit binary genuinely carries
+    # a non-empty LC_CODE_SIGNATURE (0x1d) load command embedded by Go's linker.
+    command -v python3 >/dev/null 2>&1 || die "python3 required to verify Mach-O LC_CODE_SIGNATURE on non-macOS runners"
+    python3 - "$BIN" <<'PYEOF' || die "Mach-O LC_CODE_SIGNATURE verification failed on $BIN"
+import struct, sys
+
+path = sys.argv[1]
+with open(path, "rb") as f:
+    hdr = f.read(32)
+    if len(hdr) < 32:
+        raise SystemExit("file too small for Mach-O 64-bit header")
+    magic = struct.unpack("<I", hdr[:4])[0]
+    if magic == 0xFEEDFACF:
+        endian = "<"
+    elif magic == 0xCFFAEDFE:
+        endian = ">"
+    else:
+        raise SystemExit(f"not a 64-bit Mach-O binary (magic=0x{magic:08x})")
+    ncmds = struct.unpack(endian + "I", hdr[16:20])[0]
+    found_sig = False
+    for _ in range(ncmds):
+        lc = f.read(8)
+        if len(lc) < 8:
+            raise SystemExit("truncated Mach-O load command")
+        cmd, cmdsize = struct.unpack(endian + "II", lc)
+        if cmdsize < 8:
+            raise SystemExit(f"invalid load command size {cmdsize}")
+        payload = f.read(cmdsize - 8)
+        if len(payload) < cmdsize - 8:
+            raise SystemExit("truncated Mach-O load command payload")
+        if cmd == 0x1D:  # LC_CODE_SIGNATURE
+            if len(payload) >= 8:
+                dataoff, datasize = struct.unpack(endian + "II", payload[:8])
+                if dataoff > 0 and datasize > 0:
+                    found_sig = True
+                    break
+    if not found_sig:
+        raise SystemExit("missing or empty LC_CODE_SIGNATURE load command")
+PYEOF
+    echo "OK: $BIN verified Mach-O LC_CODE_SIGNATURE embedded by Go linker (non-macOS runner; no notarization)."
   fi
   exit 0
 fi
