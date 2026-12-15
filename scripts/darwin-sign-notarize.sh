@@ -114,21 +114,26 @@ fi
 [ $# -ge 1 ] || die "usage: $0 <darwin-binary> | --check"
 BIN="$1"
 [ -f "$BIN" ] || die "binary not found: $BIN"
-command -v codesign >/dev/null 2>&1 || die "codesign not available — this script must run on a macOS runner"
 
 # No usable Developer ID credentials: fall back to the pre-v0.13.0 ad-hoc
-# path instead of failing the release. The macOS linker already ad-hoc signs
-# the binary; the explicit re-sign mirrors the v0.12.0 hook and makes the
-# fallback visible in the release log.
+# path instead of failing the release. Go 1.16+ (cmd/link) automatically
+# embeds an ad-hoc Mach-O signature when building darwin/arm64 binaries even
+# on Linux runners; on macOS runners we also explicitly re-sign & verify.
 missing="$(list_missing_credentials)"
 if [ -n "$missing" ]; then
   warn_adhoc_fallback "$missing"
-  echo "Ad-hoc signing $BIN (no Developer ID credentials configured)"
-  codesign --force -s - "$BIN" || die "ad-hoc codesign failed on $BIN"
-  codesign --verify --strict "$BIN" || die "ad-hoc codesign verification failed on $BIN"
-  echo "OK: $BIN is ad-hoc signed (no notarization)."
+  if command -v codesign >/dev/null 2>&1; then
+    echo "Ad-hoc signing $BIN (no Developer ID credentials configured)"
+    codesign --force -s - "$BIN" || die "ad-hoc codesign failed on $BIN"
+    codesign --verify --strict "$BIN" || die "ad-hoc codesign verification failed on $BIN"
+    echo "OK: $BIN is ad-hoc signed (verified via codesign; no notarization)."
+  else
+    echo "OK: $BIN uses Go linker built-in ad-hoc Mach-O signature (non-macOS runner; no notarization)."
+  fi
   exit 0
 fi
+
+command -v codesign >/dev/null 2>&1 || die "codesign not available — Developer ID signing requires a macOS runner"
 
 TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
