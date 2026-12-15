@@ -1,0 +1,61 @@
+package emulator
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+)
+
+// Launcher starts a long-lived host process detached from this process.
+// The production implementation spawns the emulator CLI with output redirected
+// to a log file; tests substitute a fake that records argv without spawning.
+type Launcher interface {
+	// StartDetached runs argv with stdout/stderr appended to logPath and
+	// returns the child PID without waiting for it.
+	StartDetached(argv []string, logPath string) (int, error)
+}
+
+// execLauncher is the production Launcher.
+type execLauncher struct {
+	// logDir is where emulator logs are written (default: temp dir/famclaw-emulators).
+	logDir string
+}
+
+// NewRealLauncher returns a production Launcher writing logs under logDir.
+// An empty logDir defaults to <tmpdir>/famclaw-emulators.
+func NewRealLauncher(logDir string) Launcher {
+	if logDir == "" {
+		logDir = filepath.Join(os.TempDir(), "famclaw-emulators")
+	}
+	return execLauncher{logDir: logDir}
+}
+
+// StartDetached spawns argv detached with output appended to a per-command
+// log file under the launcher's logDir.
+func (l execLauncher) StartDetached(argv []string, logPath string) (int, error) {
+	if len(argv) == 0 {
+		return 0, errors.New("emulator: empty argv")
+	}
+	if logPath == "" {
+		base := filepath.Base(argv[0])
+		logPath = filepath.Join(l.logDir, base+".log")
+	}
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
+		return 0, fmt.Errorf("creating emulator log dir: %w", err)
+	}
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return 0, fmt.Errorf("opening emulator log %q: %w", logPath, err)
+	}
+	defer f.Close()
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Stdout = f
+	cmd.Stderr = f
+	if err := cmd.Start(); err != nil {
+		return 0, fmt.Errorf("starting %s: %w", argv[0], err)
+	}
+	go func() { _ = cmd.Wait() }()
+	return cmd.Process.Pid, nil
+}
