@@ -217,6 +217,26 @@ func TestHasUngroundedClaim(t *testing.T) {
 			want:   false,
 		},
 		{
+			name:   "indented prose mutation claim is not exempt as code",
+			answer: "Steps:\n    I deleted the card and created ID 693ef2f11a20d0408b3d5159.\n",
+			want:   true,
+		},
+		{
+			name:   "indented prose ID assertion is not exempt as code",
+			answer: "Here is the result:\n    Your card ID is 693ef2f11a20d0408b3d5159.\n",
+			want:   true,
+		},
+		{
+			name:   "indented blockquote mutation claim is detected",
+			answer: "Quoted advice:\n    > I've sent the payment to the contractor.\n",
+			want:   true,
+		},
+		{
+			name:   "indented code line with quoted string is exempt",
+			answer: "The token is:\n\n    return \"693ef2f11a20d0408b3d5159\"\n",
+			want:   false,
+		},
+		{
 			name:   "coding answer with a fenced code block is untouched",
 			answer: "I have created the helper below:\n```go\nfunc helper() string { return \"693ef2f11a20d0408b3d5159\" }\n```",
 			want:   false,

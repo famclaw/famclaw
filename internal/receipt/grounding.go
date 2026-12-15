@@ -61,8 +61,20 @@ var (
 	inlineCodeRe = regexp.MustCompile("`[^`]+`")
 	// indentedBlockRe matches indented (4+ space/tab) lines — the markdown
 	// form of preformatted code blocks. Like fenced spans, indented code is
-	// exempt from prose analysis.
+	// exempt from prose analysis, but only when the line actually carries code
+	// syntax (see codeSignalRe): indented markdown prose (list items,
+	// blockquotes) must stay analyzable so it cannot launder a fabrication.
 	indentedBlockRe = regexp.MustCompile(`(?m)^[ \t]{4,}.*$`)
+	// codeSignalRe matches characters natural-language prose essentially never
+	// carries but code syntax does: assignment/terminators (= ;), blocks
+	// ({}[]), pipes/bitwise (|&), escapes and paths (\), comment/preprocessor
+	// markers (# // ::  ->), decorators/emails (@), and quoted strings (").
+	// An indented line carrying any of these is code and exempt from prose
+	// analysis; an indented line without them is prose and stays analyzed.
+	// Deliberately excluded: ' (apostrophes in "I've"), < > (blockquote and
+	// HTML markers), : and / (common in prose) — including any of them would
+	// reopen the indented-prose bypass.
+	codeSignalRe = regexp.MustCompile(`[=;{}\[\]|&\\#@"]|//|::|->`)
 	// inReplyRefRe matches references to content inside the answer itself
 	// ("the helper below", "the following snippet"). A mutation claim whose
 	// object points at in-reply content is not an external-mutation claim.
@@ -149,10 +161,12 @@ func UngroundedIDs(answer string, grounded []string) []string {
 // or identifier with no grounding: either an identifier token absent from the
 // grounded corpus, or a first-person completed-mutation claim that the corpus
 // does not already carry. Code carriers are stripped before analysis — fenced
-// spans, inline single-backtick spans, and indented (4-space) code-block lines:
-// coding answers legitimately contain code in their reply, but the exemption
-// is scoped to the code carriers only, so fabricated prose OUTSIDE them is
-// still caught (a whole-answer exemption would be a trivial bypass).
+// spans, inline single-backtick spans, and indented (4-space) code-block lines
+// THAT CARRY CODE SYNTAX (codeSignalRe): coding answers legitimately contain
+// code in their reply, but the exemption is scoped to the code carriers only,
+// so fabricated prose OUTSIDE them is still caught (a whole-answer exemption
+// would be a trivial bypass) — including indented markdown prose such as list
+// items and blockquotes, which are analyzed as prose.
 // The mutation check skips question forms ("Have I deleted anything?"), claims
 // whose object points at in-reply content ("the helper below"), artifact-capable
 // claims whose object does not look like a concrete external entity ("I have
@@ -165,7 +179,12 @@ func HasUngroundedClaim(answer string, grounded []string) bool {
 	}
 	prose := fenceRe.ReplaceAllString(answer, " ")
 	prose = inlineCodeRe.ReplaceAllString(prose, " ")
-	prose = indentedBlockRe.ReplaceAllString(prose, " ")
+	prose = indentedBlockRe.ReplaceAllStringFunc(prose, func(line string) string {
+		if codeSignalRe.MatchString(line) {
+			return " "
+		}
+		return line
+	})
 	corpus := strings.ToLower(strings.Join(grounded, "\n"))
 	if mutationClaimUngrounded(prose, corpus) {
 		return true
