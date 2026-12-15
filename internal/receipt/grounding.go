@@ -22,6 +22,10 @@ var (
 	uuidRe = regexp.MustCompile(`\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b`)
 	// longHexRe matches 16–64 character hex runs (e.g. the 24-hex card IDs
 	// seen in fabrication incidents). Shorter hex-like words are not IDs.
+	// The class includes 0-9, so pure decimal runs also match; a match only
+	// counts as an ID candidate when it carries at least one hex letter
+	// (see hasHexLetter) — order/account/transaction numbers are numbers,
+	// not identifiers.
 	longHexRe = regexp.MustCompile(`\b[0-9a-fA-F]{16,64}\b`)
 	// alnumTokenRe matches candidate shortLink-style tokens: 10–40
 	// alphanumeric characters. Only tokens mixing letters AND digits are
@@ -67,14 +71,25 @@ var (
 	indentedBlockRe = regexp.MustCompile(`(?m)^[ \t]{4,}.*$`)
 	// codeSignalRe matches characters natural-language prose essentially never
 	// carries but code syntax does: assignment/terminators (= ;), blocks
-	// ({}[]), pipes/bitwise (|&), escapes and paths (\), comment/preprocessor
-	// markers (# // ::  ->), decorators/emails (@), and quoted strings (").
+	// ({}[]), pipes/bitwise (|&), and the comment/arrow sequences (// :: ->).
 	// An indented line carrying any of these is code and exempt from prose
 	// analysis; an indented line without them is prose and stays analyzed.
-	// Deliberately excluded: ' (apostrophes in "I've"), < > (blockquote and
-	// HTML markers), : and / (common in prose) — including any of them would
-	// reopen the indented-prose bypass.
-	codeSignalRe = regexp.MustCompile(`[=;{}\[\]|&\\#@"]|//|::|->`)
+	// Deliberately excluded because prose legitimately carries them: '
+	// (apostrophes in "I've"), < > (blockquote and HTML markers), : and /
+	// (common in prose), " (quoted text), # (hashtags and headings), @
+	// (emails and handles), and \ (paths) — treating any of them as a code
+	// signal reopens a bypass where indented fabricated prose hides inside
+	// quotes, tags, or email addresses. Quoted CODE strings (no whitespace
+	// inside, e.g. "693ef...") are still exempt via quotedCodeRe so coding
+	// answers keep their false-positive exemption.
+	codeSignalRe = regexp.MustCompile(`[=;{}\[\]|&]|//|::|->`)
+	// quotedCodeRe matches double-quoted spans whose content carries no
+	// whitespace — code string literals ("693ef2f11a20d0408b3d5159",
+	// "C:\path", identifiers, URLs). Quoted spans WITH whitespace or
+	// apostrophes are prose quotations and must stay analyzable. Applied
+	// only inside the indented-code exemption path, so a quoted hex token in
+	// ordinary prose is still flagged.
+	quotedCodeRe = regexp.MustCompile(`"[A-Za-z0-9_./:@%+~=\\-]*"`)
 	// inReplyRefRe matches references to content inside the answer itself
 	// ("the helper below", "the following snippet"). A mutation claim whose
 	// object points at in-reply content is not an external-mutation claim.
@@ -103,8 +118,14 @@ func UngroundedIDs(answer string, grounded []string) []string {
 		seen[t] = true
 		out = append(out, tok)
 	}
-	for _, re := range []*regexp.Regexp{uuidRe, longHexRe} {
-		for _, m := range re.FindAllString(answer, -1) {
+	for _, m := range uuidRe.FindAllString(answer, -1) {
+		add(m)
+	}
+	for _, m := range longHexRe.FindAllString(answer, -1) {
+		// The hex class includes 0-9, so pure decimal runs also match;
+		// only a run carrying at least one hex letter is an identifier
+		// candidate — order/account/transaction numbers are numbers.
+		if hasHexLetter(m) {
 			add(m)
 		}
 	}
@@ -157,16 +178,30 @@ func UngroundedIDs(answer string, grounded []string) []string {
 	return out
 }
 
+// hasHexLetter reports whether tok contains at least one hexadecimal letter
+// (a-fA-F). A pure decimal run carries no letter and is a number (order,
+// account, or transaction number), not a hex identifier.
+func hasHexLetter(tok string) bool {
+	for _, r := range tok {
+		if (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F') {
+			return true
+		}
+	}
+	return false
+}
+
 // HasUngroundedClaim reports whether answer asserts a concrete external action
 // or identifier with no grounding: either an identifier token absent from the
 // grounded corpus, or a first-person completed-mutation claim that the corpus
 // does not already carry. Code carriers are stripped before analysis — fenced
 // spans, inline single-backtick spans, and indented (4-space) code-block lines
-// THAT CARRY CODE SYNTAX (codeSignalRe): coding answers legitimately contain
-// code in their reply, but the exemption is scoped to the code carriers only,
-// so fabricated prose OUTSIDE them is still caught (a whole-answer exemption
-// would be a trivial bypass) — including indented markdown prose such as list
-// items and blockquotes, which are analyzed as prose.
+// THAT CARRY CODE SYNTAX (codeSignalRe), plus quoted code strings (no
+// whitespace inside the quotes) within remaining indented lines: coding
+// answers legitimately contain code in their reply, but the exemption is
+// scoped to the code carriers only, so fabricated prose OUTSIDE them is still
+// caught (a whole-answer exemption would be a trivial bypass) — including
+// indented markdown prose such as list items, blockquotes, quoted text,
+// hashtags, and email addresses, which are analyzed as prose.
 // The mutation check skips question forms ("Have I deleted anything?"), claims
 // whose object points at in-reply content ("the helper below"), artifact-capable
 // claims whose object does not look like a concrete external entity ("I have
@@ -183,7 +218,9 @@ func HasUngroundedClaim(answer string, grounded []string) bool {
 		if codeSignalRe.MatchString(line) {
 			return " "
 		}
-		return line
+		// Quoted CODE strings (no whitespace inside the quotes) are code,
+		// not prose; quoted prose ("I've sent ...") stays analyzable.
+		return quotedCodeRe.ReplaceAllString(line, " ")
 	})
 	corpus := strings.ToLower(strings.Join(grounded, "\n"))
 	if mutationClaimUngrounded(prose, corpus) {

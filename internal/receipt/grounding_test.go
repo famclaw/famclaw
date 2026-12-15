@@ -66,6 +66,11 @@ func TestUngroundedIDs(t *testing.T) {
 			answer: "The event runs 20261214T103000Z until 20261214T120000Z.",
 			want:   nil,
 		},
+		{
+			name:   "pure decimal runs of 16+ digits are not ID candidates",
+			answer: "Your order number is 1234567890123456789 and the transaction reference was 9876543210987654321.",
+			want:   nil,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -234,6 +239,26 @@ func TestHasUngroundedClaim(t *testing.T) {
 		{
 			name:   "indented code line with quoted string is exempt",
 			answer: "The token is:\n\n    return \"693ef2f11a20d0408b3d5159\"\n",
+			want:   false,
+		},
+		{
+			name:   "indented quoted prose mutation claim is detected",
+			answer: "Quoted claim:\n    \"I've sent the payment to the contractor.\"\n",
+			want:   true,
+		},
+		{
+			name:   "indented email prose with mutation claim is detected",
+			answer: "Contact:\n    Reach me at owner@example.com and I deleted the old card.\n",
+			want:   true,
+		},
+		{
+			name:   "indented hashtag prose with mutation claim is detected",
+			answer: "Tags:\n    #family I've paid the invoice.\n",
+			want:   true,
+		},
+		{
+			name:   "email line without a claim is untouched",
+			answer: "Contact:\n    You can reach me at owner@example.com.\n",
 			want:   false,
 		},
 		{
