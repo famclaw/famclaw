@@ -964,3 +964,103 @@ func TestIsWildcardHost(t *testing.T) {
 		}
 	}
 }
+
+// TestIsPlatformSecretEnvKey pins the two-tier secret policy introduced for
+// per-skill MCP credentials: platform/host secrets (FamClaw's own tokens, bot
+// tokens, LLM/search/GitHub keys) are blocked everywhere — inherited env,
+// server env, and explicitly configured per-skill credentials alike — while
+// service tokens a skill legitimately owns (e.g. TRELLO_TOKEN) are not
+// platform secrets and may pass through to that skill's subprocess.
+func TestIsPlatformSecretEnvKey(t *testing.T) {
+	tests := []struct {
+		name string
+		want bool
+	}{
+		// Platform secrets: blocked even in skills.credentials.
+		{"FAMCLAW_TOKEN", true},
+		{"FAMCLAW_LLM_API_KEY", true},
+		{"FAMCLAW_HMAC_SECRET", true},
+		{"DISCORD_BOT_TOKEN", true},
+		{"TELEGRAM_BOT_TOKEN", true},
+		{"LLM_API_KEY", true},
+		{"OPENAI_API_KEY", true},
+		{"ANTHROPIC_API_KEY", true},
+		{"GEMINI_API_KEY", true},
+		{"WEB_SEARCH_API_KEY", true},
+		{"BRAVE_API_KEY", true},
+		{"GITHUB_TOKEN", true},
+		{"GH_TOKEN", true},
+		{"HMAC_SECRET", true},
+		{"SMTP_PASSWORD", true},
+		{"TWILIO_TOKEN", true},
+		{"TWILIO_AUTH_TOKEN", true},
+		{"VAULT_SALT", true},
+		// The FAMCLAW_ namespace is reserved: unlisted keys fail closed.
+		{"FAMCLAW_SESSION_SECRET", true},
+		{"FAMCLAW_DB_PASSWORD", true},
+		{"FAMCLAW_NOTARY_KEY", true},
+		// Per-skill service tokens: NOT platform secrets. Generic
+		// third-party names are intentionally allowed as per-skill
+		// credentials — blanket suffix rules would strip them (see
+		// docs/SECURITY_MODEL.md, Environment variable handling).
+		{"TRELLO_TOKEN", false},
+		{"NOTION_TOKEN", false},
+		{"TRELLO_API_KEY", false},
+		{"AZURE_OPENAI_API_KEY", false},
+		{"OPENROUTER_API_KEY", false},
+		{"SESSION_SECRET", false},
+		{"DB_PASSWORD", false},
+		{"VAULT_KEY", false},
+		{"PATH", false},
+		{"HOME", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := IsPlatformSecretEnvKey(tt.name); got != tt.want {
+				t.Errorf("IsPlatformSecretEnvKey(%q) = %v, want %v", tt.name, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestIsPlatformSecretEnvKeyCaseInsensitive(t *testing.T) {
+	for _, name := range []string{"discord_bot_token", "FamClaw_Token", "llm_api_key", "github_token", "famclaw_session_secret", "twilio_auth_token"} {
+		if !IsPlatformSecretEnvKey(name) {
+			t.Errorf("IsPlatformSecretEnvKey(%q) = false, want true (case-insensitive)", name)
+		}
+	}
+}
+
+// TestIsBlockedMCPEnvKey_StillStrict guards that the strict inherited-env
+// predicate keeps blocking every *_TOKEN key (including per-skill service
+// tokens) so host environments can never leak via inheritance.
+func TestIsBlockedMCPEnvKey_StillStrict(t *testing.T) {
+	tests := []struct {
+		name string
+		want bool
+	}{
+		{"TRELLO_TOKEN", true},
+		{"NOTION_TOKEN", true},
+		{"DISCORD_BOT_TOKEN", true},
+		{"TELEGRAM_BOT_TOKEN", true},
+		{"FAMCLAW_TOKEN", true},
+		{"FAMCLAW_SESSION_SECRET", true},
+		{"TWILIO_AUTH_TOKEN", true},
+		{"LLM_API_KEY", true},
+		{"GITHUB_TOKEN", true},
+		{"GH_TOKEN", true},
+		{"GEMINI_API_KEY", true},
+		{"WEB_SEARCH_API_KEY", true},
+		{"BRAVE_API_KEY", true},
+		{"PATH", false},
+		{"HOME", false},
+		{"TRELLO_BOARD_ID", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := IsBlockedMCPEnvKey(tt.name); got != tt.want {
+				t.Errorf("IsBlockedMCPEnvKey(%q) = %v, want %v", tt.name, got, tt.want)
+			}
+		})
+	}
+}

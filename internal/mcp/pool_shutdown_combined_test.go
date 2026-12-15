@@ -26,7 +26,9 @@ import (
 // TestMCPBlockedStdioHelper speaks just enough MCP to reach tools/list, then
 // deliberately stops reading stdin so a large tool request fills its pipe.
 func TestMCPBlockedStdioHelper(t *testing.T) {
-	if os.Getenv("FAMCLAW_MCP_BLOCK_HELPER") != "1" {
+	// Harness vars must NOT use the FAMCLAW_ prefix: that namespace is reserved
+	// for platform secrets and is fail-closed-blocked from MCP child envs.
+	if os.Getenv("MCP_TEST_BLOCK_HELPER") != "1" {
 		return
 	}
 	reader := bufio.NewReader(os.Stdin)
@@ -54,7 +56,7 @@ func TestMCPBlockedStdioHelper(t *testing.T) {
 			if _, err := reader.Read(buf); err != nil {
 				os.Exit(3)
 			}
-			if err := os.WriteFile(os.Getenv("FAMCLAW_MCP_READY_FILE"), []byte("ready"), 0600); err != nil {
+			if err := os.WriteFile(os.Getenv("MCP_TEST_READY_FILE"), []byte("ready"), 0600); err != nil {
 				os.Exit(4)
 			}
 			time.Sleep(10 * time.Second)
@@ -65,7 +67,7 @@ func TestMCPBlockedStdioHelper(t *testing.T) {
 
 func TestPoolStopAllInterruptsBlockedStdio(t *testing.T) {
 	ready := filepath.Join(t.TempDir(), "ready")
-	cfg := config.MCPServerConfig{Transport: "stdio", Command: os.Args[0], Args: []string{"-test.run=^TestMCPBlockedStdioHelper$"}, Env: map[string]string{"FAMCLAW_MCP_BLOCK_HELPER": "1", "FAMCLAW_MCP_READY_FILE": ready}}
+	cfg := config.MCPServerConfig{Transport: "stdio", Command: os.Args[0], Args: []string{"-test.run=^TestMCPBlockedStdioHelper$"}, Env: map[string]string{"MCP_TEST_BLOCK_HELPER": "1", "MCP_TEST_READY_FILE": ready}}
 	p := NewPool("", false, false)
 	p.RegisterFromConfig(map[string]config.MCPServerConfig{"stall": cfg}, nil)
 	if err := p.StartAll(context.Background()); err != nil {

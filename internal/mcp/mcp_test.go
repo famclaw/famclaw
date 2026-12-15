@@ -532,6 +532,11 @@ func TestStdioEnvIsolation(t *testing.T) {
 		credentials[key] = value
 	}
 	for key, value := range c.cfg.Env {
+		// Mirror Client.start: server-declared env keys are strictly
+		// filtered, so blocked names (FOO_TOKEN) never reach the child.
+		if envKeyBlocked(key) {
+			continue
+		}
 		credentials[key] = value
 	}
 	allowlist := buildAllowlist(credentials)

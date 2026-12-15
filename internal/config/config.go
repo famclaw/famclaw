@@ -595,21 +595,81 @@ func validateStdioCommand(name string, cfg MCPServerConfig) error {
 	return nil
 }
 
-var blockedMCPEnvKeys = map[string]struct{}{
+// platformSecretEnvKeys are the exact names of FamClaw/platform host secrets.
+// They must NEVER be forwarded to any MCP subprocess — not via inherited
+// environment, not via a server's declared env, and not even when they are
+// explicitly (mis)configured under skills.credentials.<server>.
+var platformSecretEnvKeys = map[string]struct{}{
 	"FAMCLAW_LLM_API_KEY": {}, "FAMCLAW_HMAC_SECRET": {},
 	"FAMCLAW_PARENT_PIN": {}, "FAMCLAW_SMTP_PASSWORD": {},
 	"FAMCLAW_TWILIO_TOKEN": {}, "FAMCLAW_VAULT_SALT": {},
-	"DISCORD_TOKEN": {}, "TELEGRAM_TOKEN": {}, "WHATSAPP_TOKEN": {},
+	"FAMCLAW_TOKEN": {},
+	"DISCORD_TOKEN": {}, "DISCORD_BOT_TOKEN": {},
+	"TELEGRAM_TOKEN": {}, "TELEGRAM_BOT_TOKEN": {},
+	"WHATSAPP_TOKEN": {}, "WHATSAPP_BOT_TOKEN": {},
 	"HMAC_SECRET": {}, "LLM_API_KEY": {}, "OPENAI_API_KEY": {},
-	"ANTHROPIC_API_KEY": {}, "SENDGRID_API_KEY": {}, "SMTP_PASSWORD": {},
-	"TWILIO_TOKEN": {}, "VAULT_SALT": {},
+	"ANTHROPIC_API_KEY": {}, "GEMINI_API_KEY": {},
+	"SENDGRID_API_KEY": {}, "SMTP_PASSWORD": {},
+	"TWILIO_TOKEN": {}, "TWILIO_AUTH_TOKEN": {}, "VAULT_SALT": {},
+	"WEB_SEARCH_API_KEY": {}, "BRAVE_API_KEY": {},
+	"GITHUB_TOKEN": {}, "GH_TOKEN": {},
+}
+
+// IsPlatformSecretEnvKey reports whether name is a FamClaw/platform secret
+// that must never be forwarded to an MCP subprocess, even when it is
+// explicitly configured as a per-skill credential. Matching is
+// case-insensitive. Per-skill service tokens owned by an external service
+// (e.g. TRELLO_TOKEN, NOTION_TOKEN) are NOT platform secrets: when an
+// operator configures them under skills.credentials.<server>, they are that
+// skill's own credential and pass through to its subprocess.
+//
+// Blocked-by-construction rules (fail closed):
+//   - the exact names in platformSecretEnvKeys above;
+//   - any FAMCLAW_* name (the namespace is reserved for platform secrets, so
+//     a newly added platform secret is blocked before anyone edits the map);
+//   - any *_BOT_TOKEN name.
+//
+// Intentionally allowed: every other name. Names not matching the rules above
+// are treated as the skill's OWN third-party credentials when an operator
+// lists them under skills.credentials.<server> (e.g. TRELLO_API_KEY,
+// AZURE_OPENAI_API_KEY, OPENROUTER_API_KEY, SESSION_SECRET) and pass through
+// to that skill's subprocess. This is deliberate: blanket suffix rules
+// (_API_KEY/_SECRET/_PASSWORD/_SALT) would strip legitimate per-skill keys —
+// the same failure class as the 2026-12-10 TRELLO_TOKEN incident this
+// two-tier policy fixes. Governance: when FamClaw adopts a new host secret,
+// add its exact name to platformSecretEnvKeys or name it under FAMCLAW_*
+// (blocked automatically); never rely on suffix matching at this gate. The
+// strict inherited-env predicate IsBlockedMCPEnvKey remains broader.
+func IsPlatformSecretEnvKey(name string) bool {
+	upper := strings.ToUpper(name)
+	if _, ok := platformSecretEnvKeys[upper]; ok {
+		return true
+	}
+	// The FAMCLAW_ namespace is reserved for platform secrets: any key with
+	// this prefix fails closed, so a newly added platform secret never
+	// silently reaches an MCP child before it is listed in the map above.
+	if strings.HasPrefix(upper, "FAMCLAW_") {
+		return true
+	}
+	// Any *_BOT_TOKEN name is a platform secret by construction, even if it
+	// is not in the exact-match map above.
+	return strings.HasSuffix(upper, "_BOT_TOKEN")
 }
 
 // IsBlockedMCPEnvKey reports whether name is sensitive and must not be
-// forwarded to an MCP server. Matching is case-insensitive.
+// forwarded to an MCP server via inheritance or server-declared env. It is
+// strictly broader than IsPlatformSecretEnvKey: every *_TOKEN key is blocked
+// here so host environment secrets can never leak into an MCP child.
+// Explicit per-skill credentials use IsPlatformSecretEnvKey instead.
+// Matching is case-insensitive.
 func IsBlockedMCPEnvKey(name string) bool {
 	upper := strings.ToUpper(name)
-	if _, ok := blockedMCPEnvKeys[upper]; ok {
+	if _, ok := platformSecretEnvKeys[upper]; ok {
+		return true
+	}
+	// Reserved platform namespace, same fail-closed rule as
+	// IsPlatformSecretEnvKey; keeps this predicate strictly broader.
+	if strings.HasPrefix(upper, "FAMCLAW_") {
 		return true
 	}
 	return strings.HasSuffix(upper, "_BOT_TOKEN") || strings.HasSuffix(upper, "_TOKEN")
