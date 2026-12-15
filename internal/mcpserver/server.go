@@ -21,21 +21,14 @@ func New(policy *PolicyConfig, version string) *server.MCPServer {
 // manager. The emulator.* tools are only registered when policy.Tools
 // enables "emulator" (default off, same convention as shell).
 func NewWithEmulatorManager(policy *PolicyConfig, version string, adb *ADBExecutor, emu EmulatorAPI) *server.MCPServer {
-	srv := server.NewMCPServer("android-control", version,
-		server.WithInstructions(
-			"Control an Android device via ADB. "+
-				"Every mutating tool refuses unless the screen is on and unlocked. "+
-				"The butler never enters credentials, one-time codes, or passcodes. "+
-				"If the screen shows a login, sign-up, 2FA, or paywall, stop and report it.",
-		),
-	)
-	addTools(srv, policy, adb, emu)
-	return srv
+	return NewWithExecutor(policy, version, adb, emu)
 }
 
 // NewWithExecutor builds the server with an injected executor so tests can
-// back it with a fake adb runner (design §6.1 fake-adb seam).
-func NewWithExecutor(policy *PolicyConfig, version string, adb *ADBExecutor) *server.MCPServer {
+// back it with a fake adb runner (design §6.1 fake-adb seam). The optional
+// emu argument wires the emulator lifecycle manager for the emulator.* tool
+// surface (registered only when policy enables it).
+func NewWithExecutor(policy *PolicyConfig, version string, adb *ADBExecutor, emu ...EmulatorAPI) *server.MCPServer {
 	srv := server.NewMCPServer("android-control", version,
 		server.WithInstructions(
 			"Control an Android device via ADB. "+
@@ -44,8 +37,15 @@ func NewWithExecutor(policy *PolicyConfig, version string, adb *ADBExecutor) *se
 				"If the screen shows a login, sign-up, 2FA, or paywall, stop and report it.",
 		),
 	)
-	addTools(srv, policy, adb, nil)
+	addTools(srv, policy, adb, firstOrNil(emu))
 	return srv
+}
+
+func firstOrNil(emu []EmulatorAPI) EmulatorAPI {
+	if len(emu) == 0 {
+		return nil
+	}
+	return emu[0]
 }
 
 // addTools registers all v1 tool handlers on the server.
