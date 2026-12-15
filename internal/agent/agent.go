@@ -785,8 +785,18 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 	// (reprompted) — but the disclosure still applies to that retry's new
 	// answer, so a fabrication surviving Fix 3 is disclosed instead of
 	// shipping with neither re-prompt nor note.
-	corpus := groundedCorpus(history, userMessage, turn, a.injectedGrounding(ctx)...)
-	if shouldUngroundedClaimRetry(turn, corpus) {
+	// The corpus is assembled LAZILY: only turns that actually reach the
+	// grounding check pay for reading the stored-fact snapshots, and the
+	// memoized builder guarantees at most one assembly even when both the
+	// retry predicate and the disclosure below consume it.
+	var corpus []string
+	grounded := func() []string {
+		if corpus == nil {
+			corpus = groundedCorpus(history, userMessage, turn, a.injectedGrounding(ctx)...)
+		}
+		return corpus
+	}
+	if shouldUngroundedClaimRetry(turn, grounded) {
 		if !reprompted {
 			prevOutput, prevTokens := turn.Output, bufferedTokens
 			turn.Messages = append(turn.Messages, agentcore.Message{Role: "system", Content: ungroundedActionDirective})
@@ -817,7 +827,7 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 		// false disclosure. A single corpus is safe here: tool receipts can
 		// only exist alongside recorded tool calls, which this condition
 		// already excludes.
-		if len(turn.ToolCalls) == 0 && receipt.HasUngroundedClaim(turn.Output, corpus) {
+		if len(turn.ToolCalls) == 0 && receipt.HasUngroundedClaim(turn.Output, grounded()) {
 			turn.Output = receipt.UnverifiedResultNote + "\n\n" + turn.Output
 		}
 	}

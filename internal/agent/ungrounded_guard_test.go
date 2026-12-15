@@ -105,8 +105,76 @@ func TestShouldUngroundedClaimRetry(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			turn := &agentcore.Turn{Tools: tc.tools, ToolCalls: tc.toolCalls, Output: tc.output}
-			if got := shouldUngroundedClaimRetry(turn, tc.corpus); got != tc.want {
+			if got := shouldUngroundedClaimRetry(turn, func() []string { return tc.corpus }); got != tc.want {
 				t.Errorf("shouldUngroundedClaimRetry = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestShouldUngroundedClaimRetryLaziness pins that the grounded corpus is
+// assembled ONLY once the cheap structural conditions hold (tools offered this
+// turn AND zero recorded tool calls). Building the corpus reads the stored-fact
+// snapshots (family state, user memories) from the DB, so a turn that already
+// recorded tool calls — or a turn with no offered tools — must never pay that
+// cost. The corpus builder is therefore invoked at most once per turn.
+func TestShouldUngroundedClaimRetryLaziness(t *testing.T) {
+	cases := []struct {
+		name      string
+		tools     []agentcore.Tool
+		toolCalls []agentcore.ToolResult
+		output    string
+		corpus    []string
+		want      bool
+		wantBuild int
+	}{
+		{
+			name:      "recorded tool call skips the corpus build",
+			tools:     []agentcore.Tool{{Name: "mcp__records__lookup"}},
+			toolCalls: []agentcore.ToolResult{{ToolName: "mcp__records__lookup"}},
+			output:    "Your card ID is " + fabricatedID + ".",
+			corpus:    []string{"Delete the old card."},
+			want:      false,
+			wantBuild: 0,
+		},
+		{
+			name:      "no tools offered skips the corpus build",
+			tools:     nil,
+			output:    "Your card ID is " + fabricatedID + ".",
+			corpus:    []string{"Delete the old card."},
+			want:      false,
+			wantBuild: 0,
+		},
+		{
+			name:      "zero tool calls with ungrounded output builds once and fires",
+			tools:     []agentcore.Tool{{Name: "mcp__records__lookup"}},
+			output:    "Your card ID is " + fabricatedID + ".",
+			corpus:    []string{"Delete the old card."},
+			want:      true,
+			wantBuild: 1,
+		},
+		{
+			name:      "zero tool calls with grounded output builds once and stays silent",
+			tools:     []agentcore.Tool{{Name: "mcp__records__lookup"}},
+			output:    "Card " + fabricatedID + " is the one you asked about.",
+			corpus:    []string{"card " + fabricatedID + " expires friday"},
+			want:      false,
+			wantBuild: 1,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			turn := &agentcore.Turn{Tools: tc.tools, ToolCalls: tc.toolCalls, Output: tc.output}
+			builds := 0
+			grounded := func() []string {
+				builds++
+				return tc.corpus
+			}
+			if got := shouldUngroundedClaimRetry(turn, grounded); got != tc.want {
+				t.Errorf("shouldUngroundedClaimRetry = %v, want %v", got, tc.want)
+			}
+			if builds != tc.wantBuild {
+				t.Errorf("corpus builds = %d, want %d", builds, tc.wantBuild)
 			}
 		})
 	}

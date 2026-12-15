@@ -68,8 +68,13 @@ func groundedCorpus(history []*store.Message, userMessage string, turn *agentcor
 // After ANY recorded tool attempt the normal receipt-based provenance gate
 // governs, so this guard never adds a second pipeline run on top of a turn
 // that already executed tools.
-func shouldUngroundedClaimRetry(turn *agentcore.Turn, grounded []string) bool {
+//
+// grounded is invoked lazily: the cheap structural conditions short-circuit
+// first, so turns that recorded tool calls (or offer no tools at all) never
+// pay the cost of assembling the corpus (reading stored-fact snapshots from
+// the DB). Callers pass a memoized builder so at most one assembly happens.
+func shouldUngroundedClaimRetry(turn *agentcore.Turn, grounded func() []string) bool {
 	return hasAnyToolOffered(turn) &&
 		len(turn.ToolCalls) == 0 &&
-		receipt.HasUngroundedClaim(turn.Output, grounded)
+		receipt.HasUngroundedClaim(turn.Output, grounded())
 }
