@@ -114,10 +114,12 @@ func TestShouldUngroundedClaimRetry(t *testing.T) {
 
 // TestShouldUngroundedClaimRetryLaziness pins that the grounded corpus is
 // assembled ONLY once the cheap structural conditions hold (tools offered this
-// turn AND zero recorded tool calls). Building the corpus reads the stored-fact
-// snapshots (family state, user memories) from the DB, so a turn that already
-// recorded tool calls — or a turn with no offered tools — must never pay that
-// cost. The corpus builder is therefore invoked at most once per turn.
+// turn AND zero recorded tool calls) AND the output actually asserts a
+// mutation candidate. Building the corpus reads the stored-fact snapshots
+// (family state, user memories) from the DB, so a turn that already recorded
+// tool calls — a turn with no offered tools — or an ordinary chat answer with
+// no mutation claims or identifiers must never pay that cost. The corpus
+// builder is therefore invoked at most once per turn.
 func TestShouldUngroundedClaimRetryLaziness(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -160,6 +162,22 @@ func TestShouldUngroundedClaimRetryLaziness(t *testing.T) {
 			corpus:    []string{"card " + fabricatedID + " expires friday"},
 			want:      false,
 			wantBuild: 1,
+		},
+		{
+			name:      "chat answer with no mutation candidates never builds the corpus",
+			tools:     []agentcore.Tool{{Name: "mcp__records__lookup"}},
+			output:    "2+2 is 4, and Paris is the capital of France.",
+			corpus:    []string{"Delete the old card."},
+			want:      false,
+			wantBuild: 0,
+		},
+		{
+			name:      "empty output skips the corpus build",
+			tools:     []agentcore.Tool{{Name: "mcp__records__lookup"}},
+			output:    "",
+			corpus:    []string{"Delete the old card."},
+			want:      false,
+			wantBuild: 0,
 		},
 	}
 	for _, tc := range cases {

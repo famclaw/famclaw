@@ -69,12 +69,22 @@ func groundedCorpus(history []*store.Message, userMessage string, turn *agentcor
 // governs, so this guard never adds a second pipeline run on top of a turn
 // that already executed tools.
 //
-// grounded is invoked lazily: the cheap structural conditions short-circuit
-// first, so turns that recorded tool calls (or offer no tools at all) never
-// pay the cost of assembling the corpus (reading stored-fact snapshots from
-// the DB). Callers pass a memoized builder so at most one assembly happens.
+// The corpus is assembled in two stages so ordinary chat turns pay nothing:
+// a cheap candidate scan over the output alone (empty corpus) first rejects
+// answers that assert no external action or identifier at all; only when a
+// candidate exists does grounded() run, which reads the stored-fact snapshots
+// (family state, user memories) from the DB. Callers pass a memoized builder
+// so at most one assembly happens even when both this predicate and the
+// disclosure consume the corpus.
 func shouldUngroundedClaimRetry(turn *agentcore.Turn, grounded func() []string) bool {
-	return hasAnyToolOffered(turn) &&
-		len(turn.ToolCalls) == 0 &&
-		receipt.HasUngroundedClaim(turn.Output, grounded())
+	if !hasAnyToolOffered(turn) || len(turn.ToolCalls) > 0 {
+		return false
+	}
+	// Candidate scan against an empty corpus: an answer with no mutation
+	// claims or identifiers is vacuously grounded and must never trigger
+	// the stored-fact snapshot reads, whatever the turn's tool posture.
+	if !receipt.HasUngroundedClaim(turn.Output, nil) {
+		return false
+	}
+	return receipt.HasUngroundedClaim(turn.Output, grounded())
 }

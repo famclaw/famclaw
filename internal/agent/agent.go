@@ -785,10 +785,10 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 	// (reprompted) — but the disclosure still applies to that retry's new
 	// answer, so a fabrication surviving Fix 3 is disclosed instead of
 	// shipping with neither re-prompt nor note.
-	// The corpus is assembled LAZILY: only turns that actually reach the
-	// grounding check pay for reading the stored-fact snapshots, and the
-	// memoized builder guarantees at most one assembly even when both the
-	// retry predicate and the disclosure below consume it.
+	// The corpus is assembled LAZILY: only turns whose output actually
+	// asserts a mutation candidate pay for reading the stored-fact
+	// snapshots, and the memoized builder guarantees at most one assembly
+	// even when both the retry predicate and the disclosure below consume it.
 	var corpus []string
 	grounded := func() []string {
 		if corpus == nil {
