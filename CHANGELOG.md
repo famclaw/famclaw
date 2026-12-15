@@ -19,6 +19,23 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 - **Butler gate slice 3 acceptance tests (architecture-gate proof).** Two new real `Agent.Chat` tests pin the gate end to end: `TestButlerGate_RenamedMCPPreservesBehavior_RealChat` proves a renamed external MCP tool with unchanged schema/results preserves behavior and that the per-turn manifest advertises the current pool-reported name (never the pre-rename name), with identical behavior for a calendar-domain fixture and an opaque fixture; `TestButlerGate_RecoverySemantics_RealChat` proves the one-time reconsideration does not force a different data source, does not replay an attempted action (success, error, or uncertain mutation), and does not discard execution outcomes. Both fail under the rejected PR438 approach (calendar-domain keying / automatic second pipeline) and pass on the generic fix; no English intents or provider semantics are encoded in core. (#462)
 - **Failed-tool answer-reliability regression (Dec 8 incident shape).** Table-driven real `Agent.Chat` and tool-loop tests pin the attempted-but-failed shape: a read-only opaque MCP tool that failed (or left an uncertain outcome) must deliver a definitive result-bearing answer only with the per-tool outcome warning and the unverified disclosure — never bare — with no replay and no automatic second pipeline run; a successful tool still delivers its answer unchanged; and renaming the opaque tool (unchanged schema/results) preserves identical gate behavior. No calendar, provider, or domain semantics live in core.
 
+## [0.17.0] - 2026-12-15
+
+### Added
+- **MCP boot-time responsiveness probing (#465, #467):** Probes configured MCP servers at startup within the integration boundary so dead or slow servers surface early.
+- **Recurring RRULE reminders (#474):** Full RRULE recurrence engine, tick integration, tool + web API, and honest ledger tracking.
+- **Self-diagnostics (#478, #480, #481):** In-chat self-diagnostics covering MCP call tracing, tool health, redacted log capture, and sanitized server/tool reporting.
+- **Cross-turn repeat guard (#487):** Detects and blocks stale duplicate assistant re-emissions across turns.
+
+### Fixed
+- **0-tool-call fabricated confirmation guard (#488):** Blocks ungrounded mutation confirmations when zero tool calls ran, with bounded re-prompting, honest disclosure, and lazy prompt-snapshot building.
+- **Per-skill MCP credential forwarding (#486):** Passes explicitly configured `skills.credentials.<server>` tokens to stdio MCP children while keeping inherited host secrets blocked.
+- **Provenance & receipt hardening (#482, #483):** Binds outbound provenance gates to returned tool evidence, fails closed on unreadable replay state, and stops persisting raw mutation arguments.
+- **MCP, provider & web fixes (#468, #469, #470, #471, #472, #473, #475, #479, #484):** Preserved MCP tool routes across config reload, reflected runtime skill mutations in prompt inventory, fixed Discord markdown attachment sandboxing, stabilized web conversation IDs across WS reconnects, hardened `update.sh` BSD `sha256sum` + system LaunchDaemon support, and surfaced typed provider/MCP discovery failures.
+
+### Dependencies
+- Bumped Go minor/patch dependencies (#485).
+
 ## v0.16.0 — 2026-12-05
 
 ### Added
