@@ -1,0 +1,215 @@
+package agent
+
+import (
+	"strings"
+	"unicode/utf8"
+
+	"github.com/famclaw/famclaw/internal/agentcore"
+	"github.com/famclaw/famclaw/internal/receipt"
+	"github.com/famclaw/famclaw/internal/store"
+)
+
+// Cross-turn repeat guard (Slice A). The Dec-12 incident showed the model
+// re-emitting a stale assistant answer verbatim across DIFFERENT user
+// messages with zero tool attempts — identical output pairs anchoring
+// themselves into the conversation history. This guard fires when the output
+// about to be delivered duplicates an assistant message already in the
+// conversation window AND no tool actually succeeded this turn: Chat
+// re-prompts ONCE with a pinned directive; a second duplicate is replaced by
+// an honest stuck message so the duplicate is never delivered or saved,
+// breaking the anchoring chain.
+//
+// Provider-neutral by construction: detection is string-structural and the
+// grounding exemption keys on recorded success receipts, never tool names —
+// MCP tool renames are invariant.
+//
+// Accepted degradation: string-structural detection cannot tell a stale
+// re-emission from a user-requested verbatim repetition ("repeat what you
+// just said"). Exempting repetition requests would require language-
+// dependent intent classification of user messages, which contradicts the
+// language-neutral design above, so the degradation is accepted: such turns
+// get the directive re-prompt, and only a VERBATIM second repetition is
+// replaced. Rephrasing satisfies a repetition request without tripping the
+// guard, and a tool-backed re-verification grounds the turn.
+
+// repeatGuardDirective is the pinned system directive appended to the turn
+// on the single bounded re-prompt. Double-append is guarded in Chat.
+const repeatGuardDirective = "Your previous output repeated an earlier answer verbatim without new verification this turn. Do not repeat it. Re-verify using the tools actually offered this turn; if none can verify, say so plainly."
+
+// repeatStuckMessage replaces a SECOND duplicate. It is honest, in the
+// assistant voice, and never contains the duplicate text itself.
+const repeatStuckMessage = "I caught myself repeating an earlier answer without re-verifying it — I can't confirm the current state right now. Ask me to re-check, or verify manually."
+
+// repeatToolSucceededStuckMessage replaces a SECOND duplicate on a turn where
+// a tool DID run and succeed but returned no verifiable evidence (empty or
+// whitespace-only result). It must acknowledge that a tool ran — claiming
+// "no verification happened" would be inaccurate, and treating the empty
+// evidence as grounding would contradict the receipt semantics (main's
+// provenance gate deliberately records empty evidence as no evidence).
+const repeatToolSucceededStuckMessage = "A tool ran for me this turn, but it returned no verifiable result — and I caught myself repeating an earlier answer instead of re-checking. I can't confirm the current state right now. Ask me to re-check, or verify manually."
+
+// repeatToolBlockedStuckMessage replaces a duplicate on a turn where the tool
+// interaction never executed — denied, awaiting approval (pending), or
+// skipped. It must say so plainly instead of implying the model merely chose
+// to repeat itself: the action was blocked, and re-checking requires
+// resolving the block first (answer-reliability: never hide the real reason).
+const repeatToolBlockedStuckMessage = "The action I needed for this turn was blocked — denied, skipped, or awaiting approval — so I can't confirm the current state right now, and I won't repeat an earlier answer in place of verifying it. Ask me to re-check once the action is unblocked, or verify manually."
+
+// minRepeatGuardDuplicateRunes is the minimum normalized length (in runes) an
+// output must have to count as a stale re-emission. Short boilerplate replies
+// ("Yes, it's on your calendar.", "Sure — done.", "You're welcome.") can be
+// legitimately identical when the user repeats a question and the correct
+// answer is short; flagging those would degrade a correct answer into the
+// stuck message. The incident shape re-emitted a ~200-rune verification
+// paragraph, far above this floor.
+const minRepeatGuardDuplicateRunes = 100
+
+// normalizeForRepeatCompare canonicalizes text for duplicate comparison:
+// case-fold and collapse all whitespace runs. Unicode-safe via
+// strings.Fields (splits on unicode.IsSpace).
+func normalizeForRepeatCompare(s string) string {
+	return strings.Join(strings.Fields(strings.ToLower(s)), " ")
+}
+
+// outputDuplicatesAssistantHistory reports whether output duplicates an
+// assistant message in the conversation window under
+// normalizeForRepeatCompare. Only assistant-role messages count: a user
+// repeating their own question is not the model anchoring. Empty output never
+// counts as a duplicate — the empty-response guard owns that case — and
+// output shorter than minRepeatGuardDuplicateRunes is treated as legitimate
+// short-answer repetition, never as the stale re-emission shape.
+func outputDuplicatesAssistantHistory(history []*store.Message, output string) bool {
+	norm := normalizeForRepeatCompare(output)
+	if utf8.RuneCountInString(norm) < minRepeatGuardDuplicateRunes {
+		return false
+	}
+	for _, m := range history {
+		if m == nil || m.Role != "assistant" {
+			continue
+		}
+		if normalizeForRepeatCompare(m.Content) == norm {
+			return true
+		}
+	}
+	return false
+}
+
+// stripProvenanceNote removes the outbound provenance disclosure agentcore
+// prepends to an asserted answer when no tool returned evidence this turn
+// (receipt.UnverifiedResultNote), so duplicate detection compares the model's
+// answer, not the wrapper: a second duplicate wrapped in the honest
+// unverified-result note is still a duplicate, and the never-delivered-or-
+// saved contract has to see through it. The note is stripped ONLY from its
+// wrapper position — leading the output, or starting the second paragraph
+// behind agentcore's single-paragraph per-tool outcome warning (joined with
+// spaces, so the warning never contains the separator itself) — never from
+// anywhere else. Any other echo of the note stays part of the compared
+// text, so a mid-sentence quotation cannot truncate the comparison into an
+// unrelated history message. The one structural exception is an echo shaped
+// exactly like the wrapper (a single paragraph, then the note), which is
+// indistinguishable from the real wrapper; stripping it is still safe
+// because the tail must still exactly match history to fire the guard, and
+// the wrapper shape is exactly what must be stripped for a real duplicate
+// under it to be caught.
+func stripProvenanceNote(output string) string {
+	const sep = "\n\n"
+	prefix := receipt.UnverifiedResultNote + sep
+	if strings.HasPrefix(output, prefix) {
+		return strings.TrimPrefix(output, prefix)
+	}
+	if i := strings.Index(output, prefix); i > 0 {
+		if head := output[:i]; strings.HasSuffix(head, sep) && !strings.Contains(head[:len(head)-len(sep)], "\n\n") {
+			return output[i+len(prefix):]
+		}
+	}
+	return output
+}
+
+// turnHasGroundedSuccess reports whether any tool call this turn recorded a
+// real grounding receipt: succeeded (attempted + success outcome) AND returned
+// non-empty evidence to the model (receipt.ClaimLedger semantics). Grounded
+// turns are exempt: the answer IS backed by fresh verifiable results, so
+// repeating grounded content is legitimate. Receipts, not text, decide.
+func turnHasGroundedSuccess(turn *agentcore.Turn) bool {
+	if turn == nil {
+		return false
+	}
+	led := receipt.NewClaimLedger()
+	for i := range turn.ToolCalls {
+		tr := &turn.ToolCalls[i]
+		led.Record(tr.Disposition == agentcore.DispositionAttempted && tr.Outcome == agentcore.OutcomeSuccess, tr.Evidence)
+	}
+	return led.AnySuccess()
+}
+
+// shouldRepeatGuard is the guard predicate: the output duplicates an earlier
+// assistant answer in the window and this turn recorded no tool success. Both
+// the first-offense check in Chat and the second-offense check after the
+// bounded re-prompt run on this single predicate, so the provenance wrapper
+// never disguises a duplicate at either stage: stripProvenanceNote is applied
+// here (not at the call sites), keeping the two checks symmetric.
+func (a *Agent) shouldRepeatGuard(history []*store.Message, turn *agentcore.Turn) bool {
+	return turn != nil && outputDuplicatesAssistantHistory(history, stripProvenanceNote(turn.Output)) && !turnHasGroundedSuccess(turn)
+}
+
+// repeatGuardStuckMessageFor picks the accurate stuck message for a turn the
+// repeat guard is suppressing. The message must reflect what actually
+// happened: a tool that ran without verifiable evidence gets a message
+// acknowledging that; a tool that never executed (denied, pending approval,
+// skipped) gets a message naming the block rather than implying the model
+// simply repeated itself; otherwise the plain stuck message.
+func repeatGuardStuckMessageFor(turn *agentcore.Turn) string {
+	if turnHasToolSuccess(turn) {
+		return repeatToolSucceededStuckMessage
+	}
+	if turnHasBlockedToolCall(turn) {
+		return repeatToolBlockedStuckMessage
+	}
+	return repeatStuckMessage
+}
+
+// turnHasBlockedToolCall reports whether any tool call this turn was blocked
+// BEFORE executing — denied, awaiting approval (pending), or skipped. On such
+// turns the stuck message must name the block instead of implying the model
+// chose to repeat an earlier answer.
+func turnHasBlockedToolCall(turn *agentcore.Turn) bool {
+	if turn == nil {
+		return false
+	}
+	for i := range turn.ToolCalls {
+		tr := &turn.ToolCalls[i]
+		switch tr.Disposition {
+		case agentcore.DispositionDenied, agentcore.DispositionPending, agentcore.DispositionSkipped:
+			return true
+		}
+	}
+	return false
+}
+
+// turnHasToolSuccess reports whether any tool call this turn recorded an
+// attempted success — regardless of whether it returned evidence. Used to
+// pick an accurate stuck message: a tool DID run on such turns, so the
+// message must not imply that nothing was verified.
+func turnHasToolSuccess(turn *agentcore.Turn) bool {
+	if turn == nil {
+		return false
+	}
+	for i := range turn.ToolCalls {
+		tr := &turn.ToolCalls[i]
+		if tr.Disposition == agentcore.DispositionAttempted && tr.Outcome == agentcore.OutcomeSuccess {
+			return true
+		}
+	}
+	return false
+}
+
+// turnHasRecordedToolAttempt reports whether ANY tool interaction was
+// recorded this turn (attempted, failed, uncertain, denied, skipped, or
+// pending — not just successes). When the repeat guard fires on such a turn,
+// Chat must NOT re-run the pipeline: a second tool stage could re-execute a
+// mutating call whose first outcome was uncertain or partially applied. The
+// stuck message is delivered instead. Pure-conversation turns (no tool
+// interaction at all) are the only ones eligible for the bounded re-prompt.
+func turnHasRecordedToolAttempt(turn *agentcore.Turn) bool {
+	return turn != nil && len(turn.ToolCalls) > 0
+}

@@ -631,7 +631,14 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 	// does not fire, so the recorded execution outcome is preserved. This
 	// backstop also covers the very first turn, where there is no prior
 	// "try again" intent to trigger Fix 1.
+	// The reconsideration contract is exactly one automatic re-prompt per
+	// turn. Both guards below can fire on the same output (an incident
+	// fixture that both claims inability and duplicates a prior answer);
+	// this flag records that the fresh-search guard already spent the turn's
+	// budget so the repeat guard never triggers a second pipeline run.
+	retried := false
 	if a.shouldFreshSearchRetry(turn) {
+		retried = true
 		prevOutput, prevTokens := turn.Output, bufferedTokens
 		// Guard against a double-append: when Fix 1 (retry-intent, above)
 		// already injected the fresh-search directive this turn, it is the
@@ -664,6 +671,85 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 			// blocked retry supersedes the earlier answer).
 			log.Printf("[agent][%s] fresh-search retry pipeline error: %v (keeping first-attempt output)", a.user.Name, err2)
 			turn.Output, bufferedTokens = prevOutput, prevTokens
+		}
+	}
+
+	// Slice A — cross-turn repeat guard. If the output about to be delivered
+	// duplicates an assistant answer already in the conversation window AND
+	// no tool succeeded this turn, re-prompt ONCE with a pinned directive; a
+	// second duplicate is replaced by an honest stuck message so the
+	// duplicate is never delivered or saved (breaking the identical-pairs
+	// anchoring chain from the Dec-12 incident). Grounded turns (a real
+	// tool_ok this turn) are exempt — receipts, not text, decide. Placed
+	// AFTER the fresh-search guard so it inspects the output that is actually
+	// about to be delivered. Detection is string-structural and the exemption
+	// is receipt-based: no tool names, no provider semantics, so MCP tool
+	// renames are invariant.
+	if a.shouldRepeatGuard(history, turn) {
+		// The first attempt's duplicate must not be emitted: drop its
+		// buffered tokens so only the second attempt's output (or the stuck
+		// message) reaches the gateway via the drain block below.
+		bufferedTokens = nil
+		if retried {
+			// The fresh-search guard above already spent this turn's single
+			// automatic re-prompt. Re-running the pipeline again would be a
+			// second reconsideration in one turn (contradicting the
+			// exactly-once contract and doubling LLM cost on the worst-case
+			// path), so replace the duplicate with the accurate stuck
+			// message instead of re-prompting.
+			log.Printf("[agent][%s] repeat guard: re-prompt budget already spent this turn (fresh-search retry ran) — delivering stuck message instead of a second re-prompt", a.user.Name)
+			turn.Output = repeatGuardStuckMessageFor(turn)
+		} else if turnHasRecordedToolAttempt(turn) {
+			// Defense in depth: a tool interaction is already recorded this
+			// turn (failed, uncertain, denied, skipped, pending, or success
+			// without evidence). Re-running the pipeline could re-execute a
+			// mutating call whose first outcome was uncertain or partially
+			// applied, so skip the bounded re-prompt entirely and deliver
+			// the stuck message. Only pure-conversation turns re-prompt.
+			log.Printf("[agent][%s] repeat guard: tool interaction recorded this turn — skipping retry to avoid re-execution, delivering stuck message", a.user.Name)
+			// The message is chosen to match what actually happened this
+			// turn: a tool that ran without verifiable evidence gets a
+			// message acknowledging it, not one implying no verification
+			// occurred.
+			turn.Output = repeatGuardStuckMessageFor(turn)
+		} else {
+			n := len(turn.Messages)
+			if n == 0 || turn.Messages[n-1].Role != "system" || turn.Messages[n-1].Content != repeatGuardDirective {
+				turn.Messages = append(turn.Messages, agentcore.Message{Role: "system", Content: repeatGuardDirective})
+			}
+			log.Printf("[agent][%s] repeat guard fired (retry 1/1): output repeated an earlier assistant answer with no successful tool this turn", a.user.Name)
+			if err2 := pipeline.Run(ctx, turn); err2 != nil {
+				// The failed run's turn.Output is untrusted: it may still hold
+				// the first attempt's duplicate, or partial content from a
+				// stage that died mid-run (which would also bypass the output
+				// gate). Assign the stuck message explicitly so the delivered
+				// result matches the logged behavior.
+				log.Printf("[agent][%s] repeat guard retry pipeline error: %v (delivering stuck message)", a.user.Name, err2)
+				turn.Output = repeatStuckMessage
+			} else if resp, done := a.gateOutput(ctx, turn); done {
+				return resp, nil
+			}
+			if a.shouldRepeatGuard(history, turn) {
+				// Second offense: replace the duplicate with the stuck message.
+				// The check goes through the same predicate as the first offense
+				// (shouldRepeatGuard, which strips the outbound provenance note
+				// before comparing): the re-prompted model may call a tool that
+				// returns no evidence, and the honest unverified-result wrapper
+				// must not disguise a duplicate this check is committed to
+				// suppressing — symmetric with the first-offense contract.
+				// The grounding gate in the predicate mirrors shouldRepeatGuard's
+				// own contract ("receipts, not text, decide"): if the re-prompt
+				// turn recorded a real success receipt — the model re-verified
+				// with a tool that returned evidence and restated the now-
+				// VERIFIED answer — the duplicate check alone must not discard
+				// it. The stuck message would also be factually wrong here (it
+				// asserts the model repeated "without re-verifying"). When
+				// replacing, use the message matching what actually happened
+				// this turn. bufferedTokens is nil, so the drain emits the
+				// replacement because turn.Output != raw ("" join).
+				log.Printf("[agent][%s] repeat guard: second ungrounded duplicate — delivering stuck message", a.user.Name)
+				turn.Output = repeatGuardStuckMessageFor(turn)
+			}
 		}
 	}
 
