@@ -146,7 +146,12 @@ with open(path, "rb") as f:
         endian = ">"
     else:
         raise SystemExit(f"not a 64-bit Mach-O binary (magic=0x{magic:08x})")
+    cputype = struct.unpack(endian + "I", hdr[4:8])[0]
     ncmds = struct.unpack(endian + "I", hdr[16:20])[0]
+    CPU_TYPE_X86_64 = 0x01000007
+    CPU_TYPE_ARM64  = 0x0100000C
+    if cputype not in (CPU_TYPE_X86_64, CPU_TYPE_ARM64):
+        raise SystemExit(f"unexpected Mach-O cputype=0x{cputype:08x}")
     found_sig = False
     for _ in range(ncmds):
         lc = f.read(8)
@@ -164,8 +169,10 @@ with open(path, "rb") as f:
                 if dataoff > 0 and datasize > 0:
                     found_sig = True
                     break
-    if not found_sig:
-        raise SystemExit("missing or empty LC_CODE_SIGNATURE load command")
+    # Apple Silicon (arm64) kernel requires LC_CODE_SIGNATURE (Go linker embeds it automatically);
+    # Intel (x86_64) macOS does not require ad-hoc signatures and Go linker omits LC_CODE_SIGNATURE there.
+    if cputype == CPU_TYPE_ARM64 and not found_sig:
+        raise SystemExit("missing or empty LC_CODE_SIGNATURE load command on darwin/arm64")
 PYEOF
     echo "OK: $BIN verified Mach-O LC_CODE_SIGNATURE embedded by Go linker (non-macOS runner; no notarization)."
   fi
