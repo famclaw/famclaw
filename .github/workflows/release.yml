@@ -23,7 +23,7 @@ jobs:
   # as before.
   goreleaser:
     name: Build & Publish
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     permissions:
       contents: write
       id-token: write
