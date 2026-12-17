@@ -615,3 +615,63 @@ func TestSchedulesEditAllowedOnExhaustedSchedule(t *testing.T) {
 		t.Errorf("next_fire_at = %v, want the terminal instant %v", got.NextFireAt, firedAt)
 	}
 }
+
+func TestSchedulesConfirmationEchoesTimezoneAndLocalFireTime(t *testing.T) {
+	f := newSchedulesFixture(t)
+	status, body := f.do(t, f.emmaCookie, http.MethodPost, "/api/schedules",
+		map[string]string{"recurrence": "every day at 6:00", "message": "take meds", "timezone": "America/New_York"})
+	if status != http.StatusOK {
+		t.Fatalf("create: status %d body %s", status, body)
+	}
+	var created struct {
+		ID              int64  `json:"id"`
+		Timezone        string `json:"timezone"`
+		NextFireAt      string `json:"next_fire_at"`
+		NextFireAtLocal string `json:"next_fire_at_local"`
+	}
+	if err := json.Unmarshal([]byte(body), &created); err != nil {
+		t.Fatalf("decode create body %q: %v", body, err)
+	}
+	if created.Timezone != "America/New_York" {
+		t.Errorf("timezone = %q, want America/New_York", created.Timezone)
+	}
+	if created.NextFireAt == "" {
+		t.Errorf("next_fire_at missing from %q", body)
+	}
+	if created.NextFireAtLocal == "" {
+		t.Fatalf("next_fire_at_local missing from %q", body)
+	}
+	if _, err := time.Parse(time.RFC3339, created.NextFireAtLocal); err != nil {
+		t.Errorf("next_fire_at_local %q is not RFC3339: %v", created.NextFireAtLocal, err)
+	}
+	// The local echo is the same instant as next_fire_at, rendered in the
+	// schedule's own zone (both parse to one UTC instant).
+	utc, err := time.Parse(time.RFC3339, created.NextFireAt)
+	if err != nil {
+		t.Fatalf("next_fire_at %q: %v", created.NextFireAt, err)
+	}
+	local, err := time.Parse(time.RFC3339, created.NextFireAtLocal)
+	if err != nil {
+		t.Fatalf("next_fire_at_local %q: %v", created.NextFireAtLocal, err)
+	}
+	if !utc.Equal(local) {
+		t.Errorf("next_fire_at (%v) and next_fire_at_local (%v) disagree", utc, local)
+	}
+
+	// The update confirmation carries the same truthful echo.
+	status, body = f.do(t, f.emmaCookie, http.MethodPatch, "/api/schedules/"+strconv.FormatInt(created.ID, 10),
+		map[string]string{"message": "take meds + water"})
+	if status != http.StatusOK {
+		t.Fatalf("update: status %d body %s", status, body)
+	}
+	var updated struct {
+		NextFireAtLocal string `json:"next_fire_at_local"`
+		Timezone        string `json:"timezone"`
+	}
+	if err := json.Unmarshal([]byte(body), &updated); err != nil {
+		t.Fatalf("decode update body %q: %v", body, err)
+	}
+	if updated.Timezone != "America/New_York" || updated.NextFireAtLocal == "" {
+		t.Errorf("update echo = %+v (body %q)", updated, body)
+	}
+}

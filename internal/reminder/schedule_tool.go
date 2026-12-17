@@ -198,6 +198,11 @@ func HandleAddRecurringReminder(ctx context.Context, db *store.DB, cfg *config.C
 		"for_user":     targetUser,
 		"status":       sch.ScheduleStatus(),
 	}
+	// Omitted when the zone cannot be loaded — a local rendering must never
+	// contradict the stored timezone name (see FireTimeEcho).
+	if echo := FireTimeEcho(sch.NextFireAt, sch.Timezone); echo != "" {
+		result["next_fire_at_local"] = echo
+	}
 	b, _ := json.Marshal(result)
 	return string(b), nil
 }

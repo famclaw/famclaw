@@ -52,6 +52,19 @@ type scheduleView struct {
 	NextOccurrences []string `json:"next_occurrences"`
 }
 
+// scheduleConfirmView is the create/update response: the stored schedule plus
+// its next-fire instant rendered in the schedule's OWN IANA timezone, so the
+// owner can verify the exact wall-clock fire time at confirmation instead of
+// back-converting a UTC instant by hand.
+type scheduleConfirmView struct {
+	*store.Schedule
+	// Omitted when the schedule's timezone cannot be loaded: there is then
+	// no honest local rendering, and a UTC rendering beside the stored
+	// timezone name would contradict it (the unambiguous UTC next_fire_at
+	// always remains in the payload).
+	NextFireAtLocal string `json:"next_fire_at_local,omitempty"`
+}
+
 // handleSchedulesCollection dispatches GET (parent-gated listing) and POST
 // (owner create) on /api/schedules.
 func (s *Server) handleSchedulesCollection(w http.ResponseWriter, r *http.Request) {
@@ -143,7 +156,7 @@ func (s *Server) handleCreateSchedule(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	jsonOK(w, sch)
+	jsonOK(w, scheduleConfirmView{Schedule: sch, NextFireAtLocal: reminder.FireTimeEcho(sch.NextFireAt, sch.Timezone)})
 }
 
 // handleUpdateSchedule applies a PATCH to one schedule: a lifecycle status
@@ -314,7 +327,7 @@ func (s *Server) handleUpdateSchedule(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, err, http.StatusInternalServerError)
 		return
 	}
-	jsonOK(w, updated)
+	jsonOK(w, scheduleConfirmView{Schedule: updated, NextFireAtLocal: reminder.FireTimeEcho(updated.NextFireAt, updated.Timezone)})
 }
 
 // handleScheduleOccurrences serves the truthful scheduled-vs-fired-vs-missed

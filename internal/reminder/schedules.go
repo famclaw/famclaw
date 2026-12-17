@@ -192,6 +192,25 @@ func NextOccurrenceEcho(sch *store.Schedule, n int) []string {
 	return strs
 }
 
+// FireTimeEcho renders an occurrence instant as RFC3339 IN THE SCHEDULE'S OWN
+// IANA timezone — the wall-clock form a user verifies against when confirming
+// a reminder or schedule ("fires at 17:00 in America/New_York"). When the
+// timezone cannot be loaded there is NO honest local rendering to give: the
+// return is "" and callers must OMIT the echo rather than pair it with the
+// stored timezone name (a UTC rendering beside timezone:"Not/AZone" would
+// contradict the named zone and mislead the reader). The stored UTC
+// next_fire_at always remains in the payload as the unambiguous instant.
+func FireTimeEcho(t time.Time, timezone string) string {
+	if t.IsZero() {
+		return ""
+	}
+	loc, err := loadScheduleLocation(timezone)
+	if err != nil {
+		return ""
+	}
+	return t.In(loc).Format(time.RFC3339)
+}
+
 // SetRecurrenceStore installs the schedule store. Without one, schedule
 // processing is a no-op (the one-shot reminder behavior is unchanged) —
 // this is what keeps existing deployments and tests untouched.

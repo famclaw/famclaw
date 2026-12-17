@@ -44,7 +44,21 @@ const (
 	// persisted, so the reminder was given up immediately to keep the
 	// bounded-retry invariant (see dispatchOnce).
 	ReasonCounterFault = "attempt_counter_fault"
+	// ReasonNoSender: no gateway sender is registered for the reminder's
+	// gateway (the platform is not running or not configured). A sender can
+	// appear later (gateway startup ordering, config reload), so the
+	// reminder keeps the same bounded delivery-attempt window as any
+	// transient failure; when that window exhausts the reminder
+	// terminalizes with this explicit reason instead of the misleading
+	// retries_exhausted — and never as delivered.
+	ReasonNoSender = "no_sender"
 )
+
+// ErrNoSender is the sentinel a Dispatcher returns when no sender is
+// registered for a reminder's gateway. Callers match it with errors.Is to
+// distinguish the deterministic no-sender condition from transient delivery
+// failures (which the bounded retry may still recover from).
+var ErrNoSender = errors.New("no sender registered for gateway")
 
 // ReminderStore is the interface for storing and retrieving reminders.
 // Implemented by *store.DB and test mocks.
@@ -107,7 +121,7 @@ func (d *Dispatcher) Dispatch(ctx context.Context, r *store.Reminder) error {
 	d.mu.RUnlock()
 
 	if !ok {
-		return fmt.Errorf("no sender registered for gateway %q", r.Gateway)
+		return fmt.Errorf("%w %q", ErrNoSender, r.Gateway)
 	}
 
 	// Use external_id as the chat ID for DMs, or group_id for groups
@@ -513,6 +527,33 @@ func (s *Scheduler) dispatchOnce(ctx context.Context, r *store.Reminder, now tim
 		return
 	}
 
+	if errors.Is(err, ErrNoSender) {
+		// No sender exists for this gateway yet. That is usually durable
+		// (the platform is not running/configured) but NOT guaranteed: a
+		// sender can appear a moment later (gateway startup ordering, a
+		// config reload re-enabling the platform). Keep the same bounded
+		// delivery-attempt window as any transient failure so a late-
+		// registering sender still delivers the reminder; only when the
+		// window exhausts does the reminder terminalize — with the explicit
+		// no_sender reason instead of the misleading retries_exhausted, and
+		// never as delivered.
+		attempts, aerr := s.db.IncrementDeliveryAttempt(ctx, r.ID)
+		if aerr != nil {
+			log.Printf("[reminder] recording no-sender failure for reminder %d: %v", r.ID, aerr)
+			s.handleUndeliverable(ctx, r, now, ReasonCounterFault, err)
+			return
+		}
+		if attempts < MaxDeliveryAttempts {
+			log.Printf("[reminder] no sender for reminder %d (gateway %q); retrying within the bounded window (%d/%d)",
+				r.ID, r.Gateway, attempts, MaxDeliveryAttempts)
+			return
+		}
+		log.Printf("[reminder] reminder %d: no sender after %d attempts; recording undelivered with reason %s",
+			r.ID, attempts, ReasonNoSender)
+		s.handleUndeliverable(ctx, r, now, ReasonNoSender, err)
+		return
+	}
+
 	// Transient failure: keep #332's bounded-retry semantics.
 	log.Printf("[reminder] dispatch failed for reminder %d: %v", r.ID, redactErr(err))
 	attempts, aerr := s.db.IncrementDeliveryAttempt(ctx, r.ID)
@@ -620,6 +661,8 @@ func undeliveredText(r *store.Reminder, reason string) string {
 		why = fmt.Sprintf("delivery to %s kept failing and %d delivery attempts were used up.", r.Gateway, MaxDeliveryAttempts)
 	case ReasonCounterFault:
 		why = "the delivery-failure counter could not be persisted, so the reminder was removed from the retry queue."
+	case ReasonNoSender:
+		why = fmt.Sprintf("there is no connection to %s to send through (the gateway is not running or not configured), so the reminder could not be delivered.", r.Gateway)
 	default:
 		why = "delivery failed."
 	}

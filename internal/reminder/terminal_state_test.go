@@ -68,9 +68,13 @@ func terminalStateReminder(t *testing.T, db *mockDB) *store.Reminder {
 }
 
 // 1. Disabled sender: no sender is registered for the reminder's gateway.
-// The bounded delivery budget exhausts; the healthy undelivered store
-// records the content and the reminder must terminalize as 'undelivered'
-// (truthful), never 'delivered'.
+// The no-sender condition is treated as transient WITHIN the bounded
+// MaxDeliveryAttempts window: each no-sender tick consumes one delivery
+// attempt so a sender that appears later still delivers (see
+// TestNoSenderRecoveryWindow). Only when the window exhausts does the
+// scheduler terminalize with the explicit no_sender reason (never the
+// misleading retries_exhausted, never delivered). The healthy undelivered
+// store records the content.
 func TestTerminalStateDisabledSender(t *testing.T) {
 	db := newMockDB()
 	clock := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
@@ -93,7 +97,13 @@ func TestTerminalStateDisabledSender(t *testing.T) {
 		t.Fatalf("create reminder: %v", err)
 	}
 
-	for i := 0; i < MaxDeliveryAttempts; i++ {
+	// Ticks inside the bounded window must NOT terminalize: a sender can
+	// appear later (startup ordering, config reload).
+	s.processDue(ctx)
+	if r := terminalStateReminder(t, db); r.DeliveryState == store.ReminderStateUndelivered || r.DeliveryState == store.ReminderStateDelivered {
+		t.Fatalf("after one no-sender tick: delivery_state = %q, want pending (the bounded recovery window must stay open)", r.DeliveryState)
+	}
+	for i := 1; i < MaxDeliveryAttempts; i++ {
 		s.processDue(ctx)
 	}
 
@@ -104,15 +114,18 @@ func TestTerminalStateDisabledSender(t *testing.T) {
 	if r.DeliveryState == store.ReminderStateDelivered {
 		t.Fatalf("false delivery: reminder marked delivered although no sender was registered")
 	}
-	if r.UndeliveredReason != ReasonRetriesExhausted {
-		t.Errorf("undelivered_reason = %q, want %q", r.UndeliveredReason, ReasonRetriesExhausted)
+	if r.UndeliveredReason != ReasonNoSender {
+		t.Errorf("undelivered_reason = %q, want %q", r.UndeliveredReason, ReasonNoSender)
+	}
+	if got := db.deliveryAttempts[1]; got != MaxDeliveryAttempts {
+		t.Errorf("delivery attempts = %d, want %d (the bounded window exhausts before terminalization)", got, MaxDeliveryAttempts)
 	}
 	saves, recs := us.savesAndRecords()
 	if saves != 1 || len(recs) != 1 {
 		t.Fatalf("record save attempts = %d, records = %d, want 1/1 (the healthy store records the content once)", saves, len(recs))
 	}
-	if recs[0].Message != "disabled sender" || recs[0].Reason != ReasonRetriesExhausted {
-		t.Errorf("record = %+v, want the original content with reason %q", recs[0], ReasonRetriesExhausted)
+	if recs[0].Message != "disabled sender" || recs[0].Reason != ReasonNoSender {
+		t.Errorf("record = %+v, want the original content with reason %q", recs[0], ReasonNoSender)
 	}
 }
 
