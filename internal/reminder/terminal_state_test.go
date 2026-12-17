@@ -68,12 +68,13 @@ func terminalStateReminder(t *testing.T, db *mockDB) *store.Reminder {
 }
 
 // 1. Disabled sender: no sender is registered for the reminder's gateway.
-// This is a deterministic condition — a sender that does not exist cannot
-// appear on a later tick — so the scheduler terminalizes immediately with
-// the explicit no_sender reason instead of burning the transient retry
-// budget, and only then terminalizes with the explicit no_sender reason
-// (never the misleading retries_exhausted, never delivered). The healthy
-// undelivered store records the content.
+// The no-sender condition is treated as transient WITHIN the bounded
+// MaxDeliveryAttempts window: each no-sender tick consumes one delivery
+// attempt so a sender that appears later still delivers (see
+// TestNoSenderRecoveryWindow). Only when the window exhausts does the
+// scheduler terminalize with the explicit no_sender reason (never the
+// misleading retries_exhausted, never delivered). The healthy undelivered
+// store records the content.
 func TestTerminalStateDisabledSender(t *testing.T) {
 	db := newMockDB()
 	clock := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
