@@ -189,13 +189,41 @@ Both `/login` and `/api/setup/unlock` share the same in-memory rate limiter
 resets on process restart — for persistent brute-force protection, place the
 device behind a network firewall.
 
-## Credential vault: cryptographic scope (v0.5.x)
+## External data paths
+
+FamClaw is local-first, but several features send data off-device (or to
+another service) when explicitly enabled or configured. This section lists
+each path, what leaves the device, and where it goes, so operators can make
+informed decisions. Every path below is gated: no message reaches an LLM
+provider before `policy.Evaluate()` returns allow, tool calls pass the
+`tool_policy` gate, and output drafts pass the output policy before reaching
+any gateway.
+
+| Path | What leaves the device | When | Destination |
+|---|---|---|---|
+| LLM profiles | Message text, the assembled system prompt (including the `<family_safety>` block with safety-critical family facts), and tool results | Every chat turn that passes the policy gate | The operator-configured OpenAI-compatible endpoint — local (Ollama, llama.cpp sidecar) or hosted (OpenAI, Groq, OpenRouter, …) |
+| Vision profile (`llm.vision_profile`) | Inbound image attachments | When a user sends an image and a vision profile is configured | The vision-capable LLM profile's endpoint (see above); when unset, the per-user endpoint handles the attachment itself |
+| Voice transcription (`tools.transcription`) | Downloaded voice-note audio (multipart upload, default 25 MB cap) | When enabled and a user sends a voice note | The configured `/v1/audio/transcriptions` service — off by default; a local speech-to-text service (e.g. whisper.cpp) is the intended deployment |
+| Web fetch (`tools.web_fetch`) | The request to the target URL, including any auth-free headers the fetcher sends | When the LLM calls `web_fetch` (role-gated + `tool_policy`-gated) | The target host — constrained by the mode-aware host gate (allowlist or denylist mode); the gate is re-applied to every redirect target |
+| Browser fallback (`fallback_to_browser`) | The final URL after redirects | On thin extracted text or a 403/429 bot-block, when enabled | The headless-browser (Playwright) endpoint; the host gate is re-checked against the final URL, so the fallback never widens the fetch surface |
+| Web search — SearXNG (default provider) | The query text | When the LLM calls `web_search` | The operator-hosted SearXNG endpoint — host-gated as above; on-LAN by default, zero third parties |
+| Web search — Tavily (hosted provider) | The query text and the API key | When `provider: tavily` is configured | The vendor's fixed endpoint (`api.tavily.com/search`) — deliberately not host-gated; enabling it is a data-flow disclosure to that vendor |
+| MCP skill servers | Tool-call arguments and results; per-skill credentials via the subprocess environment | When MCP tools are configured and invoked | The operator-configured stdio/HTTP/SSE servers; the child environment is stripped to a safe allowlist (see Environment variable handling) and landlock/seccomp-confined where the kernel supports it |
+| Gateways (Telegram/Discord) | Outgoing message text; inbound media (audio for transcription, images for vision) is fetched from the platform | Every gateway message | The Telegram/Discord platform APIs, via bot tokens |
+
+Local services the operator hosts (llama-server sidecar, SearXNG, the
+transcription service, a Playwright browser pool) are not external paths —
+they stay on the LAN. The hosted options in the table (hosted LLM endpoints,
+Tavily) are opt-in and each carries its own data-flow disclosure in the
+README.
+
+## Credential vault: cryptographic scope
 
 The vault is a **UX boundary**, not a confidentiality boundary against a
 local attacker. This has been raised on review (see
 [CodeRabbit thread on PR #129](https://github.com/famclaw/famclaw/pull/129)
 and [issue #130](https://github.com/famclaw/famclaw/issues/130)) and is
-accepted as a v0.5.x trade-off.
+accepted as a design trade-off.
 
 ### What "machine-derived key" means concretely
 
@@ -214,7 +242,7 @@ HKDF does not add entropy. Anyone who can read the machine ID source
 (`/etc/machine-id`, `IOPlatformUUID`, or `HKLM\...\MachineGuid`) and the
 SQLite `vault_secrets` table can reconstruct the vault key.
 
-### Why v0.5.x ships it this way
+### Why it ships this way
 
 The design goal is a specific UX: **if the binary moves to a new machine,
 the parent sees an unlock screen instead of a crash**. Machine-binding
@@ -226,7 +254,7 @@ same host". At that trust level, the attacker can also read the SQLite
 database, the source, and the running binary's memory — the vault would
 not be the weakest link.
 
-### v0.6+ considerations (not shipping in v0.5.x)
+### Future considerations (not shipped)
 
 Real cryptographic secrecy requires binding the key to something an
 attacker with local read access cannot see. Options and why each is
@@ -245,7 +273,7 @@ deferred:
    just a swap.
 3. **TPM / Secure Enclave** — hardware-bound secrecy plus availability
    constraints (not every FamClaw target has a TPM). CGO + platform
-   detection + fallback logic. Almost certainly out of scope for v0.6.
+   detection + fallback logic. Almost certainly out of scope.
 
 Until the CGO trade-off decision is made, the vault stays as it is and
 this section stays honest about what it does and does not defend against.
@@ -346,10 +374,11 @@ These are only available to users with the "parent" role.
 
 ### Web Search Security Model
 
-The web search tool is subject to the same URL policy rules as web fetch. When enabled, it queries a search provider (SearXNG or Tavily) and returns structured results. The security model ensures that:
-- Search endpoints are validated against the configured URL allowlist
-- The search provider's host is subject to the same security gates as web fetch
-- Results are processed through the same security pipeline as web fetch
+The web search tool is subject to the same mode-aware host gate as web fetch. When enabled, it queries a search provider (SearXNG or Tavily) and returns structured results. The security model ensures that:
+- In allowlist mode, the search endpoint host must match an allowlist entry (exact or subdomain); a blank allowlist denies all searches (an explicit `url_policy: allowlist` with no hosts fails boot validation)
+- In denylist mode (the default when `url_allowlist` is empty), the operator-pinned endpoint host still goes through the full gate: the bundled baseline and parent deny entries apply, and a public-IP-literal endpoint (e.g. a VPS-hosted SearXNG) is routed to a one-time parent approval (`ask_parent`) before the first search succeeds
+- The hosted Tavily provider has no operator-supplied endpoint and is not host-gated: enabling it sends the user's query text to the vendor's fixed API endpoint (`api.tavily.com/search`) — a deliberate data-flow disclosure (key from `FAMCLAW_WEB_SEARCH_API_KEY` or `tavily_api_key`, never logged)
+- Results are returned to the LLM as a compact title/url/snippet listing, not the raw provider JSON
 
 ### SSRF Protection
 
