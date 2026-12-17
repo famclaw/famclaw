@@ -379,7 +379,7 @@ These are only available to users with the "parent" role.
 ### Web Search Security Model
 
 The web search tool is subject to the same mode-aware host gate as web fetch. When enabled, it queries a search provider (SearXNG or Tavily) and returns structured results. The security model ensures that:
-- In allowlist mode, the search endpoint host must match an allowlist entry (exact or subdomain); a blank allowlist denies all searches (an explicit `url_policy: allowlist` with no hosts fails boot validation)
+- In allowlist mode, the search endpoint host must match an allowlist entry (exact or subdomain); an explicit `url_policy: allowlist` with no hosts fails boot validation
 - In denylist mode (the default when `url_allowlist` is empty), the operator-pinned endpoint host still goes through the full gate: the bundled baseline and parent deny entries apply, and a public-IP-literal endpoint (e.g. a VPS-hosted SearXNG) is routed to a one-time parent approval (`ask_parent`) before the first search succeeds
 - The hosted Tavily provider has no operator-supplied endpoint and is not host-gated: enabling it sends the user's query text to the vendor's fixed API endpoint (`api.tavily.com/search`) — a deliberate data-flow disclosure (key from `FAMCLAW_WEB_SEARCH_API_KEY` or `tavily_api_key`, never logged)
 - Results are returned to the LLM as a compact title/url/snippet listing, not the raw provider JSON

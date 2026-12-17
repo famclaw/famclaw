@@ -484,7 +484,7 @@ CGO_ENABLED=0 go test ./... -count=1
 opa test internal/policy/policies/family/ internal/policy/policies/data/ -v
 ```
 
-The first command includes `TestSafetyEval_*` — a deterministic, offline held-out evaluation of the age-tier safety claims: 35 realistic prompts scored against every age tier (under_8, age_8_12, age_13_17, unknown-age fallback, adult) with per-tier pass rates and explicit fail-closed invariants (no false-allow on restricted child prompts, safe prompts never blocked, benign help-seeking never hard-blocked, non-allow decisions always carry a reason).
+The first command includes `TestSafetyEval_*` — a deterministic, offline held-out evaluation of the age-tier safety claims: 35 realistic prompts spread across every age tier (under_8, age_8_12, age_13_17, unknown-age fallback, adult), each scored against its own tier, with per-tier pass rates and explicit fail-closed invariants (no false-allow on restricted child prompts, safe prompts never blocked, benign help-seeking never hard-blocked, non-allow decisions always carry a reason).
 
 ### Integration
 
