@@ -6,17 +6,18 @@ import (
 	"fmt"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/famclaw/famclaw/internal/agentcore"
 )
 
 // Tool names for the builtin user memory tools.
 const (
-	toolNameRemember         = "builtin__remember_user_memory"
-	toolNameRecall           = "builtin__recall_user_memory"
-	toolNameForget           = "builtin__forget_user_memory"
-	toolNameShare            = "builtin__share_user_memory"
-	toolNameListShared       = "builtin__list_shared_family_facts"
+	toolNameRemember   = "builtin__remember_user_memory"
+	toolNameRecall     = "builtin__recall_user_memory"
+	toolNameForget     = "builtin__forget_user_memory"
+	toolNameShare      = "builtin__share_user_memory"
+	toolNameListShared = "builtin__list_shared_family_facts"
 )
 
 // RememberDefinition returns the tool definition for remembering a user memory.
@@ -97,7 +98,7 @@ func ListSharedDefinition() agentcore.Tool {
 		Name:        toolNameListShared,
 		Description: "List all memories that have been promoted to shared scope with the family.",
 		InputSchema: map[string]any{
-			"type": "object",
+			"type":       "object",
 			"properties": map[string]any{},
 		},
 		Source: "builtin",
@@ -129,7 +130,7 @@ const MaxValueChars = 2048
 // Shared with the web handlers so HTTP-surface validation cannot drift
 // from the chat-tool validation.
 func ValidMemoryValue(s string) bool {
-	if s == "" || len(s) > MaxValueChars {
+	if s == "" || utf8.RuneCountInString(s) > MaxValueChars {
 		return false
 	}
 	return !hasDisallowedControlChar(s, true)
@@ -143,7 +144,7 @@ func HandleRemember(ctx context.Context, store *Store, userName, category, label
 	if len(label) > 64 {
 		return "label too long (max 64 chars)", nil
 	}
-	if len(value) > 2048 {
+	if utf8.RuneCountInString(value) > 2048 {
 		return "value too long (max 2048 chars)", nil
 	}
 	if hasDisallowedControlChar(category, false) {

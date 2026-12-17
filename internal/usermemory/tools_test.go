@@ -11,6 +11,32 @@ import (
 	"github.com/famclaw/famclaw/internal/store"
 )
 
+func TestValidMemoryValue_CountsRunesNotBytes(t *testing.T) {
+	cases := []struct {
+		name  string
+		value string
+		want  bool
+	}{
+		{"empty refused", "", false},
+		{"ascii at cap accepted", strings.Repeat("a", MaxValueChars), true},
+		{"ascii over cap refused", strings.Repeat("a", MaxValueChars+1), false},
+		{"multibyte at rune cap accepted", strings.Repeat("é", MaxValueChars), true},
+		{"multibyte over rune cap refused", strings.Repeat("é", MaxValueChars+1), false},
+		{"emoji at rune cap accepted", strings.Repeat("👍", MaxValueChars), true},
+		{"cjk well under cap accepted", strings.Repeat("家", 100), true},
+		{"tabs and newlines allowed", "line one\nline two\tfine", true},
+		{"control char refused", "bad\x00value", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ValidMemoryValue(tc.value); got != tc.want {
+				t.Errorf("ValidMemoryValue(%d runes, %d bytes) = %v, want %v",
+					len([]rune(tc.value)), len(tc.value), got, tc.want)
+			}
+		})
+	}
+}
+
 func TestHandleRemember_RejectsControlChars(t *testing.T) {
 	cases := []struct{ name, category, label, value string }{
 		{"null in label", "prefs", "co\x00ffee", "black"},
