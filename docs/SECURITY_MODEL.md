@@ -194,16 +194,20 @@ device behind a network firewall.
 FamClaw is local-first, but several features send data off-device (or to
 another service) when explicitly enabled or configured. This section lists
 each path, what leaves the device, and where it goes, so operators can make
-informed decisions. Every path below is gated: no message reaches an LLM
-provider before `policy.Evaluate()` returns allow, tool calls pass the
-`tool_policy` gate, and output drafts pass the output policy before reaching
-any gateway.
+informed decisions. The LLM-facing paths are policy-gated: no message
+reaches an LLM provider before `policy.Evaluate()` returns allow, tool calls
+pass the `tool_policy` gate, and output drafts pass the output policy before
+reaching any gateway. Voice transcription is the exception: the audio upload
+happens *before* the classifier and policy gates run (so the transcript then
+receives the same age/approval gating as typed text), which means the upload
+itself is gated only by `tools.transcription.enabled`, not by the policy
+engine.
 
 | Path | What leaves the device | When | Destination |
 |---|---|---|---|
 | LLM profiles | Message text, the assembled system prompt (including the `<family_safety>` block with safety-critical family facts), and tool results | Every chat turn that passes the policy gate | The operator-configured OpenAI-compatible endpoint — local (Ollama, llama.cpp sidecar) or hosted (OpenAI, Groq, OpenRouter, …) |
 | Vision profile (`llm.vision_profile`) | Inbound image attachments | When a user sends an image and a vision profile is configured | The vision-capable LLM profile's endpoint (see above); when unset, the per-user endpoint handles the attachment itself |
-| Voice transcription (`tools.transcription`) | Downloaded voice-note audio (multipart upload, default 25 MB cap) | When enabled and a user sends a voice note | The configured `/v1/audio/transcriptions` service — off by default; a local speech-to-text service (e.g. whisper.cpp) is the intended deployment |
+| Voice transcription (`tools.transcription`) | Downloaded voice-note audio (multipart upload, default 25 MB cap) | When enabled and a user sends a voice note — the upload happens before the classifier/policy gates (see above), so this path is gated by the enabled flag, not the policy engine | The configured `/v1/audio/transcriptions` service — off by default; a local speech-to-text service (e.g. whisper.cpp) is the intended deployment |
 | Web fetch (`tools.web_fetch`) | The request to the target URL, including any auth-free headers the fetcher sends | When the LLM calls `web_fetch` (role-gated + `tool_policy`-gated) | The target host — constrained by the mode-aware host gate (allowlist or denylist mode); the gate is re-applied to every redirect target |
 | Browser fallback (`fallback_to_browser`) | The final URL after redirects | On thin extracted text or a 403/429 bot-block, when enabled | The headless-browser (Playwright) endpoint; the host gate is re-checked against the final URL, so the fallback never widens the fetch surface |
 | Web search — SearXNG (default provider) | The query text | When the LLM calls `web_search` | The operator-hosted SearXNG endpoint — host-gated as above; on-LAN by default, zero third parties |
