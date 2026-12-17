@@ -452,8 +452,8 @@ green; README updated.
    DMs);
    (c) Phase-4 auto-apply bounds for lead-time learning (held decision);
    (d) scan cadence default 5m acceptable?
-   (e) quorum voting cost: is 2-of-3 acceptable latency/cost on the local fleet for a handful
-   of daily judgments, or should `quorum` be parent-only?
+   (e) quorum voting cost: is 2-of-3 acceptable latency/cost on the locally configured
+   models for a handful of daily judgments, or should `quorum` be parent-only?
    (f) confirm reaction-based rating (👍/👎/❌) as the v1 feedback surface;
    (g) should children's pref changes be silent, or ack'd to parents? Proposal: silent
    self-scoped changes, visible in the parent web view and the weekly digest.
