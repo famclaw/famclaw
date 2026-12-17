@@ -64,7 +64,12 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 func capabilityItems(cfg *config.Config) []capabilityItem {
 	textLLM := textLLMConfigured(cfg)
 	vision := visionProfileConfigured(cfg)
-	transcription := cfg.Tools.Transcription.Enabled
+	// Transcription mirrors its config validation (config.go requires both
+	// fields when enabled): an endpoint-less, model-less flag would report a
+	// green pill for a tool that fails at runtime.
+	transcription := cfg.Tools.Transcription.Enabled &&
+		strings.TrimSpace(cfg.Tools.Transcription.Endpoint) != "" &&
+		strings.TrimSpace(cfg.Tools.Transcription.Model) != ""
 	webSearch := webSearchConfigured(cfg)
 	// browser_navigate reuses the web_fetch host gate, so the browser is
 	// only as configured as that gate.
@@ -133,14 +138,15 @@ func visionProfileConfigured(cfg *config.Config) bool {
 
 // webSearchConfigured reports whether the search tool has a reachable
 // backend. The hosted tavily provider queries the vendor API directly and
-// does not touch the web_fetch host gate; the default SearXNG provider
-// fetches through webfetch and is dead unless that gate is open.
+// does not touch the web_fetch host gate — but it is dead without its API
+// key; the default SearXNG provider fetches through webfetch and is dead
+// unless that gate is open.
 func webSearchConfigured(cfg *config.Config) bool {
 	if !cfg.Tools.WebSearch.Enabled {
 		return false
 	}
 	if cfg.Tools.WebSearch.Provider == "tavily" {
-		return true
+		return strings.TrimSpace(cfg.Tools.WebSearch.TavilyAPIKey) != ""
 	}
 	return hostGateOpen(cfg)
 }

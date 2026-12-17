@@ -293,9 +293,20 @@ func TestCapabilitiesStatusMapping(t *testing.T) {
 			mutate: func(s *Server) {
 				s.cfgMu.Lock()
 				s.cfg.Tools.Transcription.Enabled = true
+				s.cfg.Tools.Transcription.Endpoint = "http://localhost:8092"
+				s.cfg.Tools.Transcription.Model = "whisper-1"
 				s.cfgMu.Unlock()
 			},
 			want: map[string]bool{"transcription": true},
+		},
+		{
+			name: "transcription without endpoint or model is unavailable",
+			mutate: func(s *Server) {
+				s.cfgMu.Lock()
+				s.cfg.Tools.Transcription.Enabled = true
+				s.cfgMu.Unlock()
+			},
+			want: map[string]bool{"transcription": false},
 		},
 		{
 			name: "web search flag enables search",
@@ -322,9 +333,20 @@ func TestCapabilitiesStatusMapping(t *testing.T) {
 				s.cfgMu.Lock()
 				s.cfg.Tools.WebSearch.Enabled = true
 				s.cfg.Tools.WebSearch.Provider = "tavily"
+				s.cfg.Tools.WebSearch.TavilyAPIKey = "tvly-test-key"
 				s.cfgMu.Unlock()
 			},
 			want: map[string]bool{"web_search": true},
+		},
+		{
+			name: "tavily search without an api key is unavailable",
+			mutate: func(s *Server) {
+				s.cfgMu.Lock()
+				s.cfg.Tools.WebSearch.Enabled = true
+				s.cfg.Tools.WebSearch.Provider = "tavily"
+				s.cfgMu.Unlock()
+			},
+			want: map[string]bool{"web_search": false},
 		},
 		{
 			name: "empty allowlist in allowlist mode closes the host gate",
