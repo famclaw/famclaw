@@ -35,6 +35,7 @@ func TestListCategories_SeededBuiltins(t *testing.T) {
 		"dietary_restrictions": true,
 		"important_dates":      true,
 		"pets":                 true,
+		"shared_memories":      true,
 	}
 	if len(cats) != len(wantNames) {
 		t.Fatalf("got %d categories, want %d", len(cats), len(wantNames))
@@ -261,6 +262,76 @@ func TestStore_FactErrors(t *testing.T) {
 			err := s.UpsertFact(context.Background(), &f)
 			if !errors.Is(err, tc.want) {
 				t.Errorf("want %v, got %v", tc.want, err)
+			}
+		})
+	}
+}
+
+// TestStore_InsertFactIfAbsent covers the atomic collision guard: the
+// existence check and insert are one statement in one transaction, so
+// exactly one caller wins a given UNIQUE(category, subject, label) key
+// and the loser gets ErrFactExists with the original row untouched.
+func TestStore_InsertFactIfAbsent(t *testing.T) {
+	cases := []struct {
+		name string
+		// inserts run sequentially against the same store; each entry
+		// is the expected error (nil = must succeed).
+		inserts   []*Fact
+		wantErrs  []error
+		wantValue string // persisted value after all inserts
+	}{
+		{
+			name: "fresh insert wins and reloads the row",
+			inserts: []*Fact{
+				{Category: "allergies", Subject: "alice", Label: "peanuts", Value: "severe", CreatedBy: "dep"},
+			},
+			wantErrs:  []error{nil},
+			wantValue: "severe",
+		},
+		{
+			name: "second insert on same key conflicts and preserves the original",
+			inserts: []*Fact{
+				{Category: "allergies", Subject: "alice", Label: "peanuts", Value: "first", CreatedBy: "dep"},
+				{Category: "allergies", Subject: "alice", Label: "peanuts", Value: "second", CreatedBy: "kid"},
+			},
+			wantErrs:  []error{nil, ErrFactExists},
+			wantValue: "first",
+		},
+		{
+			name: "unknown category is refused",
+			inserts: []*Fact{
+				{Category: "does_not_exist", Subject: "alice", Label: "x", Value: "y", CreatedBy: "dep"},
+			},
+			wantErrs: []error{ErrUnknownCategory},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _ := newTestStore(t)
+			ctx := context.Background()
+			for i, f := range tc.inserts {
+				err := s.InsertFactIfAbsent(ctx, f)
+				if !errors.Is(err, tc.wantErrs[i]) {
+					t.Fatalf("insert %d: want %v, got %v", i, tc.wantErrs[i], err)
+				}
+				if err == nil {
+					if f.ID == 0 {
+						t.Errorf("insert %d did not populate ID", i)
+					}
+					if f.CreatedBy != tc.inserts[i].CreatedBy {
+						t.Errorf("insert %d CreatedBy = %q, want %q", i, f.CreatedBy, tc.inserts[i].CreatedBy)
+					}
+				}
+			}
+			if tc.wantValue == "" {
+				return
+			}
+			got, err := s.ListFacts(ctx, FilterOpts{Category: "allergies", Subject: "alice"})
+			if err != nil {
+				t.Fatalf("list: %v", err)
+			}
+			if len(got) != 1 || got[0].Value != tc.wantValue {
+				t.Errorf("persisted = %+v, want exactly one fact with value %q", got, tc.wantValue)
 			}
 		})
 	}

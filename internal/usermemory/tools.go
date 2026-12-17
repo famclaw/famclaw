@@ -120,6 +120,21 @@ func hasDisallowedControlChar(s string, allowWhitespace bool) bool {
 	return false
 }
 
+// MaxValueChars is the maximum length of a memory value.
+const MaxValueChars = 2048
+
+// ValidMemoryValue reports whether s is an acceptable memory value:
+// non-empty, within MaxValueChars, and free of disallowed control
+// characters (tab and newline are permitted in free-text values).
+// Shared with the web handlers so HTTP-surface validation cannot drift
+// from the chat-tool validation.
+func ValidMemoryValue(s string) bool {
+	if s == "" || len(s) > MaxValueChars {
+		return false
+	}
+	return !hasDisallowedControlChar(s, true)
+}
+
 // HandleRemember dispatches the remember_user_memory tool.
 func HandleRemember(ctx context.Context, store *Store, userName, category, label, value string) (string, error) {
 	if category == "" || label == "" || value == "" {

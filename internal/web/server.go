@@ -37,6 +37,7 @@ import (
 	"github.com/famclaw/famclaw/internal/policy"
 	"github.com/famclaw/famclaw/internal/skillbridge"
 	"github.com/famclaw/famclaw/internal/store"
+	"github.com/famclaw/famclaw/internal/usermemory"
 	"github.com/famclaw/famclaw/internal/web/middleware"
 	"github.com/gorilla/websocket"
 )
@@ -58,6 +59,7 @@ type Server struct {
 	pool          *mcp.Pool             // MCP tool pool for agent tool calls
 	mcpScanner    skillbridge.Scanner
 	familyState   *familystate.Store // Phase 3.3 — nil disables /api/family-state/*
+	userMemory    *usermemory.Store  // per-user memories — nil disables /api/user-memories/*
 	staticHandler http.Handler       // embedded static file server
 	upgrader      websocket.Upgrader
 	cfgMu         sync.RWMutex                  // guards cfg during settings reads/writes
@@ -158,8 +160,10 @@ func NewServer(lifetimeCtx context.Context, cfg *config.Config, cfgPath string, 
 	identStore *identity.Store, evaluator *policy.Evaluator, clf *classifier.Classifier, notifier *notify.MultiNotifier,
 	skillRegistry *skillbridge.Registry, pool *mcp.Pool) *Server {
 	var fs *familystate.Store
+	var um *usermemory.Store
 	if db != nil {
 		fs = familystate.NewStore(db)
+		um = usermemory.NewStore(db)
 	}
 	s := &Server{
 		cfg:           cfg,
@@ -175,6 +179,7 @@ func NewServer(lifetimeCtx context.Context, cfg *config.Config, cfgPath string, 
 		pool:          pool,
 		skillRegistry: skillRegistry,
 		familyState:   fs,
+		userMemory:    um,
 		clients:       make(map[*websocket.Conn]*wsClient),
 	}
 	s.upgrader = websocket.Upgrader{
@@ -307,6 +312,8 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/api/family-state/facts/", s.protect(s.handleFamilyStateFact))
 	mux.Handle("/api/family-state/categories", s.protect(s.handleFamilyStateCategories))
 	mux.Handle("/api/family-state/categories/", s.protect(s.handleFamilyStateCategory))
+	mux.Handle("/api/user-memories", s.protect(s.handleUserMemories))
+	mux.Handle("/api/user-memories/", s.protect(s.handleUserMemoryItem))
 	mux.Handle("/api/settings", s.protectParent(s.handleSettings))
 	mux.Handle("/api/diagnostics", s.protectParent(s.handleDiagnostics))
 	mux.Handle("/api/setup/test-telegram", s.conditionalProtect(s.handleTestTelegram))

@@ -14,6 +14,7 @@ import (
 	"github.com/famclaw/famclaw/internal/familystate"
 	"github.com/famclaw/famclaw/internal/identity"
 	"github.com/famclaw/famclaw/internal/store"
+	"github.com/famclaw/famclaw/internal/usermemory"
 	"github.com/famclaw/famclaw/internal/web/middleware"
 )
 
@@ -34,13 +35,14 @@ func newFamilyStateTestServer(t *testing.T) (*Server, func()) {
 		cfg: &config.Config{
 			Users: []config.UserConfig{
 				{Name: "dep", DisplayName: "Dep", Role: "parent"},
-				{Name: "julia", DisplayName: "Julia", Role: "parent"},
-				{Name: "teo", DisplayName: "Teo", Role: "child", AgeGroup: "age_13_17"},
+				{Name: "p2", DisplayName: "P2", Role: "parent"},
+				{Name: "kid", DisplayName: "Kid", Role: "child", AgeGroup: "age_13_17"},
 			},
 		},
 		db:          db,
 		identStore:  identity.NewStore(db),
 		familyState: familystate.NewStore(db),
+		userMemory:  usermemory.NewStore(db),
 		sessions:    store.NewSessionStore(db.SQL()),
 		cfgMu:       sync.RWMutex{},
 	}

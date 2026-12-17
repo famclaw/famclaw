@@ -51,6 +51,10 @@
       font-weight:600;cursor:pointer;transition:opacity .15s;white-space:nowrap}
     .danger:hover{opacity:.85}
     .danger:active{opacity:.7}
+    .act{background:none;border:1px solid var(--c-border);color:var(--c-text);
+      padding:5px 12px;border-radius:8px;font-size:12px;font-weight:600;
+      cursor:pointer;white-space:nowrap}
+    .act:hover{background:var(--c-bg)}
 
     .err{margin:0;padding:10px 20px;background:#fee2e2;color:#991b1b;font-size:14px}
     .err:empty{display:none}
@@ -110,6 +114,17 @@
       </div>
     </section>
 
+    <section id="memories">
+      <div class="sec-head"><span class="sec-title">My memories</span> <span id="mem-cap" class="builtin"></span></div>
+      <div id="mem-err" class="err"></div>
+      <div class="table-scroll">
+        <table id="mem-table">
+          <thead><tr><th>Scope</th><th>Category</th><th>Label</th><th>Value</th><th>Updated</th><th></th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
     <section id="facts">
       <div class="sec-head"><span class="sec-title">Facts</span></div>
       <div id="fact-err" class="err"></div>
@@ -156,6 +171,23 @@ function makeDeleteButton(label, dataAttr, dataValue) {
   b.textContent = label;
   b.setAttribute(dataAttr, dataValue);
   return b;
+}
+
+function makeActionButton(label, action, id, value) {
+  const b = document.createElement('button');
+  b.className = 'act';
+  b.textContent = label;
+  b.setAttribute('data-action', action);
+  b.setAttribute('data-id', String(id));
+  if (value != null) b.setAttribute('data-value', value);
+  return b;
+}
+
+function scopeChip(scope) {
+  const span = document.createElement('span');
+  span.className = 'builtin';
+  span.textContent = scope;
+  return span;
 }
 
 async function refreshCategories() {
@@ -208,6 +240,52 @@ async function refreshFacts() {
     }
   } catch (e) {
     document.getElementById('fact-err').textContent = 'failed to load: ' + e.message;
+  }
+}
+
+async function refreshMemories() {
+  document.getElementById('mem-err').textContent = '';
+  try {
+    const data = await api('/api/user-memories');
+    const tbody = document.querySelector('#mem-table tbody');
+    while (tbody.firstChild) tbody.removeChild(tbody.firstChild);
+    document.getElementById('mem-cap').textContent =
+      data.personal.count + ' / ' + data.personal.cap;
+    for (const m of data.personal.memories || []) {
+      const tr = document.createElement('tr');
+      tr.appendChild(scopeChip('personal'));
+      tr.appendChild(cell(m.category));
+      tr.appendChild(cell(m.label));
+      const valueCell = cell(m.value);
+      valueCell.className = 'value';
+      tr.appendChild(valueCell);
+      tr.appendChild(cell(new Date(m.updated_at * 1000).toLocaleDateString()));
+      const actionCell = document.createElement('td');
+      actionCell.appendChild(makeActionButton('edit', 'edit', m.id, m.value));
+      actionCell.appendChild(document.createTextNode(' '));
+      actionCell.appendChild(makeActionButton('share', 'share', m.id));
+      actionCell.appendChild(document.createTextNode(' '));
+      const delBtn = makeDeleteButton('delete', 'data-id', String(m.id));
+      delBtn.setAttribute('data-action', 'delete');
+      actionCell.appendChild(delBtn);
+      tr.appendChild(actionCell);
+      tbody.appendChild(tr);
+    }
+    for (const f of data.shared.memories || []) {
+      const tr = document.createElement('tr');
+      tr.appendChild(scopeChip('shared'));
+      tr.appendChild(cell(f.category));
+      tr.appendChild(cell(f.label));
+      const valueCell = cell(f.value);
+      valueCell.className = 'value';
+      tr.appendChild(valueCell);
+      tr.appendChild(cell(f.created_by));
+      // Shared rows are managed in the Facts section; no row actions here.
+      tr.appendChild(cell(''));
+      tbody.appendChild(tr);
+    }
+  } catch (e) {
+    document.getElementById('mem-err').textContent = 'failed to load: ' + e.message;
   }
 }
 
@@ -278,8 +356,37 @@ document.querySelector('#fact-table').addEventListener('click', async e => {
   }
 });
 
+document.querySelector('#mem-table').addEventListener('click', async e => {
+  if (e.target.tagName !== 'BUTTON') return;
+  const id = e.target.getAttribute('data-id');
+  const action = e.target.getAttribute('data-action');
+  if (!id || !action) return;
+  try {
+    if (action === 'edit') {
+      const next = prompt('New value for this memory:', e.target.getAttribute('data-value') || '');
+      if (next == null) return;
+      await api('/api/user-memories/' + encodeURIComponent(id), {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ value: next }),
+      });
+    } else if (action === 'share') {
+      if (!confirm('Share this memory with the whole family?')) return;
+      await api('/api/user-memories/' + encodeURIComponent(id) + '/share', { method: 'POST' });
+    } else if (action === 'delete') {
+      if (!confirm('Delete this memory?')) return;
+      await api('/api/user-memories/' + encodeURIComponent(id), { method: 'DELETE' });
+    }
+    refreshMemories();
+    refreshFacts();
+  } catch (err) {
+    document.getElementById('mem-err').textContent = err.message;
+  }
+});
+
 refreshCategories();
 refreshFacts();
+refreshMemories();
 </script>
 </body>
 </html>

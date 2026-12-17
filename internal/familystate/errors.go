@@ -15,6 +15,11 @@ var ErrBuiltinCategory = errors.New("family_state: cannot delete a built-in cate
 // that does not exist in family_fact_categories.
 var ErrUnknownCategory = errors.New("family_state: unknown category")
 
+// ErrFactExists is returned by InsertFactIfAbsent when a fact row with
+// the same UNIQUE(category, subject, label) key already exists. The
+// existing row is left untouched.
+var ErrFactExists = errors.New("family_state: fact with this key already exists")
+
 // ErrUnknownSubject is returned when a fact's subject does not match
 // any name in config.Users and is not the literal 'family'.
 var ErrUnknownSubject = errors.New("family_state: subject must be a configured family member or 'family'")
