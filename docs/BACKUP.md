@@ -74,8 +74,9 @@ files), then for each target:
 1. Saves safety copies of the existing files as `<target>.pre-restore`
    (e.g. `famclaw.db.pre-restore`), preserving their modes via `cp -p`. The
    database's `-wal` bytes are preserved alongside (`famclaw.db-wal.pre-restore`)
-   so committed transactions are never implicitly dropped from the
-   pre-restore state.
+   whenever they exist — even if no main database file is present, so an
+   orphaned WAL's committed transactions are never destroyed — and are never
+   implicitly dropped from the pre-restore state.
 2. Stages the restored content in same-directory temp files.
 3. Only then removes the stale `-wal`/`-shm` sidecar files of the target
    database (they would otherwise shadow the restored state). Real restore
@@ -95,7 +96,9 @@ Copy the pair together — `famclaw.db.pre-restore` over the database and
 `famclaw.db-wal.pre-restore` over its `-wal` (SQLite rebuilds the `-shm`).
 Copying the main file alone silently drops the WAL-resident transactions.
 The restore prints this instruction with the exact paths whenever a `-wal`
-copy was taken.
+copy was taken. (If no main database existed before the restore — an
+orphaned WAL — there is nothing to pair it with; the restore says where the
+WAL bytes were preserved instead.)
 
 Restart the FamClaw service after restoring.
 

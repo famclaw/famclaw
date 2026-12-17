@@ -21,8 +21,9 @@
 #
 #   restore --from <backup-dir> --config <path> --db <path> [--dry-run]
 #       Verifies the backup first, then (unless --dry-run): saves safety
-#       `.pre-restore` copies of each existing target file (including the
-#       database's `-wal` bytes, so committed transactions are never dropped),
+#       `.pre-restore` copies of each existing target file (the database's
+#       `-wal` bytes are copied whenever they exist — even with no main DB
+#       file, so an orphaned WAL's committed transactions are never dropped),
 #       stages the restored content in same-directory temp files, and only
 #       then removes the stale `-wal`/`-shm` sidecars and swaps the restored
 #       files in via atomic `mv` (rename) — so a failure anywhere in the
@@ -312,7 +313,13 @@ cmd_restore() {
 
     if [ -f "$db" ]; then
         cp -p "$db" "$db.pre-restore"
-        if [ -f "$db-wal" ]; then cp -p "$db-wal" "$db-wal.pre-restore"; fi
+    fi
+    # The -wal safety copy is taken independently of the main file: an
+    # orphaned WAL (DB deleted/renamed by an operator or a prior failed
+    # operation) still holds committed transactions, and the sidecar cleanup
+    # below must not destroy bytes that have no other copy.
+    if [ -f "$db-wal" ]; then
+        cp -p "$db-wal" "$db-wal.pre-restore"
     fi
     if [ -f "$config" ]; then
         cp -p "$config" "$config.pre-restore"
@@ -343,10 +350,14 @@ cmd_restore() {
     # The -wal safety copy holds committed transactions that are NOT in
     # $db.pre-restore. Name both files explicitly: copying the main file back
     # alone would silently drop the WAL-resident ones.
-    if [ -f "$db-wal.pre-restore" ]; then
+    if [ -f "$db.pre-restore" ] && [ -f "$db-wal.pre-restore" ]; then
         echo "  rollback: to undo this restore, copy BOTH safety files back together:"
         echo "    cp -p '$db.pre-restore' '$db' && cp -p '$db-wal.pre-restore' '$db-wal'"
         echo "    (the -wal copy holds committed transactions; restoring the main file alone drops them)"
+    elif [ -f "$db-wal.pre-restore" ]; then
+        # Orphaned WAL: no main DB existed before this restore, so there is
+        # nothing to pair it with — just say where the bytes were preserved.
+        echo "  safety copy: $db-wal.pre-restore (pre-restore -wal bytes preserved; no main DB existed before this restore)"
     fi
     return 0
 }

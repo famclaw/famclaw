@@ -60,6 +60,9 @@
 #   C7  when a -wal safety copy was taken, the restore output names both
 #       files with the copy-back command — the WAL holds committed
 #       transactions the main-file copy alone would drop.
+#   C8  a -wal safety copy is taken even when no main DB file exists
+#       (orphaned WAL): the bytes are preserved, reported, and the stale
+#       sidecars are still removed; the restored DB is valid.
 #
 # Requires: bash, python3. Run: ./scripts/test-backup-restore.sh
 #
@@ -683,6 +686,23 @@ assert_zero "C7 restore with a WAL safety copy exits 0" "$rc"
 if printf '%s' "$out" | grep -q "rollback"; then ok "C7 output announces the rollback"; else bad "C7 output announces the rollback"; fi
 if printf '%s' "$out" | grep -qF "$CT7/famclaw.db-wal.pre-restore"; then ok "C7 instruction names the -wal safety copy"; else bad "C7 instruction names the -wal safety copy"; fi
 if printf '%s' "$out" | grep -qF "cp -p '$CT7/famclaw.db.pre-restore' '$CT7/famclaw.db'"; then ok "C7 instruction gives the copy-back command"; else bad "C7 instruction gives the copy-back command"; fi
+
+# C8 — a -wal safety copy is taken even when no main DB file exists
+# (orphaned WAL from an operator delete/rename or a prior failed operation):
+# the bytes must be preserved and reported, the stale sidecars still removed,
+# and the restored database must be valid.
+CT8="$W/ct8"; mkdir -p "$CT8"
+printf 'LIVE-CONFIG\n' > "$CT8/config.yaml"
+printf 'ORPHAN-WAL\n' > "$CT8/famclaw.db-wal"
+printf 'ORPHAN-SHM\n' > "$CT8/famclaw.db-shm"
+rc=0
+out=$(run_br "$BIN" restore --from "${SB:-/nonexistent}" --config "$CT8/config.yaml" --db "$CT8/famclaw.db" 2>&1) || rc=$?
+assert_zero "C8 restore with orphaned WAL exits 0" "$rc"
+assert_eq "C8 orphaned WAL bytes preserved" "$(cat "$CT8/famclaw.db-wal.pre-restore" 2>/dev/null || echo missing)" "ORPHAN-WAL"
+if printf '%s' "$out" | grep -qF "$CT8/famclaw.db-wal.pre-restore"; then ok "C8 output reports the preserved WAL copy"; else bad "C8 output reports the preserved WAL copy"; fi
+assert_eq "C8 stale live -wal removed" "$([ -f "$CT8/famclaw.db-wal" ] && echo yes || echo no)" "no"
+assert_eq "C8 stale live -shm removed" "$([ -f "$CT8/famclaw.db-shm" ] && echo yes || echo no)" "no"
+assert_eq "C8 restored DB readable (2 rows)" "$(db_count "$CT8/famclaw.db")" "2"
 
 # ── Summary ──────────────────────────────────────────────────────────────────
 echo
