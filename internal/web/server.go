@@ -309,6 +309,11 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/api/family-state/categories/", s.protect(s.handleFamilyStateCategory))
 	mux.Handle("/api/settings", s.protectParent(s.handleSettings))
 	mux.Handle("/api/diagnostics", s.protectParent(s.handleDiagnostics))
+	// Capability status (configured vs unavailable features). Session-gated
+	// but not management-gated: the payload is booleans + MCP counts only —
+	// never endpoints, tokens, keys or error text — so any household member
+	// may read it, mirroring the family-state read surface.
+	mux.Handle("/api/capabilities", s.protect(s.handleCapabilities))
 	mux.Handle("/api/setup/test-telegram", s.conditionalProtect(s.handleTestTelegram))
 	mux.Handle("/api/setup/test-discord", s.conditionalProtect(s.handleTestDiscord))
 	mux.Handle("/api/stream", s.protect(s.handleStream))

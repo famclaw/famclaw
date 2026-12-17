@@ -62,6 +62,15 @@
     pre.logs{padding:16px 20px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;
       font-size:12px;line-height:1.7;overflow-x:auto;white-space:pre-wrap;overflow-wrap:anywhere}
     .muted{color:var(--c-muted);font-size:12px}
+
+    /* Capabilities card — compact configured/unavailable grid. */
+    .cap-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));
+      gap:10px;padding:16px 20px}
+    .cap-item{display:flex;align-items:center;gap:8px;border:1px solid var(--c-border);
+      border-radius:10px;padding:10px 12px;background:var(--c-surface)}
+    .cap-name{font-size:13px;font-weight:600;flex:1;min-width:0}
+    .status.off{background:var(--c-bg);color:var(--c-muted)}
+    .cap-grid .err{grid-column:1/-1;border-radius:10px}
   </style>
 </head>
 <body>
@@ -72,6 +81,15 @@
   </header>
 
   <main>
+    <section>
+      <div class="sec-head">
+        <span class="sec-title">Capabilities</span>
+        <span class="muted">what is configured on this server</span>
+        <button class="refresh" id="cap-refresh">Refresh</button>
+      </div>
+      <div class="cap-grid" id="cap-grid"></div>
+    </section>
+
     <section>
       <div class="sec-head">
         <span class="sec-title">Tool health</span>
@@ -204,9 +222,62 @@ async function refresh() {
   }
 }
 
+// ── Capabilities card ───────────────────────────────────────────────────────
+// Renders GET /api/capabilities: boolean rows (configured vs unavailable)
+// plus the MCP total/started/failed aggregate. Every value goes through
+// textContent — nothing server-supplied is ever parsed as markup.
+
+function capPill(text, cls) {
+  const span = document.createElement('span');
+  span.className = 'status ' + cls;
+  span.textContent = text;
+  return span;
+}
+
+function capItem(name, pill) {
+  const div = document.createElement('div');
+  div.className = 'cap-item';
+  const n = document.createElement('span');
+  n.className = 'cap-name';
+  n.textContent = name;
+  div.appendChild(n);
+  div.appendChild(pill);
+  return div;
+}
+
+async function refreshCapabilities() {
+  const grid = document.getElementById('cap-grid');
+  const btn = document.getElementById('cap-refresh');
+  btn.disabled = true;
+  try {
+    const rep = await api('/api/capabilities');
+    while (grid.firstChild) grid.removeChild(grid.firstChild);
+    for (const c of rep.capabilities || []) {
+      grid.appendChild(capItem(c.label, capPill(c.detail, c.available ? 'ok' : 'off')));
+    }
+    const m = rep.mcp_servers || { total: 0, started: 0, failed: 0 };
+    if (m.total > 0) {
+      const cls = m.failed > 0 ? 'failed' : (m.started > 0 ? 'ok' : 'off');
+      let text = m.started + ' of ' + m.total + ' started';
+      if (m.failed > 0) text += ', ' + m.failed + ' failed';
+      grid.appendChild(capItem('MCP servers', capPill(text, cls)));
+    }
+  } catch (e) {
+    while (grid.firstChild) grid.removeChild(grid.firstChild);
+    const err = document.createElement('div');
+    err.className = 'err';
+    err.textContent = String(e.message || e);
+    grid.appendChild(err);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 document.getElementById('refresh').addEventListener('click', refresh);
 refresh();
 setInterval(refresh, 15000);
+document.getElementById('cap-refresh').addEventListener('click', refreshCapabilities);
+refreshCapabilities();
 </script>
 </body>
 </html>
