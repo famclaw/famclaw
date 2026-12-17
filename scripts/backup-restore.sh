@@ -142,6 +142,9 @@ cmd_backup() {
     fi
     [ -f "$config" ] || { echo "error: config file not found: $config" >&2; exit 1; }
     [ -f "$db" ]     || { echo "error: database file not found: $db" >&2; exit 1; }
+    # Resolve the source DB to an absolute path before the snapshot subshell
+    # changes cwd into $dest (see below).
+    db=$(cd "$(dirname "$db")" && pwd)/$(basename "$db")
     require_cmd sqlite3
     if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
         echo "error: no checksum tool available (checked sha256sum and shasum on PATH)" >&2
@@ -152,20 +155,31 @@ cmd_backup() {
     ts=$(date +%Y%m%d-%H%M%S)
     dest="$out/famclaw-backup-$ts"
     # Second-resolution timestamps can collide (scheduled + manual run in the
-    # same second). Refuse to write into an existing directory instead of
-    # silently destroying an earlier backup.
-    if [ -e "$dest" ]; then
-        echo "error: backup directory already exists: $dest" >&2
-        echo "       (a backup for this second is already present — refusing to overwrite)" >&2
+    # same second). Claim the directory with a plain `mkdir` (no -p), which is
+    # atomic: exactly one concurrent run wins, and the loser fails cleanly here
+    # instead of writing into (or later rm -rf'ing) the winner's backup.
+    if ! mkdir "$dest" 2>/dev/null; then
+        if [ -e "$dest" ]; then
+            echo "error: backup directory already exists: $dest" >&2
+            echo "       (a backup for this second is already present — refusing to overwrite)" >&2
+        else
+            echo "error: cannot create backup directory: $dest" >&2
+        fi
         exit 1
     fi
-    mkdir -p "$dest" || { echo "error: cannot create backup directory: $dest" >&2; exit 1; }
 
     # Online WAL-safe snapshot: `.backup` reads through the WAL, so a running
     # service does not corrupt the copy. Every failure path below discards
     # $dest so a half-written directory can never be verified or restored
     # later — a backup either is complete or does not exist.
-    if ! sqlite3 "$db" ".backup '$dest/famclaw.db'"; then
+    #
+    # The snapshot runs in a subshell cd'd into $dest so the .backup destination
+    # is the constant relative name 'famclaw.db': embedding $dest inside the
+    # dot-command's quoted SQL string would break (or silently mis-route) when
+    # the path contains an apostrophe, because the sqlite3 CLI tokenizer ends
+    # the quoted literal at the first unescaped quote. A constant literal has
+    # no quoting surface at all.
+    if ! (cd "$dest" && sqlite3 "$db" ".backup 'famclaw.db'"); then
         rm -rf "$dest"
         echo "error: sqlite3 .backup failed — discarded incomplete backup" >&2
         exit 1

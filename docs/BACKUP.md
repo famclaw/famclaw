@@ -40,8 +40,9 @@ A backup is all-or-nothing: any failure (missing checksum tool, failed copy,
 failed manifest generation) discards the half-written directory, so an
 incomplete backup can never be verified or restored later. If a directory for
 the current second already exists (two backups within the same second), the
-new run refuses to start rather than overwriting the earlier one — retry once
-the clock moves on.
+new run refuses to start rather than overwriting the earlier one — the claim
+is an atomic `mkdir`, so two runs started in the same second can never both
+write into the same directory. Retry once the clock moves on.
 
 ### Verify
 
@@ -99,7 +100,8 @@ Runs the full suite in isolated temp workdirs with stubbed `sqlite3`,
 `sha256sum`, and `shasum` (python3-backed), covering the happy path, WAL
 capture, fail-closed verification (empty/malformed manifests, DB-less backups,
 uncovered manifests, corrupted DB, non-`ok` integrity), the BSD-`sha256sum`-without-`-c`
-fallback, same-second collision refusal, discarded half-written backups,
-dry-run no-op guarantees, `.pre-restore` safety copies (including `-wal`
-bytes), stale `-wal`/`-shm` removal, and live-data preservation when restore
-staging fails.
+fallback, same-second collision refusal (including two concurrent runs, where
+exactly one must win), backups into out-paths containing apostrophes,
+discarded half-written backups, dry-run no-op guarantees, `.pre-restore`
+safety copies (including `-wal` bytes), stale `-wal`/`-shm` removal, and
+live-data preservation when restore staging fails.

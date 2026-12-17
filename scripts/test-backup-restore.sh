@@ -20,10 +20,15 @@
 #   A6  backup falls back to `shasum -a 256` when sha256sum is absent.
 #   A7  same-second timestamp collision: the second backup refuses to
 #       overwrite and the first backup survives intact.
+#   A7b two backups started concurrently in the same second: the atomic
+#       mkdir claim lets exactly one win, and the winner's backup verifies.
 #   A8  backup fails closed BEFORE creating anything when neither sha256sum
 #       nor shasum is on PATH (no leftover directory).
 #   A9  failed config copy discards the half-written backup directory
 #       (skipped gracefully when running as root, which bypasses 000 modes).
+#   A10 --out path containing an apostrophe: the snapshot destination is a
+#       constant relative name inside the claimed directory, so the CLI's
+#       dot-command tokenizer cannot mis-route the backup.
 #   B1  verify happy path.
 #   B2  verify fails on a corrupted (byte-flipped) backed-up DB.
 #   B3  verify fails closed on an EMPTY SHA256SUMS (both -c verifiers exit 0
@@ -90,7 +95,7 @@ file_mode() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }
 make_bindir() { # $1 = workdir → echoes bin dir
   local bin="$1/bin" t p
   mkdir -p "$bin"
-  for t in bash python3 date mkdir cp rm mv chmod cat tr wc dirname mktemp grep; do
+  for t in bash python3 date mkdir cp rm mv chmod cat tr wc dirname basename mktemp grep; do
     if p=$(command -v "$t" 2>/dev/null); then ln -sf "$p" "$bin/$t"; fi
   done
   printf '%s' "$bin"
@@ -104,14 +109,52 @@ make_bindir() { # $1 = workdir → echoes bin dir
 write_sqlite_stub() { # $1 = bindir
   cat > "$1/sqlite_stub.py" <<'PY'
 import os, sqlite3, sys
+
+def cli_args(s):
+    # Emulate the sqlite3 CLI dot-command tokenizer: whitespace separates
+    # args, '...' sections are literal, and adjacent sections concatenate
+    # into one arg — so an apostrophe inside a single-quoted path ends the
+    # literal early. That is the real CLI's failure mode; A10 pins it.
+    args, cur, have, i, n = [], [], False, 0, len(s)
+    while i < n:
+        c = s[i]
+        if c.isspace():
+            if have:
+                args.append("".join(cur))
+                cur, have = [], False
+            i += 1
+        elif c == "'":
+            i += 1
+            start = i
+            while i < n and s[i] != "'":
+                i += 1
+            cur.append(s[start:i])
+            have = True
+            i += 1  # skip the closing quote if present
+        else:
+            cur.append(c)
+            have = True
+            i += 1
+    if have:
+        args.append("".join(cur))
+    return args
+
 db, op = sys.argv[1], sys.argv[2]
 if op.startswith(".backup"):
     if os.environ.get("FAKE_SQLITE_BACKUP_FAIL") == "1":
         sys.stderr.write("stub: backup refused\n")
         sys.exit(1)
-    dest = op[len(".backup"):].strip().strip("'\"")
+    args = cli_args(op[len(".backup"):].strip())
+    if not args:
+        sys.stderr.write("stub: .backup requires a destination\n")
+        sys.exit(1)
     src = sqlite3.connect(db)
-    dst = sqlite3.connect(dest)
+    try:
+        dst = sqlite3.connect(args[0])
+    except sqlite3.Error as e:
+        sys.stderr.write("stub: %s\n" % e)
+        src.close()
+        sys.exit(1)
     src.backup(dst)
     dst.close()
     src.close()
@@ -388,6 +431,28 @@ rc=0; run_br "$BIN" verify "${B7:-/nonexistent}" >/dev/null 2>&1 || rc=$?
 assert_zero "A7 first backup still verifies" "$rc"
 ln -sf "$(command -v date)" "$BIN/date"
 
+# A7b — two backups started concurrently in the SAME second: the plain-mkdir
+# claim is atomic, so exactly one run wins; the loser exits non-zero without
+# writing (or removing) anything in the winner's directory.
+rm "$BIN/date"
+cat > "$BIN/date" <<'SH'
+#!/usr/bin/env bash
+echo "20261217-000001"
+SH
+chmod +x "$BIN/date"
+rc1=0; rc2=0
+run_br "$BIN" backup --config "$CFG" --db "$DB" --out "$W/out7b" >/dev/null 2>&1 & p1=$!
+run_br "$BIN" backup --config "$CFG" --db "$DB" --out "$W/out7b" >/dev/null 2>&1 & p2=$!
+wait "$p1" || rc1=$?
+wait "$p2" || rc2=$?
+wins=$(( (rc1 == 0) + (rc2 == 0) ))
+assert_eq "A7b exactly one concurrent backup wins" "$wins" "1"
+assert_eq "A7b exactly one backup dir remains" "$(ls -d "$W/out7b"/famclaw-backup-* 2>/dev/null | wc -l | tr -d ' ')" "1"
+B7B=$(ls -d "$W/out7b"/famclaw-backup-* 2>/dev/null | head -1 || true)
+rc=0; run_br "$BIN" verify "${B7B:-/nonexistent}" >/dev/null 2>&1 || rc=$?
+assert_zero "A7b winning backup verifies intact" "$rc"
+ln -sf "$(command -v date)" "$BIN/date"
+
 # A8 — no checksum tool on PATH: fail before creating anything
 mv "$BIN/sha256sum" "$W/sha256sum.hidden"
 mv "$BIN/shasum" "$W/shasum.hidden"
@@ -411,6 +476,22 @@ if [ "$(id -u)" -ne 0 ]; then
   assert_eq "A9 half-written backup discarded" "$(ls "$W/out9" 2>/dev/null | wc -l | tr -d ' ')" "0"
 else
   echo "  (skipped) A9 config-copy failure case — running as root"
+fi
+
+# A10 — --out path containing an apostrophe. The old code embedded the
+# destination inside the .backup dot-command's quoted SQL string; the sqlite3
+# CLI tokenizer ends the literal at the first apostrophe (and concatenates
+# adjacent fragments), so the backup would be silently mis-routed. The
+# snapshot must use a constant relative destination inside the claimed dir.
+rc=0
+out=$(run_br "$BIN" backup --config "$CFG" --db "$DB" --out "$W/O'Brien/backups" 2>&1) || rc=$?
+assert_zero "A10 backup into apostrophe out-path exits 0" "$rc"
+B10=$(ls -d "$W/O'Brien"/backups/famclaw-backup-* 2>/dev/null | head -1 || true)
+if [ -n "$B10" ]; then
+  rc=0; run_br "$BIN" verify "$B10" >/dev/null 2>&1 || rc=$?
+  assert_zero "A10 verify passes on apostrophe-path backup" "$rc"
+else
+  bad "A10 backup dir missing under apostrophe out-path"
 fi
 
 # ── Group B: verify ──────────────────────────────────────────────────────────
