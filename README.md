@@ -261,9 +261,14 @@ tools:
   web_fetch:
     enabled: true
     allowed_roles: [parent]   # role gate — checked when registering the tool
-    url_allowlist:            # REQUIRED — empty list denies all (SSRF guard).
-      - wikipedia.org         #   Subdomains of an allowed host match automatically.
-      - en.wikipedia.org
+    url_allowlist:            # host gate in allowlist mode; subdomains of a
+      - wikipedia.org         #   listed host match automatically. With no
+      - en.wikipedia.org      #   url_policy set: a non-empty list selects
+                              #   allowlist mode, an empty one resolves to
+                              #   denylist mode (kid-safe default — see
+                              #   docs/SECURITY_MODEL.md). An explicit
+                              #   url_policy: allowlist with an empty list
+                              #   fails boot.
     max_bytes: 262144         # 256 KB response cap
     timeout_seconds: 15
     block_private_networks: false  # opt-in: block loopback/RFC1918/ULA at the dialer
@@ -275,8 +280,8 @@ Defense in depth:
 
 - **Role gate** at registration — the tool is only added to the LLM's tool list for users in `allowed_roles`.
 - **OPA `tool_policy` rule** at the tool loop — `parent` and `age_13_17` are allowed; `under_8` and `age_8_12` are denied. Blocked calls never dispatch.
-- **URL allowlist** in `handleWebFetch` — only `http`/`https` schemes; the request host must equal an allowlist entry or be a subdomain of one. **An empty allowlist denies all fetches** (SSRF guard) — operators must list the hosts they trust. The same predicate is re-applied to every redirect target inside `webfetch.Fetch`.
-- **Private-network access** — By default FamClaw *allows* private-network access (it is a home-LAN product that must reach co-located SearXNG, Playwright, llama-server). The host allowlist still applies regardless. To block loopback/RFC1918/RFC4193 ULA at the dialer, set `tools.web_fetch.block_private_networks: true`.
+- **Host gate** in `handleWebFetch` — only `http`/`https` schemes. In **allowlist mode** the request host must equal an allowlist entry or be a subdomain of one (an explicit `url_policy: allowlist` with an empty list fails boot). When no `url_policy` is set, a non-empty `url_allowlist` selects allowlist mode and an empty one resolves to **denylist mode**: public hosts are allowed except the bundled kid-safe baseline, parent-added deny entries, and the W4 suspicious-site gate. The host predicate is re-applied to every redirect target inside `webfetch.Fetch`.
+- **Private-network access** — By default FamClaw *allows* private-network access (it is a home-LAN product that must reach co-located SearXNG, Playwright, llama-server). The host gate still applies regardless. To block loopback/RFC1918/RFC4193 ULA at the dialer, set `tools.web_fetch.block_private_networks: true`.
 - **Size + timeout caps** in `internal/webfetch` — `MaxBytes` enforced via `io.LimitReader`, redirect chain capped at 5 hops, request `Timeout` from config.
 
 The fetcher itself is in `internal/webfetch/`; the agent handler lives in `internal/agent/agent.go` (`handleWebFetch`).
@@ -300,7 +305,7 @@ Enable in `config.yaml`:
 ```yaml
 tools:
   web_fetch:
-    enabled: true              # required — web_search reuses web_fetch's host allowlist
+    enabled: true              # required — web_search reuses web_fetch's host gate
     url_allowlist:
       - localhost              # your SearXNG host (SearXNG provider only)
       - wikipedia.org
@@ -321,7 +326,7 @@ tools:
 - **Options C/D — Exa / Brave.** The same provider interface is designed for these second hosted indexes with the identical config shape (`provider` + API key); the adapters have not landed yet. An unimplemented (or unknown) `provider` value is a config error listing what is supported, so a typo never silently falls back to a different backend.
 - **Option E — hosted extraction (e.g. Firecrawl)** is a later *extraction* strengthening, not a `web_search` provider: it would send fetched page content to a hosted API only when the local fetch and the browser fallback both fail. It is not part of the search config today.
 
-**Host gate (SearXNG provider):** `web_search` is not independent — the default SearXNG provider requires `tools.web_fetch.enabled=true` and reuses the `tools.web_fetch.url_allowlist` as its host gate. The search endpoint host (e.g. `localhost`) must be allowlisted; an empty allowlist denies all searches. A hosted provider (`tavily`) has no operator-supplied endpoint, so neither `tools.web_fetch.enabled` nor a `url_allowlist` entry applies — the host gate covers user-supplied `web_fetch` targets, not the vendor's own API.
+**Host gate (SearXNG provider):** `web_search` is not independent — the default SearXNG provider requires `tools.web_fetch.enabled=true` and reuses web_fetch's mode-aware host gate. In allowlist mode the search endpoint host (e.g. `localhost`) must be allowlisted. When `url_allowlist` is empty (the resolved denylist default), the endpoint host is not blanket-denied — it goes through the full gate: the bundled baseline and parent deny entries apply, and a public-IP-literal endpoint (e.g. a VPS-hosted SearXNG) is routed to a one-time parent approval (`ask_parent`) before the first search succeeds. A hosted provider (`tavily`) has no operator-supplied endpoint, so neither `tools.web_fetch.enabled` nor a `url_allowlist` entry applies — the host gate covers user-supplied `web_fetch` targets, not the vendor's own API.
 
 **Dependency:** a running SearXNG instance (or any OpenSearch-compatible JSON search endpoint) for the default provider — install SearXNG via Docker or run it locally and point `endpoint` at its `search` JSON URL. For `provider: tavily`, no endpoint at all — just the `FAMCLAW_WEB_SEARCH_API_KEY` env var.
 
@@ -416,13 +421,13 @@ When `enabled` is not set (or `false`), a voice message is **not** silently drop
 
 ## Status
 
-**v0.11.2** — current release. **v0.12.0** — upcoming.
+**v0.17.1** — current release.
 
 ### What works
 
 | Feature | Status |
 |---------|--------|
-| **Policy gate** | OPA rules for input, tool calls, and output (90 Rego tests) |
+| **Policy gate** | OPA rules for input, tool calls, and output (126 Rego tests + a 35-case held-out age-tier safety eval in `internal/policy/safety_eval_test.go`) |
 | **Pipeline engine** | Composable stages: classify → policy → LLM → tools → output filter |
 | **Multi-backend LLM** | OpenAI-compatible: Ollama, llama.cpp, Groq, OpenAI, OpenRouter |
 | **Smart tool selection** | Token-budget-aware filtering, role+skill scoping |
@@ -478,6 +483,8 @@ See [AGENTS.md](./AGENTS.md) for the full build plan.
 CGO_ENABLED=0 go test ./... -count=1
 opa test internal/policy/policies/family/ internal/policy/policies/data/ -v
 ```
+
+The first command includes `TestSafetyEval_*` — a deterministic, offline held-out evaluation of the age-tier safety claims: 35 realistic prompts spread across every age tier (under_8, age_8_12, age_13_17, unknown-age fallback, adult), each scored against its own tier, with per-tier pass rates and explicit fail-closed invariants (no false-allow on restricted child prompts, safe prompts never blocked, benign help-seeking never hard-blocked, non-allow decisions always carry a reason).
 
 ### Integration
 
