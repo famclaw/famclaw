@@ -424,8 +424,14 @@ func TestResolveSubagentOutcome_FastFailureNotTimeout(t *testing.T) {
 			}(),
 			subCtx: func() context.Context {
 				ctx, cancel := context.WithTimeout(context.Background(), 1*time.Millisecond)
-				time.Sleep(5 * time.Millisecond)
-				cancel()
+				// Wait for the deadline to propagate deterministically.
+				// A fixed sleep races the timer goroutine under CI load:
+				// if the explicit cancel() below runs first, err becomes
+				// Canceled instead of DeadlineExceeded. cancel() stores
+				// err before closing Done, so once Done is closed the
+				// error is guaranteed set.
+				<-ctx.Done()
+				cancel() // no-op after the deadline fired
 				return ctx
 			}(),
 			wantState:  store.ResearchStatusTimedOut,
