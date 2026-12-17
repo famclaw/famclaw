@@ -265,6 +265,30 @@ func TestCapabilitiesStatusMapping(t *testing.T) {
 			want: map[string]bool{"vision": true},
 		},
 		{
+			name: "dangling vision profile does not enable vision",
+			mutate: func(s *Server) {
+				s.cfgMu.Lock()
+				s.cfg.LLM.VisionProfile = "ghost-profile"
+				s.cfg.LLM.Profiles = map[string]config.LLMProfile{
+					"visionish": {BaseURL: "http://localhost:11434", Model: "llava"},
+				}
+				s.cfgMu.Unlock()
+			},
+			want: map[string]bool{"vision": false},
+		},
+		{
+			name: "vision profile without endpoint does not enable vision",
+			mutate: func(s *Server) {
+				s.cfgMu.Lock()
+				s.cfg.LLM.VisionProfile = "keyless"
+				s.cfg.LLM.Profiles = map[string]config.LLMProfile{
+					"keyless": {BaseURL: "  ", Model: "llava"},
+				}
+				s.cfgMu.Unlock()
+			},
+			want: map[string]bool{"vision": false},
+		},
+		{
 			name: "transcription flag enables voice",
 			mutate: func(s *Server) {
 				s.cfgMu.Lock()
@@ -277,6 +301,50 @@ func TestCapabilitiesStatusMapping(t *testing.T) {
 			name: "web search flag enables search",
 			mutate: func(s *Server) {
 				s.cfgMu.Lock()
+				s.cfg.Tools.WebFetch.Enabled = true
+				s.cfg.Tools.WebSearch.Enabled = true
+				s.cfgMu.Unlock()
+			},
+			want: map[string]bool{"web_search": true},
+		},
+		{
+			name: "searxng search without the web_fetch host gate is unavailable",
+			mutate: func(s *Server) {
+				s.cfgMu.Lock()
+				s.cfg.Tools.WebSearch.Enabled = true
+				s.cfgMu.Unlock()
+			},
+			want: map[string]bool{"web_search": false},
+		},
+		{
+			name: "tavily search bypasses the web_fetch host gate",
+			mutate: func(s *Server) {
+				s.cfgMu.Lock()
+				s.cfg.Tools.WebSearch.Enabled = true
+				s.cfg.Tools.WebSearch.Provider = "tavily"
+				s.cfgMu.Unlock()
+			},
+			want: map[string]bool{"web_search": true},
+		},
+		{
+			name: "empty allowlist in allowlist mode closes the host gate",
+			mutate: func(s *Server) {
+				s.cfgMu.Lock()
+				s.cfg.Tools.WebFetch.Enabled = true
+				s.cfg.Tools.WebFetch.URLPolicy = "allowlist"
+				s.cfg.Tools.WebSearch.Enabled = true
+				s.cfg.Tools.Browser.Enabled = true
+				s.cfgMu.Unlock()
+			},
+			want: map[string]bool{"web_search": false, "browser": false},
+		},
+		{
+			name: "non-empty allowlist in allowlist mode opens the host gate",
+			mutate: func(s *Server) {
+				s.cfgMu.Lock()
+				s.cfg.Tools.WebFetch.Enabled = true
+				s.cfg.Tools.WebFetch.URLPolicy = "allowlist"
+				s.cfg.Tools.WebFetch.URLAllowlist = []string{"localhost"}
 				s.cfg.Tools.WebSearch.Enabled = true
 				s.cfgMu.Unlock()
 			},
@@ -286,10 +354,20 @@ func TestCapabilitiesStatusMapping(t *testing.T) {
 			name: "browser flag enables browser",
 			mutate: func(s *Server) {
 				s.cfgMu.Lock()
+				s.cfg.Tools.WebFetch.Enabled = true
 				s.cfg.Tools.Browser.Enabled = true
 				s.cfgMu.Unlock()
 			},
 			want: map[string]bool{"browser": true},
+		},
+		{
+			name: "browser without the web_fetch host gate is unavailable",
+			mutate: func(s *Server) {
+				s.cfgMu.Lock()
+				s.cfg.Tools.Browser.Enabled = true
+				s.cfgMu.Unlock()
+			},
+			want: map[string]bool{"browser": false},
 		},
 		{
 			name: "gateways enabled flip telegram and discord",
