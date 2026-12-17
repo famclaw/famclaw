@@ -168,8 +168,10 @@ sequenceDiagram
   end
 ```
 
-`event_key = sha256(calendar_scope + provider_event_id + normalized_start)` — stable across
-scans, restart-safe.
+`event_key = sha256(scope || 0x00 || provider_event_id || 0x00 || normalized_start)` —
+components are NUL-delimited so no `(scope, id, start)` triple can collide with another via
+delimiter-free concatenation (a collision would silently suppress a legitimate reminder
+through the `UNIQUE(watch, event_key, lead)` claim). Stable across scans, restart-safe.
 
 ## 7. Configuration schema (household YAML)
 
@@ -224,7 +226,8 @@ proactive:
 
 Validation follows `config.Validate` conventions (new `ProactiveConfig` section,
 `ValidateProactive`: leads parseable, quiet-hours well-formed, extract paths non-empty,
-`mcp_server` exists in `skills.mcp_servers`, quorum ≤ len(models) when set).
+`mcp_server` exists in `skills.mcp_servers`, `quorum ≤ len(models)` when `models` is
+non-empty, and `quorum == 1` when `models` is empty (default single llm client)).
 
 ## 8. Interfaces & contracts (Go sketches)
 
@@ -350,7 +353,10 @@ The optional `proactive.defaults` block seeds `proactive_prefs` on first boot
 ### Storage
 
 `reminder_feedback`: `reminder_id`, `event_key`, `user_name`, `signal`
-(`good|bad|inaccurate|snoozed|dismissed`), `note`, `created_at`. One row per
+(`good|bad|inaccurate|snoozed|dismissed`), `note`, `created_at`, with
+`UNIQUE(reminder_id, user_name, signal)` enforced in the migration so repeated reactions or
+repeated NL feedback upsert the latest note rather than duplicating rows (duplicates would
+skew the weekly digest and Phase-4 auto-tuning evidence). One row per
 (user, reminder, signal-type); truthful — never infers sentiment where none was given.
 
 ### Improvement loop (bounded)
