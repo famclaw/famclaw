@@ -151,6 +151,16 @@ approves the qualified identity. Historical decisions have unknown ordering
 relative to one another; a newly recorded decision can follow a historical one.
 Stop old-version writers before upgrading the approval database.
 
+To snapshot and restore household state (the SQLite database plus
+`config.yaml`) with an integrity-checked, manifest-verified backup:
+
+```bash
+scripts/backup-restore.sh backup --config config.yaml --db famclaw.db --out ~/backups
+```
+
+See [docs/BACKUP.md](./docs/BACKUP.md) for `verify`/`restore` usage and the
+test suite.
+
 ### Build from source
 ```bash
 git clone https://github.com/famclaw/famclaw
