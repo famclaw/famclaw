@@ -305,7 +305,7 @@ func TestUserMemories_Post_Share(t *testing.T) {
 			},
 		},
 		{
-			name: "child promotion refused", method: http.MethodPost, pathSuffix: "/share", user: "teo", wantStatus: http.StatusForbidden, wantSub: "forbidden",
+			name: "child promotion refused", method: http.MethodPost, pathSuffix: "/share", user: "kid", wantStatus: http.StatusForbidden, wantSub: "forbidden",
 			check: rowUntouched(),
 		},
 		{
