@@ -50,7 +50,9 @@ scripts/backup-restore.sh verify ~/backups/famclaw-backup-20261217-120000
 ```
 
 Fails closed on: a missing/empty/malformed `SHA256SUMS`, a checksum mismatch,
-a missing manifest entry file, or a backed-up database whose
+a missing manifest entry file, a backup missing `famclaw.db` or `config.yaml`
+(on disk or in the manifest — the `sqlite3` CLI would otherwise silently
+create an empty DB and report integrity `ok`), or a backed-up database whose
 `integrity_check` is not `ok`.
 
 ### Restore
@@ -95,8 +97,9 @@ Restart the FamClaw service after restoring.
 
 Runs the full suite in isolated temp workdirs with stubbed `sqlite3`,
 `sha256sum`, and `shasum` (python3-backed), covering the happy path, WAL
-capture, fail-closed verification (empty/malformed manifests, corrupted DB,
-non-`ok` integrity), the BSD-`sha256sum`-without-`-c` fallback, same-second
-collision refusal, discarded half-written backups, dry-run no-op guarantees,
-`.pre-restore` safety copies (including `-wal` bytes), stale `-wal`/`-shm`
-removal, and live-data preservation when restore staging fails.
+capture, fail-closed verification (empty/malformed manifests, DB-less backups,
+uncovered manifests, corrupted DB, non-`ok` integrity), the BSD-`sha256sum`-without-`-c`
+fallback, same-second collision refusal, discarded half-written backups,
+dry-run no-op guarantees, `.pre-restore` safety copies (including `-wal`
+bytes), stale `-wal`/`-shm` removal, and live-data preservation when restore
+staging fails.

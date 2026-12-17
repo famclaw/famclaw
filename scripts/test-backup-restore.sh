@@ -34,6 +34,10 @@
 #       even though checksums pass.
 #   B7  verify skips a BSD-style sha256sum that lacks `-c` (probe, not
 #       --version) and falls back to shasum -a 256.
+#   B8  verify fails on a DB-less backup (sqlite3 would otherwise silently
+#       create an empty DB and report integrity "ok").
+#   B9  verify fails when SHA256SUMS covers only config.yaml (a truncated
+#       manifest must not pass on its single valid entry).
 #   C1  restore happy path: targets replaced, stale -wal/-shm removed (with
 #       the -wal bytes preserved as .pre-restore), `.pre-restore` safety
 #       copies hold the OLD content, modes 0600.
@@ -86,7 +90,7 @@ file_mode() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }
 make_bindir() { # $1 = workdir → echoes bin dir
   local bin="$1/bin" t p
   mkdir -p "$bin"
-  for t in bash python3 date mkdir cp rm mv chmod cat tr wc dirname mktemp; do
+  for t in bash python3 date mkdir cp rm mv chmod cat tr wc dirname mktemp grep; do
     if p=$(command -v "$t" 2>/dev/null); then ln -sf "$p" "$bin/$t"; fi
   done
   printf '%s' "$bin"
@@ -456,6 +460,25 @@ write_broken_sha256sum_stub "$BIN"
 rc=0; run_br "$BIN" verify "$B6D" >/dev/null 2>&1 || rc=$?
 assert_zero "B7 verify works past a sha256sum lacking -c" "$rc"
 write_sha256sum_stub "$BIN"
+
+# B8 — DB-less backup must NOT verify OK: sqlite3 silently creates an empty
+# DB for a missing path, so the file must be checked before integrity_check.
+B8D="$W/b8"; mkdir -p "$B8D"
+cp "$B2D/config.yaml" "$B2D/SHA256SUMS" "$B8D/"
+rc=0
+out=$(run_br "$BIN" verify "$B8D" 2>&1) || rc=$?
+assert_nonzero "B8 verify fails on backup missing famclaw.db" "$rc"
+if printf '%s' "$out" | grep -qi "missing"; then ok "B8 error explains the missing DB"; else bad "B8 error explains the missing DB"; fi
+
+# B9 — manifest that covers only config.yaml must not pass: the ≥1-entry
+# check alone would accept a truncated SHA256SUMS.
+B9D="$W/b9"; mkdir -p "$B9D"
+cp "$B2D/famclaw.db" "$B2D/config.yaml" "$B9D/"
+( cd "$B9D" && "$BIN/sha256sum" config.yaml ) > "$B9D/SHA256SUMS"
+rc=0
+out=$(run_br "$BIN" verify "$B9D" 2>&1) || rc=$?
+assert_nonzero "B9 verify fails when manifest omits famclaw.db" "$rc"
+if printf '%s' "$out" | grep -qi "no entry"; then ok "B9 error explains uncovered manifest"; else bad "B9 error explains uncovered manifest"; fi
 
 # ── Group C: restore ─────────────────────────────────────────────────────────
 SRC="$W/src"; mkdir -p "$SRC"

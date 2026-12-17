@@ -14,7 +14,10 @@
 #       Verifies SHA256SUMS (fails closed on an empty or malformed manifest,
 #       using the same `-c` probe logic as scripts/update.sh so the BSD
 #       sha256sum variant that lacks `-c` is never trusted) and runs
-#       `PRAGMA integrity_check` on the backed-up database.
+#       `PRAGMA integrity_check` on the backed-up database. Fails closed if
+#       either artifact is missing on disk or not covered by a manifest
+#       entry (sqlite3 would otherwise silently create an empty DB for a
+#       missing path and report integrity "ok").
 #
 #   restore --from <backup-dir> --config <path> --db <path> [--dry-run]
 #       Verifies the backup first, then (unless --dry-run): saves safety
@@ -192,14 +195,28 @@ cmd_backup() {
 }
 
 cmd_verify() {
-    local dir="${1:-}"
+    local dir="${1:-}" f spec
     if [ -z "$dir" ]; then
         echo "error: verify requires a backup directory" >&2
         usage >&2
         exit 2
     fi
     [ -d "$dir" ] || { echo "error: backup directory not found: $dir" >&2; return 1; }
+    # Fail closed on missing artifacts: the sqlite3 CLI silently creates an
+    # empty database for a nonexistent path, and integrity_check on that
+    # fresh file returns "ok" — so a DB-less backup would otherwise verify
+    # as OK. Both artifacts must exist on disk AND be covered by the
+    # manifest (a truncated SHA256SUMS can still hold one valid entry).
+    for f in "famclaw.db" "config.yaml"; do
+        [ -f "$dir/$f" ] || { echo "error: backup missing $f: $dir/$f" >&2; return 1; }
+    done
     verify_sums "$dir" || return 1
+    for spec in 'famclaw\.db' 'config\.yaml'; do
+        if ! grep -qE "^[0-9a-fA-F]{64}  ${spec}$" "$dir/SHA256SUMS"; then
+            echo "error: SHA256SUMS has no entry for ${spec//\\./} — refusing to pass an uncovered backup" >&2
+            return 1
+        fi
+    done
     require_cmd sqlite3
     sqlite_ok "$dir/famclaw.db" || return 1
     echo "OK: $dir passed checksum and integrity verification"
