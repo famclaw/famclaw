@@ -107,6 +107,26 @@
     </section>
 
     <section>
+      <div class="sec-head">
+        <span class="sec-title">Answer quality</span>
+        <span class="muted">correlations are rating-time snapshots, not causation</span>
+      </div>
+      <div id="fb-empty" class="empty" hidden>No answer feedback recorded yet.</div>
+      <div class="table-scroll" id="fb-metrics" hidden>
+        <table id="fb-table">
+          <thead><tr><th>Metric</th><th>Value</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <div class="table-scroll" id="fb-recent-wrap" hidden>
+        <table id="fb-recent-table">
+          <thead><tr><th>Time</th><th>User</th><th>Rating</th><th>Correlated signals</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section>
       <div class="sec-head"><span class="sec-title">Recent MCP calls</span></div>
       <div class="table-scroll">
         <table id="calls-table">
@@ -215,6 +235,8 @@ async function refresh() {
     const logs = rep.recent_logs || [];
     document.getElementById('logs').textContent = logs.join('\n');
     document.getElementById('logs-empty').hidden = logs.length > 0;
+
+    renderFeedback(rep);
   } catch (e) {
     errBox.textContent = String(e.message || e);
   } finally {
@@ -270,6 +292,67 @@ async function refreshCapabilities() {
     grid.appendChild(err);
   } finally {
     btn.disabled = false;
+  }
+}
+
+// renderFeedback paints the answer-quality ledger summary. All values are
+// rendered via textContent (cell()) — safe against any server-supplied value.
+function renderFeedback(rep) {
+  const fb = rep.feedback;
+  const empty = document.getElementById('fb-empty');
+  const metrics = document.getElementById('fb-metrics');
+  const recentWrap = document.getElementById('fb-recent-wrap');
+  if (!fb) {
+    empty.hidden = false;
+    metrics.hidden = true;
+    recentWrap.hidden = true;
+    return;
+  }
+  empty.hidden = true;
+  metrics.hidden = false;
+
+  const body = document.querySelector('#fb-table tbody');
+  while (body.firstChild) body.removeChild(body.firstChild);
+  const rows = [
+    ['Ratings recorded', fb.total],
+    ['Up', fb.ups],
+    ['Down', fb.downs],
+    ['Down rate', Math.round((fb.down_rate || 0) * 100) + '%'],
+    ['Downs whose answer carried the provenance disclosure', fb.down_provenance_hits],
+    ['Downs that were a repeat-guard stuck message', fb.down_repeat_guard_hits],
+    ['Downs in conversations with a failed receipt', fb.down_receipt_failed],
+    ['Downs in conversations with an unknown receipt', fb.down_receipt_unknown],
+    ['Downs in conversations with a confirmed receipt', fb.down_receipt_confirmed],
+    ['Downs with MCP tool failures traced since the answer', fb.down_tool_failures],
+  ];
+  for (const [label, value] of rows) {
+    const tr = document.createElement('tr');
+    tr.appendChild(cell(label));
+    tr.appendChild(cell(value));
+    body.appendChild(tr);
+  }
+
+  const recent = rep.recent_feedback || [];
+  recentWrap.hidden = recent.length === 0;
+  const rBody = document.querySelector('#fb-recent-table tbody');
+  while (rBody.firstChild) rBody.removeChild(rBody.firstChild);
+  for (const e of recent) {
+    const tr = document.createElement('tr');
+    tr.appendChild(cell(fmtTime(e.created_at)));
+    tr.appendChild(cell(e.user_name));
+    const ratingTd = document.createElement('td');
+    const span = document.createElement('span');
+    span.className = 'status ' + (e.rating === 'up' ? 'ok' : 'failed');
+    span.textContent = e.rating === 'up' ? 'up' : 'down';
+    ratingTd.appendChild(span);
+    tr.appendChild(ratingTd);
+    const sig = [];
+    if (e.provenance_hit) sig.push('provenance note');
+    if (e.repeat_guard_hit) sig.push('repeat guard');
+    if (e.receipt_outcome) sig.push('receipt: ' + e.receipt_outcome);
+    if (e.tool_failures_since > 0) sig.push(e.tool_failures_since + ' tool failure(s) since answer');
+    tr.appendChild(cell(sig.length ? sig.join(', ') : '—'));
+    rBody.appendChild(tr);
   }
 }
 

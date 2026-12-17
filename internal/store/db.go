@@ -475,6 +475,27 @@ func (d *DB) migrate() error {
 			UNIQUE(schedule_id, occurrence_at)
 		);
 		CREATE INDEX IF NOT EXISTS idx_occurrences_schedule ON occurrences(schedule_id, occurrence_at);
+
+		-- Answer-quality feedback ledger: one row per rated assistant message
+		-- (message_id UNIQUE — re-rating replaces the row). Privacy-scoped: only
+		-- scope IDs, the rating, and the correlated-signal snapshot captured at
+		-- rating time are stored — never conversation content. Read-only
+		-- additive signal source for the parent diagnostics dashboard and the
+		-- future self-improvement loop.
+		CREATE TABLE IF NOT EXISTS answer_feedback (
+			id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+			user_name           TEXT NOT NULL,
+			conversation_id     TEXT NOT NULL,
+			message_id          INTEGER NOT NULL UNIQUE,
+			rating              TEXT NOT NULL,  -- up | down
+			provenance_hit      INTEGER NOT NULL DEFAULT 0,
+			repeat_guard_hit    INTEGER NOT NULL DEFAULT 0,
+			receipt_outcome     TEXT NOT NULL DEFAULT '',  -- '' | confirmed | failed | unknown
+			tool_failures_since INTEGER NOT NULL DEFAULT 0,
+			created_at          DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+		);
+		CREATE INDEX IF NOT EXISTS idx_answer_feedback_conv ON answer_feedback(conversation_id);
+		CREATE INDEX IF NOT EXISTS idx_answer_feedback_user ON answer_feedback(user_name);
 		`)
 	if err != nil {
 		return err

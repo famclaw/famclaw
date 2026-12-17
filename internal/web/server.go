@@ -825,8 +825,65 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 
 		case "ping":
 			s.sendWS(client, "pong", nil)
+		case "feedback":
+			s.handleFeedbackFrame(r.Context(), client, userCfg.Name, convID, msg.Payload)
 		}
 	}
+}
+
+// handleFeedbackFrame records a thumbs up/down for the most recent
+// assistant answer in the socket's current conversation. Scope is enforced
+// in the store: the message must be an assistant answer in a conversation
+// owned by the effective chat user, so a session can never rate another
+// member's answer. The correlated-signal snapshot the store cannot derive
+// itself (repeat-guard stuck message, MCP failures traced since the answer)
+// is computed here, where the constants and the tracer live. The ledger is
+// a passive Observe signal: nothing about this frame gates or mutates a
+// turn, and no conversation content is stored beyond what messages already
+// holds.
+func (s *Server) handleFeedbackFrame(ctx context.Context, client *wsClient, userName, convID string, raw json.RawMessage) {
+	ack := func(ok bool, errMsg string) {
+		p := map[string]any{"ok": ok}
+		if errMsg != "" {
+			p["error"] = errMsg
+		}
+		s.sendWS(client, "feedback_ack", p)
+	}
+	var payload struct {
+		Rating string `json:"rating"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		ack(false, "invalid feedback payload")
+		return
+	}
+	if payload.Rating != store.RatingUp && payload.Rating != store.RatingDown {
+		ack(false, "rating must be up or down")
+		return
+	}
+	if s.db == nil {
+		ack(false, "feedback store unavailable")
+		return
+	}
+	msg, err := s.db.LatestAssistantMessage(ctx, userName, convID)
+	if err != nil {
+		log.Printf("[ws] %s: feedback resolve error: %v", userName, err)
+		ack(false, "could not record feedback")
+		return
+	}
+	if msg == nil {
+		ack(false, "no answer to rate in this conversation yet")
+		return
+	}
+	signals := store.FeedbackSignals{
+		RepeatGuardHit:    agent.IsRepeatGuardStuckMessage(msg.Content),
+		ToolFailuresSince: s.getDiag().ToolFailuresSince(msg.CreatedAt),
+	}
+	if err := s.db.RecordAnswerFeedback(ctx, userName, msg.ID, payload.Rating, signals); err != nil {
+		log.Printf("[ws] %s: record feedback: %v", userName, err)
+		ack(false, "could not record feedback")
+		return
+	}
+	ack(true, "")
 }
 
 // allowedOrigin enforces the configured WebSocket origin policy on upgrades.
@@ -1283,10 +1340,21 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// diagnosticsPayload extends the diag report with the answer-quality
+// feedback ledger. Feedback is additive: when the ledger cannot be read
+// the plain diag.Report is served unchanged.
+type diagnosticsPayload struct {
+	diag.Report
+	Feedback       *store.FeedbackSummary `json:"feedback,omitempty"`
+	RecentFeedback []*store.FeedbackEntry `json:"recent_feedback,omitempty"`
+}
+
 // handleDiagnostics serves the self-diagnostics snapshot (tool health,
 // recent MCP call traces, recent redacted log lines) to parent sessions.
 // Route is mounted under s.protectParent; the handler never re-checks
 // auth. All content passes through diag's redaction before serialization.
+// The answer-quality feedback summary is merged in when the ledger is
+// readable; a ledger failure degrades to the plain report, never a 5xx.
 func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
 	d := s.getDiag()
 	if d == nil {
@@ -1296,7 +1364,22 @@ func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	logLines := queryInt(q.Get("logs"), 50, 200)
 	callLimit := queryInt(q.Get("calls"), 25, 100)
-	writeJSON(w, http.StatusOK, d.Report(logLines, callLimit))
+	rep := d.Report(logLines, callLimit)
+	var out any = rep
+	if s.db != nil {
+		summary, err := s.db.AnswerFeedbackSummary(r.Context())
+		if err != nil {
+			log.Printf("[diag] answer-feedback summary unavailable: %v", err)
+		} else {
+			recent, rerr := s.db.RecentAnswerFeedback(r.Context(), 20)
+			if rerr != nil {
+				log.Printf("[diag] recent answer feedback unavailable: %v", rerr)
+				recent = nil
+			}
+			out = diagnosticsPayload{Report: rep, Feedback: summary, RecentFeedback: recent}
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // queryInt parses an optional positive integer query parameter, applying

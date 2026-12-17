@@ -171,6 +171,22 @@ func (t *Tracer) ServerStats() []ServerCallStats {
 	return out
 }
 
+// FailuresSince counts failed calls recorded at or after t0 within the
+// held window. Evicted records are not counted, so the result is a lower
+// bound — used by the feedback ledger to snapshot "tool failures around
+// this answer" at rating time.
+func (t *Tracer) FailuresSince(t0 time.Time) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	n := 0
+	for _, r := range t.records {
+		if !r.OK && !r.Time.Before(t0) {
+			n++
+		}
+	}
+	return n
+}
+
 // truncate caps s at n bytes, backing off to the nearest rune boundary so
 // multi-byte UTF-8 is never split mid-rune (a byte-cut continuation would
 // serialize as invalid UTF-8 into the diagnostics JSON and chat report).

@@ -213,3 +213,19 @@ func turnHasToolSuccess(turn *agentcore.Turn) bool {
 func turnHasRecordedToolAttempt(turn *agentcore.Turn) bool {
 	return turn != nil && len(turn.ToolCalls) > 0
 }
+
+// IsRepeatGuardStuckMessage reports whether s is one of the repeat guard's
+// stuck-message replacements — optionally carrying the outbound provenance
+// disclosure prepended ahead of it (the note is prepended after the guard
+// replaces the output, so a flagged answer can read note + "\n\n" + stuck
+// message). The check is structural: it strips the known note prefix and
+// compares against the guard's own constants, never semantic analysis of
+// the answer. Used by the feedback ledger to correlate a down-rated answer
+// with a repeat-guard event.
+func IsRepeatGuardStuckMessage(s string) bool {
+	body := strings.TrimSpace(s)
+	body = strings.TrimSpace(strings.TrimPrefix(body, receipt.UnverifiedResultNote))
+	return body == repeatStuckMessage ||
+		body == repeatToolSucceededStuckMessage ||
+		body == repeatToolBlockedStuckMessage
+}
