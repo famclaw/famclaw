@@ -6,10 +6,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/famclaw/famclaw/internal/familystate"
 	"github.com/famclaw/famclaw/internal/usermemory"
+	"github.com/famclaw/famclaw/internal/web/middleware"
 )
 
 // listResponse mirrors the GET /api/user-memories payload.
@@ -385,4 +387,94 @@ func rowUntouched() func(t *testing.T, srv *Server, id int64, value string) {
 // cases below read cleanly.
 func contains(s, sub string) bool {
 	return strings.Contains(s, sub)
+}
+
+// TestUserMemories_Post_Share_ConcurrentCollision pins the race window
+// the store-level guard closes: two parents concurrently sharing
+// same-label memories must produce exactly one 200 and one 409 — never
+// two silent overwrites of the shared key (which would lose one
+// memory's content).
+func TestUserMemories_Post_Share_ConcurrentCollision(t *testing.T) {
+	srv, cleanup := newFamilyStateTestServer(t)
+	defer cleanup()
+
+	idA := seedMemory(t, srv, "dep", "preferences", "coffee", "first beans")
+	idB := seedMemory(t, srv, "p2", "preferences", "coffee", "second beans")
+	if idA == idB {
+		t.Fatalf("same-user upsert collision in test seeding: idA=%d idB=%d", idA, idB)
+	}
+
+	sidA, err := srv.sessions.Create(context.Background(), "dep", "127.0.0.1", "test")
+	if err != nil {
+		t.Fatalf("sessions.Create A: %v", err)
+	}
+	sidB, err := srv.sessions.Create(context.Background(), "p2", "127.0.0.1", "test")
+	if err != nil {
+		t.Fatalf("sessions.Create B: %v", err)
+	}
+
+	type result struct {
+		user string
+		id   int64
+		code int
+		body string
+	}
+	results := make([]result, 2)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	share := func(i int, user string, id int64, sid string) {
+		defer wg.Done()
+		<-start
+		req := httptest.NewRequest(http.MethodPost, "/api/user-memories/"+itoa(id)+"/share", nil)
+		req.AddCookie(&http.Cookie{Name: "famclaw_session", Value: sid})
+		rec := httptest.NewRecorder()
+		middleware.WithSession(srv.sessions)(http.HandlerFunc(srv.handleUserMemoryItem)).ServeHTTP(rec, req)
+		results[i] = result{user: user, id: id, code: rec.Code, body: rec.Body.String()}
+	}
+	wg.Add(2)
+	go share(0, "dep", idA, sidA)
+	go share(1, "p2", idB, sidB)
+	close(start)
+	wg.Wait()
+
+	wins, conflicts := 0, 0
+	for _, r := range results {
+		switch r.code {
+		case http.StatusOK:
+			wins++
+		case http.StatusConflict:
+			conflicts++
+			if !contains(r.body, "already exists") {
+				t.Errorf("conflict body %q missing %q", r.body, "already exists")
+			}
+		default:
+			t.Fatalf("unexpected status %d (body: %s)", r.code, r.body)
+		}
+	}
+	if wins != 1 || conflicts != 1 {
+		t.Fatalf("wins=%d conflicts=%d, want 1/1", wins, conflicts)
+	}
+
+	// Exactly one shared fact exists — the loser did not overwrite it.
+	facts, err := srv.familyState.ListFacts(context.Background(), familystate.FilterOpts{
+		Category: "shared_memories", Subject: "family",
+	})
+	if err != nil {
+		t.Fatalf("list facts: %v", err)
+	}
+	if len(facts) != 1 || facts[0].Label != "coffee" {
+		t.Fatalf("shared facts = %+v, want exactly one 'coffee'", facts)
+	}
+
+	// Move semantics held for both outcomes: the winner's personal row
+	// is gone, the loser's survives untouched.
+	for _, r := range results {
+		_, err := srv.userMemory.GetMemoryByID(context.Background(), r.user, r.id)
+		switch {
+		case r.code == http.StatusOK && err == nil:
+			t.Errorf("winner %s: personal row survived promotion", r.user)
+		case r.code == http.StatusConflict && err != nil:
+			t.Errorf("loser %s: personal row deleted on conflict: %v", r.user, err)
+		}
+	}
 }

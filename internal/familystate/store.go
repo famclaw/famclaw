@@ -233,37 +233,98 @@ func (s *Store) UpsertFact(ctx context.Context, f *Fact) error {
 	// Reload the persisted row so callers see exactly what's in the DB —
 	// on the conflict-update path, created_at and created_by come from
 	// the original insert, not the input or `now`.
-	var (
-		recurrence                                 sql.NullString
-		createdAt, updatedAt                       int64
-		id                                         int64
-		category, subject, label, value, createdBy string
-	)
-	if err := tx.QueryRowContext(ctx,
-		`SELECT id, category, subject, label, value, recurrence, created_by, created_at, updated_at
-		 FROM family_facts WHERE category = ? AND subject = ? AND label = ?`,
-		f.Category, f.Subject, f.Label).Scan(
-		&id, &category, &subject, &label, &value, &recurrence, &createdBy, &createdAt, &updatedAt); err != nil {
-		return fmt.Errorf("upsert fact reload: %w", err)
+	reloaded, err := reloadFactTx(ctx, tx, f.Category, f.Subject, f.Label)
+	if err != nil {
+		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("upsert fact commit: %w", err)
 	}
 
-	f.ID = id
-	f.Category = category
-	f.Subject = subject
-	f.Label = label
-	f.Value = value
-	if recurrence.Valid {
-		f.Recurrence = recurrence.String
-	} else {
-		f.Recurrence = ""
+	*f = reloaded
+	return nil
+}
+
+// InsertFactIfAbsent inserts a fact only when no row exists for the
+// UNIQUE(category, subject, label) key; a conflicting insert returns
+// ErrFactExists and leaves the existing row untouched. The existence
+// check and the insert are a single INSERT ... ON CONFLICT DO NOTHING
+// statement inside one transaction, so two concurrent callers can never
+// both win the same key (a check-then-insert across separate statements
+// would, because the HTTP server runs handlers concurrently).
+//
+// The category must exist (ErrUnknownCategory if not). On success *f is
+// fully reloaded from the persisted row, including its ID.
+func (s *Store) InsertFactIfAbsent(ctx context.Context, f *Fact) error {
+	tx, err := s.db.SQL().BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("insert fact if absent begin: %w", err)
 	}
-	f.CreatedBy = createdBy
+	defer func() { _ = tx.Rollback() }()
+
+	var exists int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT 1 FROM family_fact_categories WHERE name = ?`, f.Category).Scan(&exists); err == sql.ErrNoRows {
+		return ErrUnknownCategory
+	} else if err != nil {
+		return fmt.Errorf("insert fact if absent category check: %w", err)
+	}
+
+	now := time.Now().Unix()
+	var rec sql.NullString
+	if f.Recurrence != "" {
+		rec = sql.NullString{String: f.Recurrence, Valid: true}
+	}
+	res, err := tx.ExecContext(ctx,
+		`INSERT INTO family_facts (category, subject, label, value, recurrence, created_by, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(category, subject, label) DO NOTHING`,
+		f.Category, f.Subject, f.Label, f.Value, rec, f.CreatedBy, now, now)
+	if err != nil {
+		return fmt.Errorf("insert fact if absent: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("insert fact if absent rows affected: %w", err)
+	}
+	if n == 0 {
+		return ErrFactExists
+	}
+
+	reloaded, err := reloadFactTx(ctx, tx, f.Category, f.Subject, f.Label)
+	if err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("insert fact if absent commit: %w", err)
+	}
+
+	*f = reloaded
+	return nil
+}
+
+// reloadFactTx reads back the persisted row for a UNIQUE key inside an
+// open transaction, so callers see exactly what's in the DB.
+func reloadFactTx(ctx context.Context, tx *sql.Tx, category, subject, label string) (Fact, error) {
+	var (
+		f                    Fact
+		recurrence           sql.NullString
+		createdAt, updatedAt int64
+	)
+	if err := tx.QueryRowContext(ctx,
+		`SELECT id, category, subject, label, value, recurrence, created_by, created_at, updated_at
+		 FROM family_facts WHERE category = ? AND subject = ? AND label = ?`,
+		category, subject, label).Scan(
+		&f.ID, &f.Category, &f.Subject, &f.Label, &f.Value,
+		&recurrence, &f.CreatedBy, &createdAt, &updatedAt); err != nil {
+		return Fact{}, fmt.Errorf("reload fact: %w", err)
+	}
 	f.CreatedAt = time.Unix(createdAt, 0)
 	f.UpdatedAt = time.Unix(updatedAt, 0)
-	return nil
+	if recurrence.Valid {
+		f.Recurrence = recurrence.String
+	}
+	return f, nil
 }
 
 // ListFacts returns facts ordered by category, subject, label.

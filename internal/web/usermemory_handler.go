@@ -276,26 +276,12 @@ func (s *Server) userMemoryShare(w http.ResponseWriter, r *http.Request, user st
 		http.Error(w, "shared fact value too long (max 512 chars)", http.StatusBadRequest)
 		return
 	}
-	// Collision guard: UpsertFact overwrites on (category, subject, label),
-	// so an existing shared fact with this label must be refused (409)
-	// rather than silently replaced. The manager resolves it by deleting
-	// or editing the existing shared fact first. Single-process SQLite
-	// serializes these requests, so check-then-insert is safe here.
-	existing, err := s.familyState.ListFacts(r.Context(), familystate.FilterOpts{
-		Category: sharedMemoriesCategory,
-		Subject:  sharedMemorySubject,
-	})
-	if err != nil {
-		jsonErr(w, err, http.StatusInternalServerError)
-		return
-	}
-	for _, f := range existing {
-		if f.Label == m.Label {
-			http.Error(w, "a shared fact with this label already exists", http.StatusConflict)
-			return
-		}
-	}
-
+	// Collision guard, atomic at the store layer: InsertFactIfAbsent
+	// runs the existence check and the insert as a single statement in
+	// one transaction, so two concurrent shares of same-label memories
+	// cannot both overwrite the shared key. The loser gets 409 and
+	// keeps its personal row; the manager resolves the collision by
+	// deleting or editing the existing shared fact first.
 	actor := s.actorName(r.Context())
 	f := familystate.Fact{
 		Category:  sharedMemoriesCategory,
@@ -304,7 +290,11 @@ func (s *Server) userMemoryShare(w http.ResponseWriter, r *http.Request, user st
 		Value:     m.Value,
 		CreatedBy: actor,
 	}
-	if err := s.familyState.UpsertFact(r.Context(), &f); err != nil {
+	if err := s.familyState.InsertFactIfAbsent(r.Context(), &f); err != nil {
+		if errors.Is(err, familystate.ErrFactExists) {
+			http.Error(w, "a shared fact with this label already exists", http.StatusConflict)
+			return
+		}
 		if errors.Is(err, familystate.ErrUnknownCategory) {
 			http.Error(w, "shared_memories category missing", http.StatusInternalServerError)
 			return

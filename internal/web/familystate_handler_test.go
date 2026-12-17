@@ -35,7 +35,7 @@ func newFamilyStateTestServer(t *testing.T) (*Server, func()) {
 		cfg: &config.Config{
 			Users: []config.UserConfig{
 				{Name: "dep", DisplayName: "Dep", Role: "parent"},
-				{Name: "julia", DisplayName: "Julia", Role: "parent"},
+				{Name: "p2", DisplayName: "P2", Role: "parent"},
 				{Name: "kid", DisplayName: "Kid", Role: "child", AgeGroup: "age_13_17"},
 			},
 		},
