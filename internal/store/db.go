@@ -636,9 +636,10 @@ func (d *DB) migrate() error {
 		  ('allergies', 'Per-person allergies and severity. Always visible to the assistant for safety.', 1, 1, ?, ?),
 		  ('dietary_restrictions', 'Per-person or family dietary patterns (vegetarian, kosher, halal, gluten-free, etc.). Always visible to the assistant.', 1, 1, ?, ?),
 		  ('important_dates', 'Birthdays, anniversaries, recurring family events. Read on demand. Phase 3.1 reminders read this table.', 0, 1, ?, ?),
-		  ('pets', 'Family pets — names, species, notes. Read on demand.', 0, 1, ?, ?)
+		  ('pets', 'Family pets — names, species, notes. Read on demand.', 0, 1, ?, ?),
+		  ('shared_memories', 'Personal memories explicitly promoted to shared family scope. Read on demand.', 0, 1, ?, ?)
 		ON CONFLICT(name) DO NOTHING`,
-		now, now, now, now, now, now, now, now); err != nil {
+		now, now, now, now, now, now, now, now, now, now); err != nil {
 		return fmt.Errorf("migrate seed family_fact_categories: %w", err)
 	}
 

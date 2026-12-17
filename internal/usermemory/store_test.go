@@ -3,8 +3,10 @@ package usermemory
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -156,8 +158,12 @@ func TestStore_DeleteMemory(t *testing.T) {
 	}
 
 	// Delete by ID
-	if err := s.DeleteMemory(ctx, "alice", m.ID); err != nil {
+	deleted, err := s.DeleteMemory(ctx, "alice", m.ID)
+	if err != nil {
 		t.Fatalf("delete: %v", err)
+	}
+	if !deleted {
+		t.Errorf("delete own row: deleted = false, want true")
 	}
 
 	memories, err := s.ListMemories(ctx, "alice", "")
@@ -168,9 +174,13 @@ func TestStore_DeleteMemory(t *testing.T) {
 		t.Errorf("expected 0 memories after delete, got %d", len(memories))
 	}
 
-	// Delete non-existent should be idempotent
-	if err := s.DeleteMemory(ctx, "alice", 9999); err != nil {
-		t.Errorf("delete non-existent should be idempotent: %v", err)
+	// Delete non-existent should report false, not fail.
+	deleted, err = s.DeleteMemory(ctx, "alice", 9999)
+	if err != nil {
+		t.Errorf("delete non-existent should not error: %v", err)
+	}
+	if deleted {
+		t.Errorf("delete non-existent: deleted = true, want false")
 	}
 
 	// Delete by label
@@ -194,6 +204,113 @@ func TestStore_DeleteMemory(t *testing.T) {
 	}
 	if len(memories) != 0 {
 		t.Errorf("expected 0 memories after delete by label, got %d", len(memories))
+	}
+}
+
+// TestStore_ScopedMutations_CrossUserDenial is the store-level guarantee the
+// web handlers rely on: every mutation is scoped by user_name, so acting as
+// another user can never read, update, or delete a row.
+func TestStore_ScopedMutations_CrossUserDenial(t *testing.T) {
+	cases := []struct {
+		name string
+		fn   func(t *testing.T, s *Store, ctx context.Context, id int64)
+	}{
+		{
+			name: "delete another user's row reports not-deleted",
+			fn: func(t *testing.T, s *Store, ctx context.Context, id int64) {
+				deleted, err := s.DeleteMemory(ctx, "bob", id)
+				if err != nil {
+					t.Fatalf("delete: %v", err)
+				}
+				if deleted {
+					t.Errorf("deleted = true for another user's row, want false")
+				}
+			},
+		},
+		{
+			name: "update another user's row reports not-updated",
+			fn: func(t *testing.T, s *Store, ctx context.Context, id int64) {
+				updated, err := s.UpdateMemoryValue(ctx, "bob", id, "hijacked")
+				if err != nil {
+					t.Fatalf("update: %v", err)
+				}
+				if updated {
+					t.Errorf("updated = true for another user's row, want false")
+				}
+			},
+		},
+		{
+			name: "get another user's row returns ErrNoRows",
+			fn: func(t *testing.T, s *Store, ctx context.Context, id int64) {
+				got, err := s.GetMemoryByID(ctx, "bob", id)
+				if !errors.Is(err, sql.ErrNoRows) {
+					t.Fatalf("err = %v, want sql.ErrNoRows", err)
+				}
+				if got != nil {
+					t.Errorf("got = %+v, want nil", got)
+				}
+			},
+		},
+		{
+			name: "owner mutations still succeed after denial",
+			fn: func(t *testing.T, s *Store, ctx context.Context, id int64) {
+				updated, err := s.UpdateMemoryValue(ctx, "alice", id, "black, no sugar")
+				if err != nil {
+					t.Fatalf("update: %v", err)
+				}
+				if !updated {
+					t.Fatalf("updated = false for own row, want true")
+				}
+				got, err := s.GetMemoryByID(ctx, "alice", id)
+				if err != nil {
+					t.Fatalf("get: %v", err)
+				}
+				if got.Value != "black, no sugar" {
+					t.Errorf("value = %q, want %q", got.Value, "black, no sugar")
+				}
+				deleted, err := s.DeleteMemory(ctx, "alice", id)
+				if err != nil {
+					t.Fatalf("delete: %v", err)
+				}
+				if !deleted {
+					t.Errorf("deleted = false for own row, want true")
+				}
+				// Deleted rows must not resurrect through search or snapshot.
+				found, err := s.SearchMemories(ctx, "alice", "", "no sugar")
+				if err != nil {
+					t.Fatalf("search: %v", err)
+				}
+				if len(found) != 0 {
+					t.Errorf("search resurrected deleted memory: %+v", found)
+				}
+				snap, err := s.AlwaysInjectedSnapshot(ctx, "alice")
+				if err != nil {
+					t.Fatalf("snapshot: %v", err)
+				}
+				if !snap.IsEmpty() {
+					t.Errorf("snapshot resurrected deleted memory: %+v", snap)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dbPath := filepath.Join(t.TempDir(), "scoped.db")
+			db, err := store.Open(dbPath)
+			if err != nil {
+				t.Fatalf("open db: %v", err)
+			}
+			defer db.Close()
+
+			s := NewStore(db)
+			ctx := context.Background()
+			m := &Memory{UserName: "alice", Category: "preferences", Label: "coffee", Value: "black"}
+			if err := s.UpsertMemory(ctx, m); err != nil {
+				t.Fatalf("upsert: %v", err)
+			}
+			tc.fn(t, s, ctx, m.ID)
+		})
 	}
 }
 
@@ -364,7 +481,7 @@ func TestStore_UpsertEnforcesPerUserCap(t *testing.T) {
 	ctx := context.Background()
 
 	// Upsert well over the cap for one user; distinct labels => distinct rows.
-	total := maxMemoriesPerUser + 25
+	total := MaxMemoriesPerUser + 25
 	for i := 0; i < total; i++ {
 		m := &Memory{
 			UserName: "dep",
@@ -381,11 +498,11 @@ func TestStore_UpsertEnforcesPerUserCap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list: %v", err)
 	}
-	if len(got) != maxMemoriesPerUser {
-		t.Fatalf("per-user cap not enforced: got %d memories, want %d", len(got), maxMemoriesPerUser)
+	if len(got) != MaxMemoriesPerUser {
+		t.Fatalf("per-user cap not enforced: got %d memories, want %d", len(got), MaxMemoriesPerUser)
 	}
 	// Survivors must be the most-recently-upserted (highest labels); the oldest were evicted.
-	cutoff := fmt.Sprintf("k%04d", total-maxMemoriesPerUser)
+	cutoff := fmt.Sprintf("k%04d", total-MaxMemoriesPerUser)
 	for _, m := range got {
 		if m.Label < cutoff {
 			t.Errorf("evicted wrong rows: found stale label %q (should have been evicted)", m.Label)

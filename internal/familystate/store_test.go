@@ -35,6 +35,7 @@ func TestListCategories_SeededBuiltins(t *testing.T) {
 		"dietary_restrictions": true,
 		"important_dates":      true,
 		"pets":                 true,
+		"shared_memories":      true,
 	}
 	if len(cats) != len(wantNames) {
 		t.Fatalf("got %d categories, want %d", len(cats), len(wantNames))

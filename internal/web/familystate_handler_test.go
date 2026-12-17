@@ -14,6 +14,7 @@ import (
 	"github.com/famclaw/famclaw/internal/familystate"
 	"github.com/famclaw/famclaw/internal/identity"
 	"github.com/famclaw/famclaw/internal/store"
+	"github.com/famclaw/famclaw/internal/usermemory"
 	"github.com/famclaw/famclaw/internal/web/middleware"
 )
 
@@ -41,6 +42,7 @@ func newFamilyStateTestServer(t *testing.T) (*Server, func()) {
 		db:          db,
 		identStore:  identity.NewStore(db),
 		familyState: familystate.NewStore(db),
+		userMemory:  usermemory.NewStore(db),
 		sessions:    store.NewSessionStore(db.SQL()),
 		cfgMu:       sync.RWMutex{},
 	}

@@ -33,12 +33,15 @@ type Memory struct {
 	UpdatedAt time.Time
 }
 
+// MaxMemoriesPerUser is the per-user memory cap. UpsertMemory evicts the
+// least-recently-updated rows beyond this count; the web UI surfaces the
+// count against this cap (e.g. "X / 100").
+const MaxMemoriesPerUser = 100
+
 // UpsertMemory inserts or updates a memory row.
 // UNIQUE(user_name, category, label) determines upsert key;
 // value/updated_at overwritten on conflict.
 // On return, *m is fully reloaded from the persisted row.
-const maxMemoriesPerUser = 100
-
 func (s *Store) UpsertMemory(ctx context.Context, m *Memory) error {
 	tx, err := s.db.SQL().BeginTx(ctx, nil)
 	if err != nil {
@@ -83,7 +86,7 @@ func (s *Store) UpsertMemory(ctx context.Context, m *Memory) error {
 			WHERE user_name = ?
 			ORDER BY updated_at DESC, id DESC
 			LIMIT ?
-		)`, m.UserName, m.UserName, maxMemoriesPerUser); err != nil {
+		)`, m.UserName, m.UserName, MaxMemoriesPerUser); err != nil {
 		return fmt.Errorf("upsert memory evict: %w", err)
 	}
 
@@ -187,14 +190,57 @@ func escapeLike(s string) string {
 	return b.String()
 }
 
-// DeleteMemory removes one memory row by id for the given user.
-// Returns nil if the row didn't exist (idempotent).
-func (s *Store) DeleteMemory(ctx context.Context, userName string, id int64) error {
-	if _, err := s.db.SQL().ExecContext(ctx,
-		`DELETE FROM user_memories WHERE id = ? AND user_name = ?`, id, userName); err != nil {
-		return fmt.Errorf("delete memory: %w", err)
+// DeleteMemory removes one memory row by id, scoped to userName so a caller
+// can never delete another user's row. Returns whether a row was deleted
+// (false when the id didn't exist or belonged to another user).
+func (s *Store) DeleteMemory(ctx context.Context, userName string, id int64) (bool, error) {
+	res, err := s.db.SQL().ExecContext(ctx,
+		`DELETE FROM user_memories WHERE id = ? AND user_name = ?`, id, userName)
+	if err != nil {
+		return false, fmt.Errorf("delete memory: %w", err)
 	}
-	return nil
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("delete memory rows affected: %w", err)
+	}
+	return n > 0, nil
+}
+
+// UpdateMemoryValue replaces the value of one memory row, scoped to userName
+// so a caller can never update another user's row. Returns whether a row was
+// updated (false when the id didn't exist or belonged to another user).
+func (s *Store) UpdateMemoryValue(ctx context.Context, userName string, id int64, value string) (bool, error) {
+	res, err := s.db.SQL().ExecContext(ctx,
+		`UPDATE user_memories SET value = ?, updated_at = ? WHERE id = ? AND user_name = ?`,
+		value, time.Now().Unix(), id, userName)
+	if err != nil {
+		return false, fmt.Errorf("update memory value: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("update memory value rows affected: %w", err)
+	}
+	return n > 0, nil
+}
+
+// GetMemoryByID returns one memory row by id, scoped to userName. Returns
+// sql.ErrNoRows when the id doesn't exist or belongs to another user.
+func (s *Store) GetMemoryByID(ctx context.Context, userName string, id int64) (*Memory, error) {
+	var m Memory
+	var createdAt, updatedAt int64
+	err := s.db.SQL().QueryRowContext(ctx, `
+		SELECT id, user_name, category, label, value, created_at, updated_at
+		FROM user_memories WHERE id = ? AND user_name = ?`, id, userName).Scan(
+		&m.ID, &m.UserName, &m.Category, &m.Label, &m.Value, &createdAt, &updatedAt)
+	if err == sql.ErrNoRows {
+		return nil, sql.ErrNoRows
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get memory by id: %w", err)
+	}
+	m.CreatedAt = time.Unix(createdAt, 0)
+	m.UpdatedAt = time.Unix(updatedAt, 0)
+	return &m, nil
 }
 
 // DeleteMemoryByKey removes a memory by user_name, category, label.

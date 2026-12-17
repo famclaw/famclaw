@@ -64,8 +64,11 @@ func TestFamilyStatePageDesignContract(t *testing.T) {
 		{"header nav button style", "header .nav-btn{"},
 		{"categories section id", `<section id="categories">`},
 		{"facts section id", `<section id="facts">`},
+		{"memories section id", `<section id="memories">`},
 		{"categories sec-head", `<div class="sec-head"><span class="sec-title">Categories</span></div>`},
 		{"facts sec-head", `<div class="sec-head"><span class="sec-title">Facts</span></div>`},
+		{"memories sec-head", `<div class="sec-head"><span class="sec-title">My memories</span>`},
+		{"memories table id", `<table id="mem-table">`},
 		{"back-link", `<a class="nav-btn" href="/">← Dashboard</a>`},
 	}
 	for _, tc := range cases {
@@ -79,8 +82,8 @@ func TestFamilyStatePageDesignContract(t *testing.T) {
 	// Each card wraps its table in exactly one .sec-head and one
 	// .table-scroll — count so a section losing its wrapper is caught.
 	for _, cls := range []string{`class="sec-head"`, `class="table-scroll"`} {
-		if got := strings.Count(src, cls); got != 2 {
-			t.Errorf("count of %s = %d, want 2 (one per section)", cls, got)
+		if got := strings.Count(src, cls); got != 3 {
+			t.Errorf("count of %s = %d, want 3 (one per section)", cls, got)
 		}
 	}
 }
@@ -127,6 +130,7 @@ func TestFamilyStatePageFetchPathsAreRouted(t *testing.T) {
 	known := map[string]bool{
 		"/api/family-state/categories": true,
 		"/api/family-state/facts":      true,
+		"/api/user-memories":           true,
 	}
 	seen := map[string]bool{}
 	for _, m := range matches {
@@ -137,7 +141,7 @@ func TestFamilyStatePageFetchPathsAreRouted(t *testing.T) {
 		}
 		seen[p] = true
 	}
-	for _, p := range []string{"/api/family-state/categories", "/api/family-state/facts"} {
+	for _, p := range []string{"/api/family-state/categories", "/api/family-state/facts", "/api/user-memories"} {
 		if !seen[p] {
 			t.Errorf("page no longer fetches %s", p)
 		}
@@ -146,7 +150,7 @@ func TestFamilyStatePageFetchPathsAreRouted(t *testing.T) {
 	srv, cleanup := newFamilyStateTestServer(t)
 	defer cleanup()
 	h := srv.Handler()
-	for _, p := range []string{"/api/family-state/categories", "/api/family-state/facts"} {
+	for _, p := range []string{"/api/family-state/categories", "/api/family-state/facts", "/api/user-memories"} {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
 		// Route mounted behind s.protect with no session store: fail closed 401.
