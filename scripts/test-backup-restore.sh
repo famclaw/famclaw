@@ -18,6 +18,12 @@
 #   A5  WAL safety: a source DB with an open WAL (uncheckpointed rows) is
 #       fully captured by `.backup`.
 #   A6  backup falls back to `shasum -a 256` when sha256sum is absent.
+#   A7  same-second timestamp collision: the second backup refuses to
+#       overwrite and the first backup survives intact.
+#   A8  backup fails closed BEFORE creating anything when neither sha256sum
+#       nor shasum is on PATH (no leftover directory).
+#   A9  failed config copy discards the half-written backup directory
+#       (skipped gracefully when running as root, which bypasses 000 modes).
 #   B1  verify happy path.
 #   B2  verify fails on a corrupted (byte-flipped) backed-up DB.
 #   B3  verify fails closed on an EMPTY SHA256SUMS (both -c verifiers exit 0
@@ -28,13 +34,17 @@
 #       even though checksums pass.
 #   B7  verify skips a BSD-style sha256sum that lacks `-c` (probe, not
 #       --version) and falls back to shasum -a 256.
-#   C1  restore happy path: targets replaced, stale -wal/-shm removed,
-#       `.pre-restore` safety copies hold the OLD content, modes 0600.
+#   C1  restore happy path: targets replaced, stale -wal/-shm removed (with
+#       the -wal bytes preserved as .pre-restore), `.pre-restore` safety
+#       copies hold the OLD content, modes 0600.
 #   C2  restore --dry-run makes NO changes at all (contents, sidecars, and
 #       no .pre-restore files created).
 #   C3  restore fails closed on a corrupt backup and leaves targets untouched
 #       (verification gate runs before any mutation).
 #   C4  restore into a fresh location creates files without .pre-restore.
+#   C5  failed staging (mktemp unavailable) leaves the live WAL/SHM and DB
+#       untouched — sidecars are only removed after safety copies and staged
+#       replacements exist.
 #
 # Requires: bash, python3. Run: ./scripts/test-backup-restore.sh
 #
@@ -354,6 +364,51 @@ assert_zero "A6 verify via shasum fallback exits 0" "$rc"
 # canonical BIN again: working sha256sum + shasum + sqlite3
 write_sha256sum_stub "$BIN"
 
+# A7 — same-second collision: second backup refuses, first survives
+rm "$BIN/date"
+cat > "$BIN/date" <<'SH'
+#!/usr/bin/env bash
+echo "20261217-000000"
+SH
+chmod +x "$BIN/date"
+rc=0
+run_br "$BIN" backup --config "$CFG" --db "$DB" --out "$W/out7" >/dev/null 2>&1 || rc=$?
+assert_zero "A7 first backup (fixed clock) exits 0" "$rc"
+rc=0
+out=$(run_br "$BIN" backup --config "$CFG" --db "$DB" --out "$W/out7" 2>&1) || rc=$?
+assert_nonzero "A7 colliding second backup fails" "$rc"
+if printf '%s' "$out" | grep -qi "already exists"; then ok "A7 collision error explains itself"; else bad "A7 collision error explains itself"; fi
+assert_eq "A7 exactly one backup dir remains" "$(ls -d "$W/out7"/famclaw-backup-* 2>/dev/null | wc -l | tr -d ' ')" "1"
+B7=$(ls -d "$W/out7"/famclaw-backup-* 2>/dev/null | head -1 || true)
+rc=0; run_br "$BIN" verify "${B7:-/nonexistent}" >/dev/null 2>&1 || rc=$?
+assert_zero "A7 first backup still verifies" "$rc"
+ln -sf "$(command -v date)" "$BIN/date"
+
+# A8 — no checksum tool on PATH: fail before creating anything
+mv "$BIN/sha256sum" "$W/sha256sum.hidden"
+mv "$BIN/shasum" "$W/shasum.hidden"
+rc=0
+out=$(run_br "$BIN" backup --config "$CFG" --db "$DB" --out "$W/out8" 2>&1) || rc=$?
+assert_nonzero "A8 backup fails without any checksum tool" "$rc"
+if printf '%s' "$out" | grep -qi "checksum"; then ok "A8 error names the missing checksum tool"; else bad "A8 error names the missing checksum tool"; fi
+assert_eq "A8 nothing created without a checksum tool" "$(ls "$W/out8" 2>/dev/null | wc -l | tr -d ' ')" "0"
+mv "$W/sha256sum.hidden" "$BIN/sha256sum"
+mv "$W/shasum.hidden" "$BIN/shasum"
+
+# A9 — failed config copy discards the half-written backup (root bypasses
+# 000 modes, so the case is skipped there rather than false-failing)
+if [ "$(id -u)" -ne 0 ]; then
+  chmod 000 "$CFG"
+  rc=0
+  out=$(run_br "$BIN" backup --config "$CFG" --db "$DB" --out "$W/out9" 2>&1) || rc=$?
+  chmod 644 "$CFG"
+  assert_nonzero "A9 backup fails when config copy fails" "$rc"
+  if printf '%s' "$out" | grep -qi "discarded"; then ok "A9 error explains the discard"; else bad "A9 error explains the discard"; fi
+  assert_eq "A9 half-written backup discarded" "$(ls "$W/out9" 2>/dev/null | wc -l | tr -d ' ')" "0"
+else
+  echo "  (skipped) A9 config-copy failure case — running as root"
+fi
+
 # ── Group B: verify ──────────────────────────────────────────────────────────
 rc=0; run_br "$BIN" verify "${B6:-/nonexistent}" >/dev/null 2>&1 || rc=$?
 assert_zero "B1 verify exits 0 on good backup" "$rc"
@@ -423,6 +478,7 @@ assert_eq "C1 old config kept as .pre-restore" "$(cat "$RT/config.yaml.pre-resto
 assert_eq "C1 old DB kept as .pre-restore" "$(db_count "$RT/famclaw.db.pre-restore")" "2"
 assert_eq "C1 stale -wal removed" "$([ -f "$RT/famclaw.db-wal" ] && echo yes || echo no)" "no"
 assert_eq "C1 stale -shm removed" "$([ -f "$RT/famclaw.db-shm" ] && echo yes || echo no)" "no"
+assert_eq "C1 -wal bytes preserved as .pre-restore" "$(cat "$RT/famclaw.db-wal.pre-restore" 2>/dev/null || echo missing)" "STALE-WAL"
 assert_eq "C1 restored files are 0600" "$(file_mode "$RT/famclaw.db")$(file_mode "$RT/config.yaml")" "600600"
 
 # C2 — dry-run makes no changes
@@ -458,6 +514,32 @@ run_br "$BIN" restore --from "${SB:-/nonexistent}" --config "$NT/config.yaml" --
 assert_zero "C4 restore into fresh location exits 0" "$rc"
 assert_eq "C4 fresh config created" "$(cat "$NT/config.yaml")" "$(cat "$CFG")"
 assert_eq "C4 no .pre-restore files" "$(ls "$NT" | grep -c pre-restore || true)" "0"
+
+# C5 — staging failure (mktemp unavailable) must not destroy live data:
+# sidecars are removed only AFTER safety copies exist and replacements are
+# staged, so a failed mktemp leaves everything as it was.
+rm "$BIN/mktemp"
+cat > "$BIN/mktemp" <<'SH'
+#!/usr/bin/env bash
+echo "stub: mktemp unavailable" >&2
+exit 1
+SH
+chmod +x "$BIN/mktemp"
+CT5="$W/ct5"; mkdir -p "$CT5"
+printf 'KEEP-ME\n' > "$CT5/config.yaml"
+mk_db "$CT5/famclaw.db"
+printf 'LIVE-WAL' > "$CT5/famclaw.db-wal"
+printf 'LIVE-SHM' > "$CT5/famclaw.db-shm"
+rc=0
+out=$(run_br "$BIN" restore --from "${SB:-/nonexistent}" --config "$CT5/config.yaml" --db "$CT5/famclaw.db" 2>&1) || rc=$?
+ln -sf "$(command -v mktemp)" "$BIN/mktemp"
+assert_nonzero "C5 restore fails when staging is impossible" "$rc"
+assert_eq "C5 live -wal untouched" "$(cat "$CT5/famclaw.db-wal" 2>/dev/null || echo missing)" "LIVE-WAL"
+assert_eq "C5 live -shm untouched" "$([ -f "$CT5/famclaw.db-shm" ] && echo yes || echo no)" "yes"
+assert_eq "C5 live DB untouched" "$(db_count "$CT5/famclaw.db")" "2"
+assert_eq "C5 config untouched" "$(cat "$CT5/config.yaml")" "KEEP-ME"
+assert_eq "C5 safety copies taken before staging" "$([ -f "$CT5/famclaw.db.pre-restore" ] && echo yes || echo no)" "yes"
+assert_eq "C5 no leftover staging files" "$(ls -A "$CT5" | grep -c "famclaw-restore" || true)" "0"
 
 # ── Summary ──────────────────────────────────────────────────────────────────
 echo

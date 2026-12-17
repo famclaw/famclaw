@@ -36,6 +36,13 @@ Creates `~/backups/famclaw-backup-<YYYYmmdd-HHMMSS>/` containing:
 | `config.yaml` | Copy of the config file, mode `0600`. |
 | `SHA256SUMS` | Manifest in the standard `<sha256>  <name>` format. |
 
+A backup is all-or-nothing: any failure (missing checksum tool, failed copy,
+failed manifest generation) discards the half-written directory, so an
+incomplete backup can never be verified or restored later. If a directory for
+the current second already exists (two backups within the same second), the
+new run refuses to start rather than overwriting the earlier one — retry once
+the clock moves on.
+
 ### Verify
 
 ```bash
@@ -61,13 +68,17 @@ scripts/backup-restore.sh restore --from ~/backups/famclaw-backup-20261217-12000
 The restore verifies the backup first (a corrupt backup can never touch live
 files), then for each target:
 
-1. Saves a safety copy of the existing file as `<target>.pre-restore`
-   (e.g. `famclaw.db.pre-restore`), preserving its mode via `cp -p`.
-2. Removes stale `-wal`/`-shm` sidecar files of the target database (they
-   would otherwise shadow the restored state). Real restore only — never in
-   `--dry-run`.
-3. Swaps the restored file in via a same-directory temp file + `mv` (an
-   atomic rename), and sets mode `0600`.
+1. Saves safety copies of the existing files as `<target>.pre-restore`
+   (e.g. `famclaw.db.pre-restore`), preserving their modes via `cp -p`. The
+   database's `-wal` bytes are preserved alongside (`famclaw.db-wal.pre-restore`)
+   so committed transactions are never implicitly dropped from the
+   pre-restore state.
+2. Stages the restored content in same-directory temp files.
+3. Only then removes the stale `-wal`/`-shm` sidecar files of the target
+   database (they would otherwise shadow the restored state). Real restore
+   only — never in `--dry-run`. Because sidecars go last, a failure anywhere
+   above (staging, disk full) leaves the live database and its WAL untouched.
+4. Swaps the staged files in via atomic `mv` (rename) and sets mode `0600`.
 
 Restart the FamClaw service after restoring.
 
@@ -85,6 +96,7 @@ Restart the FamClaw service after restoring.
 Runs the full suite in isolated temp workdirs with stubbed `sqlite3`,
 `sha256sum`, and `shasum` (python3-backed), covering the happy path, WAL
 capture, fail-closed verification (empty/malformed manifests, corrupted DB,
-non-`ok` integrity), the BSD-`sha256sum`-without-`-c` fallback, dry-run
-no-op guarantees, `.pre-restore` safety copies, and stale `-wal`/`-shm`
-removal.
+non-`ok` integrity), the BSD-`sha256sum`-without-`-c` fallback, same-second
+collision refusal, discarded half-written backups, dry-run no-op guarantees,
+`.pre-restore` safety copies (including `-wal` bytes), stale `-wal`/`-shm`
+removal, and live-data preservation when restore staging fails.

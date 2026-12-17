@@ -17,10 +17,13 @@
 #       `PRAGMA integrity_check` on the backed-up database.
 #
 #   restore --from <backup-dir> --config <path> --db <path> [--dry-run]
-#       Verifies the backup first, then (unless --dry-run): saves a safety
-#       `.pre-restore` copy of each existing target file, removes stale
-#       `-wal`/`-shm` sidecar files of the target database, and swaps the
-#       restored files in via a same-directory temp file + `mv` (atomic rename).
+#       Verifies the backup first, then (unless --dry-run): saves safety
+#       `.pre-restore` copies of each existing target file (including the
+#       database's `-wal` bytes, so committed transactions are never dropped),
+#       stages the restored content in same-directory temp files, and only
+#       then removes the stale `-wal`/`-shm` sidecars and swaps the restored
+#       files in via atomic `mv` (rename) — so a failure anywhere in the
+#       sequence cannot lose live data.
 #
 # Stop the famclaw service before running backup or restore; the WAL-safe
 # `.backup` snapshot is consistent even while the service runs, but a restore
@@ -137,15 +140,28 @@ cmd_backup() {
     [ -f "$config" ] || { echo "error: config file not found: $config" >&2; exit 1; }
     [ -f "$db" ]     || { echo "error: database file not found: $db" >&2; exit 1; }
     require_cmd sqlite3
+    if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
+        echo "error: no checksum tool available (checked sha256sum and shasum on PATH)" >&2
+        exit 1
+    fi
     mkdir -p "$out" || { echo "error: cannot create output directory: $out" >&2; exit 1; }
 
     ts=$(date +%Y%m%d-%H%M%S)
     dest="$out/famclaw-backup-$ts"
-    mkdir -p "$dest"
+    # Second-resolution timestamps can collide (scheduled + manual run in the
+    # same second). Refuse to write into an existing directory instead of
+    # silently destroying an earlier backup.
+    if [ -e "$dest" ]; then
+        echo "error: backup directory already exists: $dest" >&2
+        echo "       (a backup for this second is already present — refusing to overwrite)" >&2
+        exit 1
+    fi
+    mkdir -p "$dest" || { echo "error: cannot create backup directory: $dest" >&2; exit 1; }
 
     # Online WAL-safe snapshot: `.backup` reads through the WAL, so a running
-    # service does not corrupt the copy. A failed or non-ok backup is removed
-    # so a half-written directory can never be verified or restored later.
+    # service does not corrupt the copy. Every failure path below discards
+    # $dest so a half-written directory can never be verified or restored
+    # later — a backup either is complete or does not exist.
     if ! sqlite3 "$db" ".backup '$dest/famclaw.db'"; then
         rm -rf "$dest"
         echo "error: sqlite3 .backup failed — discarded incomplete backup" >&2
@@ -158,10 +174,18 @@ cmd_backup() {
     fi
     chmod 600 "$dest/famclaw.db"
 
-    cp "$config" "$dest/config.yaml"
+    if ! cp "$config" "$dest/config.yaml"; then
+        rm -rf "$dest"
+        echo "error: failed to copy config — discarded incomplete backup" >&2
+        exit 1
+    fi
     chmod 600 "$dest/config.yaml"
 
-    (cd "$dest" && sha256_gen famclaw.db config.yaml > SHA256SUMS)
+    if ! (cd "$dest" && sha256_gen famclaw.db config.yaml > SHA256SUMS); then
+        rm -rf "$dest"
+        echo "error: checksum manifest generation failed — discarded incomplete backup" >&2
+        exit 1
+    fi
 
     echo "Backup created: $dest"
     echo "  famclaw.db (integrity ok), config.yaml (0600), SHA256SUMS"
@@ -181,24 +205,11 @@ cmd_verify() {
     echo "OK: $dir passed checksum and integrity verification"
 }
 
-# Atomic swap: stage the restored content in a temp file in the target's own
-# directory (same filesystem, so `mv` is an atomic rename), after saving a
-# `.pre-restore` safety copy of whatever was there.
-swap_in() {
-    local src="$1" dst="$2" dir tmp
-    dir=$(dirname "$dst")
-    mkdir -p "$dir"
-    if [ -f "$dst" ]; then
-        cp -p "$dst" "$dst.pre-restore"
-    fi
-    tmp=$(mktemp "$dir/.famclaw-restore.XXXXXX")
-    cp "$src" "$tmp"
-    mv -f "$tmp" "$dst"
-    chmod 600 "$dst"
-}
-
+# Atomic swap helpers live inline in cmd_restore so the sidecar-removal
+# ordering stays explicit (safety copies → staging → sidecar removal → mv).
 cmd_restore() {
     local from="" config="" db="" dry_run=false src_db src_cfg
+    local db_dir cfg_dir tmp_db tmp_cfg
     while [ $# -gt 0 ]; do
         case "$1" in
             --from)    from="${2:?--from requires a value}"; shift 2 ;;
@@ -225,7 +236,7 @@ cmd_restore() {
     if [ "$dry_run" = true ]; then
         echo "dry-run: backup at $from verified OK"
         if [ -f "$db" ]; then
-            echo "dry-run: would save $db.pre-restore, then replace $db"
+            echo "dry-run: would save $db.pre-restore (plus -wal bytes, if any), then replace $db"
         else
             echo "dry-run: would create $db"
         fi
@@ -239,11 +250,43 @@ cmd_restore() {
         return 0
     fi
 
-    # Stale WAL/SHM sidecars must go only on a real restore: after the swap
-    # they would shadow the restored database with pre-restore state.
+    # Ordering matters: safety copies must exist — and the replacement content
+    # must be staged — BEFORE any sidecar is removed, so a failure anywhere in
+    # this sequence (mktemp, disk full, cp error) cannot destroy the live WAL
+    # and lose committed transactions. The -wal bytes are preserved alongside
+    # the main file so the pre-restore state is never implicitly dropped.
+    # Stale sidecars go only then: afterwards they would shadow the restored
+    # database with pre-restore state.
+    db_dir=$(dirname "$db")
+    cfg_dir=$(dirname "$config")
+    mkdir -p "$db_dir" "$cfg_dir"
+
+    if [ -f "$db" ]; then
+        cp -p "$db" "$db.pre-restore"
+        if [ -f "$db-wal" ]; then cp -p "$db-wal" "$db-wal.pre-restore"; fi
+    fi
+    if [ -f "$config" ]; then
+        cp -p "$config" "$config.pre-restore"
+    fi
+
+    tmp_db=$(mktemp "$db_dir/.famclaw-restore.XXXXXX")
+    # Clean up leftover staging files if anything below fails (including a
+    # failed second mktemp); a successful `mv` already consumed them, so the
+    # trap is a no-op on the happy path. The `:-` guards matter because the
+    # EXIT trap outlives this function: after `return`, the locals are out of
+    # scope and `set -u` would otherwise turn cleanup into an unbound-variable
+    # error that masks the real exit status.
+    trap 'rm -f "${tmp_db:-}"' EXIT
+    tmp_cfg=$(mktemp "$cfg_dir/.famclaw-restore.XXXXXX")
+    trap 'rm -f "${tmp_db:-}" "${tmp_cfg:-}"' EXIT
+    cp "$src_db" "$tmp_db"
+    cp "$src_cfg" "$tmp_cfg"
+
     rm -f "$db-wal" "$db-shm"
-    swap_in "$src_db" "$db"
-    swap_in "$src_cfg" "$config"
+    mv -f "$tmp_db" "$db"
+    chmod 600 "$db"
+    mv -f "$tmp_cfg" "$config"
+    chmod 600 "$config"
 
     echo "Restore complete from $from"
     if [ -f "$db.pre-restore" ]; then echo "  safety copy: $db.pre-restore"; fi
