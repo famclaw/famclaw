@@ -28,7 +28,9 @@
 #       files in via atomic `mv` (rename) — so a failure anywhere in the
 #       sequence cannot lose live data. Refuses to proceed if `.pre-restore`
 #       copies already exist, so a second restore never clobbers the first
-#       restore's rollback state.
+#       restore's rollback state. When a `-wal` safety copy was taken, the
+#       output names both files: rolling back requires copying the main file
+#       AND the `-wal` together (the WAL holds recent committed transactions).
 #
 # Stop the famclaw service before running backup or restore; the WAL-safe
 # `.backup` snapshot is consistent even while the service runs, but a restore
@@ -338,6 +340,14 @@ cmd_restore() {
     echo "Restore complete from $from"
     if [ -f "$db.pre-restore" ]; then echo "  safety copy: $db.pre-restore"; fi
     if [ -f "$config.pre-restore" ]; then echo "  safety copy: $config.pre-restore"; fi
+    # The -wal safety copy holds committed transactions that are NOT in
+    # $db.pre-restore. Name both files explicitly: copying the main file back
+    # alone would silently drop the WAL-resident ones.
+    if [ -f "$db-wal.pre-restore" ]; then
+        echo "  rollback: to undo this restore, copy BOTH safety files back together:"
+        echo "    cp -p '$db.pre-restore' '$db' && cp -p '$db-wal.pre-restore' '$db-wal'"
+        echo "    (the -wal copy holds committed transactions; restoring the main file alone drops them)"
+    fi
     return 0
 }
 

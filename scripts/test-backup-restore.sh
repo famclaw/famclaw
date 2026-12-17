@@ -57,6 +57,9 @@
 #   C6  a second restore refuses when .pre-restore safety copies already
 #       exist — the first restore's rollback state is never clobbered
 #       (fires before any mutation; --dry-run reports the same refusal).
+#   C7  when a -wal safety copy was taken, the restore output names both
+#       files with the copy-back command — the WAL holds committed
+#       transactions the main-file copy alone would drop.
 #
 # Requires: bash, python3. Run: ./scripts/test-backup-restore.sh
 #
@@ -666,6 +669,20 @@ rc=0
 run_br "$BIN" restore --from "${SB:-/nonexistent}" --config "$CT6/config.yaml" --db "$CT6/famclaw.db" --dry-run >/dev/null 2>&1 || rc=$?
 assert_nonzero "C6 dry-run reports the same refusal" "$rc"
 assert_eq "C6 no staging leftovers" "$(ls -A "$CT6" | grep -c "famclaw-restore" || true)" "0"
+
+# C7 — when a -wal safety copy was taken, the restore output must name both
+# files in an explicit rollback instruction: copying the main DB back alone
+# would silently drop transactions still living in the WAL.
+CT7="$W/ct7"; mkdir -p "$CT7"
+printf 'LIVE-CONFIG\n' > "$CT7/config.yaml"
+mk_db "$CT7/famclaw.db"
+printf 'WAL-BYTES\n' > "$CT7/famclaw.db-wal"
+rc=0
+out=$(run_br "$BIN" restore --from "${SB:-/nonexistent}" --config "$CT7/config.yaml" --db "$CT7/famclaw.db" 2>&1) || rc=$?
+assert_zero "C7 restore with a WAL safety copy exits 0" "$rc"
+if printf '%s' "$out" | grep -q "rollback"; then ok "C7 output announces the rollback"; else bad "C7 output announces the rollback"; fi
+if printf '%s' "$out" | grep -qF "$CT7/famclaw.db-wal.pre-restore"; then ok "C7 instruction names the -wal safety copy"; else bad "C7 instruction names the -wal safety copy"; fi
+if printf '%s' "$out" | grep -qF "cp -p '$CT7/famclaw.db.pre-restore' '$CT7/famclaw.db'"; then ok "C7 instruction gives the copy-back command"; else bad "C7 instruction gives the copy-back command"; fi
 
 # ── Summary ──────────────────────────────────────────────────────────────────
 echo

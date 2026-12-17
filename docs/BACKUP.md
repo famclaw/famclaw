@@ -88,6 +88,15 @@ restore refuses to proceed rather than clobbering it — that copy is the only
 rollback to the state before the previous restore. Move it aside deliberately
 before restoring again. (`--dry-run` reports the same refusal.)
 
+**Rolling back:** when the restore saved a `-wal` safety copy
+(`famclaw.db-wal.pre-restore`), the pre-restore database's most recent
+committed transactions live in that file, not in `famclaw.db.pre-restore`.
+Copy the pair together — `famclaw.db.pre-restore` over the database and
+`famclaw.db-wal.pre-restore` over its `-wal` (SQLite rebuilds the `-shm`).
+Copying the main file alone silently drops the WAL-resident transactions.
+The restore prints this instruction with the exact paths whenever a `-wal`
+copy was taken.
+
 Restart the FamClaw service after restoring.
 
 ## Exit codes
@@ -109,5 +118,6 @@ fallback, same-second collision refusal (including two concurrent runs, where
 exactly one must win), backups into out-paths containing apostrophes,
 discarded half-written backups, dry-run no-op guarantees, `.pre-restore`
 safety copies (including `-wal` bytes), refusal to clobber an existing
-safety copy on a second restore, stale `-wal`/`-shm` removal, and live-data
-preservation when restore staging fails.
+safety copy on a second restore, the rollback instruction naming both
+safety files when a `-wal` copy is taken, stale `-wal`/`-shm` removal, and
+live-data preservation when restore staging fails.
