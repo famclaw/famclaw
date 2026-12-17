@@ -54,6 +54,9 @@
 #   C5  failed staging (mktemp unavailable) leaves the live WAL/SHM and DB
 #       untouched — sidecars are only removed after safety copies and staged
 #       replacements exist.
+#   C6  a second restore refuses when .pre-restore safety copies already
+#       exist — the first restore's rollback state is never clobbered
+#       (fires before any mutation; --dry-run reports the same refusal).
 #
 # Requires: bash, python3. Run: ./scripts/test-backup-restore.sh
 #
@@ -644,6 +647,25 @@ assert_eq "C5 live DB untouched" "$(db_count "$CT5/famclaw.db")" "2"
 assert_eq "C5 config untouched" "$(cat "$CT5/config.yaml")" "KEEP-ME"
 assert_eq "C5 safety copies taken before staging" "$([ -f "$CT5/famclaw.db.pre-restore" ] && echo yes || echo no)" "yes"
 assert_eq "C5 no leftover staging files" "$(ls -A "$CT5" | grep -c "famclaw-restore" || true)" "0"
+
+# C6 — a second restore must refuse to clobber the first restore's safety
+# copies: they are the only rollback to the pre-first-restore state. The
+# refusal fires before ANY mutation, and --dry-run reports the same gate.
+CT6="$W/ct6"; mkdir -p "$CT6"
+printf 'LIVE-CONFIG\n' > "$CT6/config.yaml"
+mk_db "$CT6/famclaw.db"
+printf 'FIRST-SAFETY\n' > "$CT6/config.yaml.pre-restore"
+rc=0
+out=$(run_br "$BIN" restore --from "${SB:-/nonexistent}" --config "$CT6/config.yaml" --db "$CT6/famclaw.db" 2>&1) || rc=$?
+assert_nonzero "C6 restore refuses when a safety copy exists" "$rc"
+if printf '%s' "$out" | grep -qi "already exists"; then ok "C6 error names the existing safety copy"; else bad "C6 error names the existing safety copy"; fi
+assert_eq "C6 first safety copy untouched" "$(cat "$CT6/config.yaml.pre-restore")" "FIRST-SAFETY"
+assert_eq "C6 live config untouched" "$(cat "$CT6/config.yaml")" "LIVE-CONFIG"
+assert_eq "C6 live DB untouched" "$(db_count "$CT6/famclaw.db")" "2"
+rc=0
+run_br "$BIN" restore --from "${SB:-/nonexistent}" --config "$CT6/config.yaml" --db "$CT6/famclaw.db" --dry-run >/dev/null 2>&1 || rc=$?
+assert_nonzero "C6 dry-run reports the same refusal" "$rc"
+assert_eq "C6 no staging leftovers" "$(ls -A "$CT6" | grep -c "famclaw-restore" || true)" "0"
 
 # ── Summary ──────────────────────────────────────────────────────────────────
 echo

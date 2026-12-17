@@ -83,6 +83,11 @@ files), then for each target:
    above (staging, disk full) leaves the live database and its WAL untouched.
 4. Swaps the staged files in via atomic `mv` (rename) and sets mode `0600`.
 
+If a `.pre-restore` safety copy from a previous restore already exists, the
+restore refuses to proceed rather than clobbering it — that copy is the only
+rollback to the state before the previous restore. Move it aside deliberately
+before restoring again. (`--dry-run` reports the same refusal.)
+
 Restart the FamClaw service after restoring.
 
 ## Exit codes
@@ -103,5 +108,6 @@ uncovered manifests, corrupted DB, non-`ok` integrity), the BSD-`sha256sum`-with
 fallback, same-second collision refusal (including two concurrent runs, where
 exactly one must win), backups into out-paths containing apostrophes,
 discarded half-written backups, dry-run no-op guarantees, `.pre-restore`
-safety copies (including `-wal` bytes), stale `-wal`/`-shm` removal, and
-live-data preservation when restore staging fails.
+safety copies (including `-wal` bytes), refusal to clobber an existing
+safety copy on a second restore, stale `-wal`/`-shm` removal, and live-data
+preservation when restore staging fails.

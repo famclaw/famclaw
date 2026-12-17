@@ -26,7 +26,9 @@
 #       stages the restored content in same-directory temp files, and only
 #       then removes the stale `-wal`/`-shm` sidecars and swaps the restored
 #       files in via atomic `mv` (rename) — so a failure anywhere in the
-#       sequence cannot lose live data.
+#       sequence cannot lose live data. Refuses to proceed if `.pre-restore`
+#       copies already exist, so a second restore never clobbers the first
+#       restore's rollback state.
 #
 # Stop the famclaw service before running backup or restore; the WAL-safe
 # `.backup` snapshot is consistent even while the service runs, but a restore
@@ -263,6 +265,20 @@ cmd_restore() {
     src_cfg="$from/config.yaml"
     [ -f "$src_db" ] || { echo "error: backup missing database: $src_db" >&2; exit 1; }
     [ -f "$src_cfg" ] || { echo "error: backup missing config: $src_cfg" >&2; exit 1; }
+
+    # Safety copies are the ONLY rollback to the state before a previous
+    # restore. Refuse to clobber existing .pre-restore files instead of
+    # silently overwriting them — the operator moves them aside deliberately.
+    # Checked before the dry-run branch (and before any mutation) so the
+    # preview and the real run agree.
+    local pre
+    for pre in "$db.pre-restore" "$db-wal.pre-restore" "$config.pre-restore"; do
+        if [ -e "$pre" ]; then
+            echo "error: pre-restore safety copy already exists: $pre" >&2
+            echo "       (left by a previous restore — move it aside first; refusing to clobber the rollback state)" >&2
+            exit 1
+        fi
+    done
 
     if [ "$dry_run" = true ]; then
         echo "dry-run: backup at $from verified OK"
