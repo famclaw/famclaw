@@ -44,13 +44,17 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Capture both snapshots under one lock hold so a single response
+	// reflects one consistent view, and the pool pointer read is race-free
+	// under -race (the pool field may be swapped under cfgMu.Lock).
 	s.cfgMu.RLock()
 	items := capabilityItems(s.cfg)
+	pool := s.pool
 	s.cfgMu.RUnlock()
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"capabilities": items,
-		"mcp_servers":  s.mcpCounts(),
+		"mcp_servers":  mcpCounts(pool),
 	})
 }
 
@@ -161,13 +165,14 @@ func hostGateOpen(cfg *config.Config) bool {
 // mcpCounts aggregates the pool's redacted lifecycle statuses. A nil pool
 // (not wired) reports zeros rather than failing. Health() deliberately
 // withholds stderr tails and error strings — both may echo child secrets —
-// so this endpoint can only ever expose counts.
-func (s *Server) mcpCounts() mcpCapabilityCounts {
-	if s.pool == nil {
+// so this endpoint can only ever expose counts. Takes the pool pointer as an
+// argument so the caller controls when it is read (under cfgMu).
+func mcpCounts(pool *mcp.Pool) mcpCapabilityCounts {
+	if pool == nil {
 		return mcpCapabilityCounts{}
 	}
 	var c mcpCapabilityCounts
-	for _, st := range s.pool.Health() {
+	for _, st := range pool.Health() {
 		c.Total++
 		switch st.Status {
 		case mcp.StatusStarted:
