@@ -15,11 +15,14 @@ import (
 
 // --- delivery-outcome truthfulness ---
 
-// TestDispatchOutcomeTruthfulness pins the deterministic terminal outcome for
-// each failure class of an outbound reminder dispatch:
-//   - a missing sender (gateway not running/configured) must terminalize
-//     immediately with reason "no_sender" — never burn the transient retry
-//     budget, never mark delivered;
+// TestDispatchOutcomeTruthfulness pins the terminal outcome for each failure
+// class of an outbound reminder dispatch:
+//   - a missing sender (gateway not running/configured) keeps the same
+//     bounded delivery-attempt window as a transient failure (a sender can
+//     appear later — startup ordering, config reload), and only when that
+//     window exhausts does the reminder terminalize — with the explicit
+//     "no_sender" reason, never the misleading "retries_exhausted", never
+//     delivered;
 //   - an unreachable target with a working sender keeps the bounded transient
 //     retry and terminalizes as "retries_exhausted";
 //   - a dead chat (gateway.ErrInvalidChat) terminalizes immediately as
@@ -41,11 +44,11 @@ func TestDispatchOutcomeTruthfulness(t *testing.T) {
 		wantNoticeSub []string
 	}{
 		{
-			name:         "missing sender terminalizes immediately, no retries burned",
+			name:         "missing sender terminalizes with explicit reason after the bounded window",
 			registered:   false,
 			wantState:    store.ReminderStateUndelivered,
 			wantReason:   ReasonNoSender,
-			wantAttempts: 0,
+			wantAttempts: MaxDeliveryAttempts,
 			wantNoticeSub: []string{
 				"take out the trash", "kid", "no connection to discord",
 			},
@@ -154,6 +157,53 @@ func TestDispatchOutcomeTruthfulness(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestNoSenderRecoveryWindow pins the reviewer-required invariant: a missing
+// sender is treated as a transient condition within the bounded delivery
+// window, so a sender that appears LATE (gateway startup ordering, config
+// reload) still delivers the reminder — no undelivered record, no false
+// terminalization.
+func TestNoSenderRecoveryWindow(t *testing.T) {
+	db := newMockDB()
+	clock := time.Date(2026, 1, 15, 12, 0, 0, 0, time.UTC)
+	dispatcher := NewDispatcher() // no sender yet
+	ms := &mockSender{}
+	us := &mockUndelivered{}
+	s := NewScheduler(db, dispatcher, 10*time.Millisecond)
+	s.SetClock(func() time.Time { return clock })
+	s.SetUndeliveredStore(us)
+
+	ctx := context.Background()
+	if err := db.CreateReminder(ctx, &store.Reminder{
+		UserName: "kid", Gateway: "discord", ExternalID: "chan-1",
+		Message: "late sender", DueAt: clock.Add(-time.Minute),
+	}); err != nil {
+		t.Fatalf("create reminder: %v", err)
+	}
+
+	// First tick: no sender — must stay pending (window open).
+	s.processDue(ctx)
+	if got := db.deliveryAttempts[1]; got != 1 {
+		t.Fatalf("delivery attempts after first no-sender tick = %d, want 1", got)
+	}
+	if r := db.reminders[0]; r.DeliveryState != store.ReminderStatePending {
+		t.Fatalf("delivery_state = %q, want pending (window must stay open)", r.DeliveryState)
+	}
+
+	// Sender registers a moment later; the next tick delivers.
+	dispatcher.RegisterSender("discord", ms)
+	s.processDue(ctx)
+
+	if len(ms.getSent()) != 1 {
+		t.Fatalf("sent = %v, want the reminder delivered once the sender appeared", ms.getSent())
+	}
+	if r := db.reminders[0]; r.DeliveryState != store.ReminderStateDelivered {
+		t.Errorf("delivery_state = %q, want delivered", r.DeliveryState)
+	}
+	if got := len(us.get()); got != 0 {
+		t.Errorf("undelivered records = %d, want 0 (recovered within the window)", got)
 	}
 }
 
@@ -323,7 +373,9 @@ func TestFireTimeEcho(t *testing.T) {
 	}{
 		{name: "IANA zone renders local wall clock", tz: "America/New_York", want: "2026-01-15T17:00:00-05:00"},
 		{name: "UTC renders Z", tz: "UTC", want: "2026-01-15T22:00:00Z"},
-		{name: "unloadable zone falls back to UTC", tz: "Not/AZone", want: "2026-01-15T22:00:00Z"},
+		// An unloadable zone has NO honest local rendering: the echo must be
+		// omitted (empty) rather than contradicting the stored timezone name.
+		{name: "unloadable zone omits the echo", tz: "Not/AZone", want: ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

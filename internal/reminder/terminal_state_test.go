@@ -71,8 +71,9 @@ func terminalStateReminder(t *testing.T, db *mockDB) *store.Reminder {
 // This is a deterministic condition — a sender that does not exist cannot
 // appear on a later tick — so the scheduler terminalizes immediately with
 // the explicit no_sender reason instead of burning the transient retry
-// budget. The healthy undelivered store records the content; the reminder
-// must be 'undelivered' (truthful), never 'delivered'.
+// budget, and only then terminalizes with the explicit no_sender reason
+// (never the misleading retries_exhausted, never delivered). The healthy
+// undelivered store records the content.
 func TestTerminalStateDisabledSender(t *testing.T) {
 	db := newMockDB()
 	clock := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
@@ -95,7 +96,15 @@ func TestTerminalStateDisabledSender(t *testing.T) {
 		t.Fatalf("create reminder: %v", err)
 	}
 
+	// Ticks inside the bounded window must NOT terminalize: a sender can
+	// appear later (startup ordering, config reload).
 	s.processDue(ctx)
+	if r := terminalStateReminder(t, db); r.DeliveryState == store.ReminderStateUndelivered || r.DeliveryState == store.ReminderStateDelivered {
+		t.Fatalf("after one no-sender tick: delivery_state = %q, want pending (the bounded recovery window must stay open)", r.DeliveryState)
+	}
+	for i := 1; i < MaxDeliveryAttempts; i++ {
+		s.processDue(ctx)
+	}
 
 	r := terminalStateReminder(t, db)
 	if r.DeliveryState != store.ReminderStateUndelivered {
@@ -107,8 +116,8 @@ func TestTerminalStateDisabledSender(t *testing.T) {
 	if r.UndeliveredReason != ReasonNoSender {
 		t.Errorf("undelivered_reason = %q, want %q", r.UndeliveredReason, ReasonNoSender)
 	}
-	if got := db.deliveryAttempts[1]; got != 0 {
-		t.Errorf("delivery attempts = %d, want 0 (a deterministic no-sender outcome must not consume the transient retry budget)", got)
+	if got := db.deliveryAttempts[1]; got != MaxDeliveryAttempts {
+		t.Errorf("delivery attempts = %d, want %d (the bounded window exhausts before terminalization)", got, MaxDeliveryAttempts)
 	}
 	saves, recs := us.savesAndRecords()
 	if saves != 1 || len(recs) != 1 {

@@ -58,7 +58,11 @@ type scheduleView struct {
 // back-converting a UTC instant by hand.
 type scheduleConfirmView struct {
 	*store.Schedule
-	NextFireAtLocal string `json:"next_fire_at_local"`
+	// Omitted when the schedule's timezone cannot be loaded: there is then
+	// no honest local rendering, and a UTC rendering beside the stored
+	// timezone name would contradict it (the unambiguous UTC next_fire_at
+	// always remains in the payload).
+	NextFireAtLocal string `json:"next_fire_at_local,omitempty"`
 }
 
 // handleSchedulesCollection dispatches GET (parent-gated listing) and POST

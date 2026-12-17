@@ -45,10 +45,12 @@ const (
 	// bounded-retry invariant (see dispatchOnce).
 	ReasonCounterFault = "attempt_counter_fault"
 	// ReasonNoSender: no gateway sender is registered for the reminder's
-	// gateway (the platform is not running or not configured). This is a
-	// deterministic condition — retrying cannot conjure a sender into
-	// existence — so the reminder is terminalized immediately with this
-	// reason instead of burning its transient-retry budget.
+	// gateway (the platform is not running or not configured). A sender can
+	// appear later (gateway startup ordering, config reload), so the
+	// reminder keeps the same bounded delivery-attempt window as any
+	// transient failure; when that window exhausts the reminder
+	// terminalizes with this explicit reason instead of the misleading
+	// retries_exhausted — and never as delivered.
 	ReasonNoSender = "no_sender"
 )
 
@@ -526,13 +528,28 @@ func (s *Scheduler) dispatchOnce(ctx context.Context, r *store.Reminder, now tim
 	}
 
 	if errors.Is(err, ErrNoSender) {
-		// No sender exists for this gateway: the condition is deterministic
-		// (the platform is not running or not configured), so retrying on
-		// later ticks cannot help. Terminalize immediately with the explicit
-		// no_sender reason — the reminder is never marked delivered and its
-		// content is never silently lost.
-		log.Printf("[reminder] reminder %d: %v; recording undelivered with reason %s",
-			r.ID, redactErr(err), ReasonNoSender)
+		// No sender exists for this gateway yet. That is usually durable
+		// (the platform is not running/configured) but NOT guaranteed: a
+		// sender can appear a moment later (gateway startup ordering, a
+		// config reload re-enabling the platform). Keep the same bounded
+		// delivery-attempt window as any transient failure so a late-
+		// registering sender still delivers the reminder; only when the
+		// window exhausts does the reminder terminalize — with the explicit
+		// no_sender reason instead of the misleading retries_exhausted, and
+		// never as delivered.
+		attempts, aerr := s.db.IncrementDeliveryAttempt(ctx, r.ID)
+		if aerr != nil {
+			log.Printf("[reminder] recording no-sender failure for reminder %d: %v", r.ID, aerr)
+			s.handleUndeliverable(ctx, r, now, ReasonCounterFault, err)
+			return
+		}
+		if attempts < MaxDeliveryAttempts {
+			log.Printf("[reminder] no sender for reminder %d (gateway %q); retrying within the bounded window (%d/%d)",
+				r.ID, r.Gateway, attempts, MaxDeliveryAttempts)
+			return
+		}
+		log.Printf("[reminder] reminder %d: no sender after %d attempts; recording undelivered with reason %s",
+			r.ID, attempts, ReasonNoSender)
 		s.handleUndeliverable(ctx, r, now, ReasonNoSender, err)
 		return
 	}
