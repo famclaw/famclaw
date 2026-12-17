@@ -68,9 +68,11 @@ func terminalStateReminder(t *testing.T, db *mockDB) *store.Reminder {
 }
 
 // 1. Disabled sender: no sender is registered for the reminder's gateway.
-// The bounded delivery budget exhausts; the healthy undelivered store
-// records the content and the reminder must terminalize as 'undelivered'
-// (truthful), never 'delivered'.
+// This is a deterministic condition — a sender that does not exist cannot
+// appear on a later tick — so the scheduler terminalizes immediately with
+// the explicit no_sender reason instead of burning the transient retry
+// budget. The healthy undelivered store records the content; the reminder
+// must be 'undelivered' (truthful), never 'delivered'.
 func TestTerminalStateDisabledSender(t *testing.T) {
 	db := newMockDB()
 	clock := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
@@ -93,9 +95,7 @@ func TestTerminalStateDisabledSender(t *testing.T) {
 		t.Fatalf("create reminder: %v", err)
 	}
 
-	for i := 0; i < MaxDeliveryAttempts; i++ {
-		s.processDue(ctx)
-	}
+	s.processDue(ctx)
 
 	r := terminalStateReminder(t, db)
 	if r.DeliveryState != store.ReminderStateUndelivered {
@@ -104,15 +104,18 @@ func TestTerminalStateDisabledSender(t *testing.T) {
 	if r.DeliveryState == store.ReminderStateDelivered {
 		t.Fatalf("false delivery: reminder marked delivered although no sender was registered")
 	}
-	if r.UndeliveredReason != ReasonRetriesExhausted {
-		t.Errorf("undelivered_reason = %q, want %q", r.UndeliveredReason, ReasonRetriesExhausted)
+	if r.UndeliveredReason != ReasonNoSender {
+		t.Errorf("undelivered_reason = %q, want %q", r.UndeliveredReason, ReasonNoSender)
+	}
+	if got := db.deliveryAttempts[1]; got != 0 {
+		t.Errorf("delivery attempts = %d, want 0 (a deterministic no-sender outcome must not consume the transient retry budget)", got)
 	}
 	saves, recs := us.savesAndRecords()
 	if saves != 1 || len(recs) != 1 {
 		t.Fatalf("record save attempts = %d, records = %d, want 1/1 (the healthy store records the content once)", saves, len(recs))
 	}
-	if recs[0].Message != "disabled sender" || recs[0].Reason != ReasonRetriesExhausted {
-		t.Errorf("record = %+v, want the original content with reason %q", recs[0], ReasonRetriesExhausted)
+	if recs[0].Message != "disabled sender" || recs[0].Reason != ReasonNoSender {
+		t.Errorf("record = %+v, want the original content with reason %q", recs[0], ReasonNoSender)
 	}
 }
 

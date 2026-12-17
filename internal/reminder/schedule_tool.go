@@ -190,13 +190,14 @@ func HandleAddRecurringReminder(ctx context.Context, db *store.DB, cfg *config.C
 	}
 
 	result := map[string]any{
-		"schedule_id":  sch.ID,
-		"recurrence":   sch.Recurrence,
-		"next_fire_at": sch.NextFireAt.UTC().Format(time.RFC3339),
-		"timezone":     sch.Timezone,
-		"message":      sch.Message,
-		"for_user":     targetUser,
-		"status":       sch.ScheduleStatus(),
+		"schedule_id":        sch.ID,
+		"recurrence":         sch.Recurrence,
+		"next_fire_at":       sch.NextFireAt.UTC().Format(time.RFC3339),
+		"next_fire_at_local": FireTimeEcho(sch.NextFireAt, sch.Timezone),
+		"timezone":           sch.Timezone,
+		"message":            sch.Message,
+		"for_user":           targetUser,
+		"status":             sch.ScheduleStatus(),
 	}
 	b, _ := json.Marshal(result)
 	return string(b), nil

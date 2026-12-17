@@ -122,9 +122,20 @@ func HandleAddReminder(ctx context.Context, db *store.DB, cfg *config.Config, us
 		return "", fmt.Errorf("creating reminder: %w", err)
 	}
 
+	// Resolve the explicit IANA timezone name for the confirmation payload so
+	// the user can verify the exact wall-clock fire time ("due_at 17:00-05:00
+	// in America/New_York") instead of trusting an opaque offset. One-shot
+	// reminders always fire in the server's local zone; TimezoneName gives it
+	// a stable, loadable name when the host provides one.
+	tzName, tzErr := TimezoneName("")
+	if tzErr != nil {
+		tzName = "Local"
+	}
+
 	result := map[string]any{
 		"reminder_id":    reminder.ID,
 		"due_at":         dueAt.Format(time.RFC3339),
+		"timezone":       tzName,
 		"message":        message,
 		"for_user":       targetUser,
 		"setter_gateway": gateway,
