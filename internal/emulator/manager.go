@@ -183,14 +183,18 @@ func (m *Manager) Start(ctx context.Context, name string) error {
 		return wrapErr("start emulator", err)
 	}
 	if err := m.waitBoot(ctx, p, exited, logPath); err != nil {
-		// Never leave the spawned child orphaned: it would hold the
-		// console port and RAM, defeat the idempotent already-running
-		// check on retry, and adb may never list it for Stop to clean up.
-		select {
-		case <-exited:
-		default:
-			if killErr := m.launcher.Kill(pid); killErr != nil {
-				return fmt.Errorf("%w (emulator cleanup: %v)", err, killErr)
+		// Caller cancellation is not a launch failure: the detached
+		// emulator keeps booting in the background and a later Start or
+		// Health observes it. Only a genuine boot failure may kill the
+		// child, so retries cannot leak an emulator holding the console
+		// port and RAM.
+		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			select {
+			case <-exited:
+			default:
+				if killErr := m.launcher.Kill(pid); killErr != nil {
+					return fmt.Errorf("%w (emulator cleanup: %v)", err, killErr)
+				}
 			}
 		}
 		return err

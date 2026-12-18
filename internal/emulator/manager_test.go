@@ -527,6 +527,39 @@ func TestManagerStop_WaitForGoneIsBounded(t *testing.T) {
 	}
 }
 
+func TestManagerStart_CancellationKeepsChildRunning(t *testing.T) {
+	r := &fakeRunner{fixtures: map[string]string{
+		"adb devices": "List of devices attached\n",
+		"adb -s emulator-5554 shell getprop sys.boot_completed": "",
+	}}
+	l := &fakeLauncher{}
+	m := newTestManager(t, r, l, Profile{Name: "dev", AVD: "a", BootTimeout: 120})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- m.Start(ctx, "dev") }()
+	// Wait until Start is inside waitBoot, then cancel the caller's ctx.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(l.started) > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Start err = %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Start did not return after cancellation")
+	}
+	if len(l.killed) != 0 {
+		t.Errorf("killed = %v, want none (cancellation is not a launch failure; child must keep booting)", l.killed)
+	}
+}
+
 func TestManagerHealth(t *testing.T) {
 	r := &fakeRunner{fixtures: map[string]string{
 		"adb devices": "List of devices attached\nemulator-5554\tdevice\n",
