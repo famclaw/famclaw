@@ -1248,24 +1248,6 @@ func approvalDescription(toolName string, args map[string]any) string {
 	return b.String()
 }
 
-// summarizeArgs renders tool-call arguments as a single-line JSON string for
-// the tool_call log line. Long payloads are truncated to keep one log entry
-// per call. A nil/empty map renders as "{}".
-func summarizeArgs(args map[string]any) string {
-	if len(args) == 0 {
-		return "{}"
-	}
-	b, err := json.Marshal(args)
-	if err != nil {
-		return fmt.Sprintf("<%v>", err)
-	}
-	const max = 240
-	if len(b) > max {
-		return string(b[:max]) + "…"
-	}
-	return string(b)
-}
-
 // isMutatingBrowserAction reports whether name is a browser action that can
 // change the current page (navigate, click, fill, select, press_key). These
 // are the actions checked for URL changes by the AbortQueueOnPageChange guard.
@@ -1346,18 +1328,14 @@ func rebuildResultLine(tr ToolResult) string {
 	} else {
 		line = fmt.Sprintf("[%s args=%s ok bytes=%d]", tr.ToolName, argsJSON, len(tr.Output))
 	}
+	// Collapse CR/LF/tab so an embedded tool name or result cannot break the
+	// one-line-per-result contract of the rebuilt history block.
+	line = strings.NewReplacer("\r", " ", "\n", " ", "\t", " ").Replace(line)
 	const lineMax = 240
 	if len(line) > lineMax {
 		line = line[:lineMax]
 	}
 	return line
-}
-
-// sanitizeHistoryText collapses CR, LF, and tab characters into single
-// spaces so a value embedded in a one-line history result cannot break
-// the line-per-result contract of the rebuilt prompt block.
-func sanitizeHistoryText(s string) string {
-	return strings.NewReplacer("\r", " ", "\n", " ", "\t", " ").Replace(s)
 }
 
 // shouldPrependFailureNote reports whether the false-completion correction

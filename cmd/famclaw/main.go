@@ -27,7 +27,6 @@ import (
 
 	"github.com/elastic/go-seccomp-bpf"
 	landlock "github.com/landlock-lsm/go-landlock/landlock"
-	landlocksyscall "github.com/landlock-lsm/go-landlock/landlock/syscall"
 
 	"github.com/famclaw/famclaw/internal/agent"
 	"github.com/famclaw/famclaw/internal/agentcore"
@@ -183,18 +182,6 @@ func applySeccompNetworkFilter() error {
 	}
 
 	return nil
-}
-
-// checkLandlockSupport returns true if Landlock is supported on the current system
-func checkLandlockSupport() bool {
-	// Try to get the Landlock ABI version - returns error if not supported
-	_, err := landlocksyscall.LandlockGetABIVersion()
-	return err == nil
-}
-
-// checkSeccompSupport returns true if seccomp is supported on the current system
-func checkSeccompSupport() bool {
-	return seccomp.Supported()
 }
 
 // prepareSandboxRoot validates the sandbox root path and ensures the directory exists.

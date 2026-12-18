@@ -108,11 +108,6 @@ type Bot struct {
 	dmCache sync.Map
 }
 
-// New creates a Discord bot with the given token.
-func New(token string) *Bot {
-	return &Bot{token: token}
-}
-
 // NewWithSandbox creates a Discord bot with the given token, sandbox base
 // root, and sandbox scope ("global" or "conversation"; "" defaults to
 // "conversation"). Inbound file attachments are written into the
