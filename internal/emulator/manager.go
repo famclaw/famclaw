@@ -159,10 +159,11 @@ func (m *Manager) Start(ctx context.Context, name string) error {
 		argv = append(argv, "-wipe-data")
 	}
 	logPath := m.logPath(name)
-	if _, err := m.launcher.StartDetached(argv, logPath); err != nil {
+	_, exited, err := m.launcher.StartDetached(argv, logPath)
+	if err != nil {
 		return wrapErr("start emulator", err)
 	}
-	if err := m.waitBoot(ctx, p); err != nil {
+	if err := m.waitBoot(ctx, p, exited, logPath); err != nil {
 		return err
 	}
 	return nil
@@ -214,9 +215,9 @@ func (m *Manager) Health(ctx context.Context, name string) (Health, error) {
 	return h, nil
 }
 
-// waitBoot blocks until sys.boot_completed reads 1 or the profile's boot
-// timeout elapses.
-func (m *Manager) waitBoot(ctx context.Context, p Profile) error {
+// waitBoot blocks until sys.boot_completed reads 1, the child process
+// exits, or the profile's boot timeout elapses.
+func (m *Manager) waitBoot(ctx context.Context, p Profile, exited <-chan struct{}, logPath string) error {
 	deadline := m.now().Add(time.Duration(p.BootTimeout) * time.Second)
 	t := time.NewTicker(m.pollInterval)
 	defer t.Stop()
@@ -226,13 +227,20 @@ func (m *Manager) waitBoot(ctx context.Context, p Profile) error {
 				return nil
 			}
 		}
+		select {
+		case <-exited:
+			return fmt.Errorf("emulator %q exited before finishing boot (see emulator log %s)", p.Name, logPath)
+		default:
+		}
 		if m.now().After(deadline) {
-			return fmt.Errorf("emulator %q did not finish booting within %ds", p.Name, p.BootTimeout)
+			return fmt.Errorf("emulator %q did not finish booting within %ds (see emulator log %s)", p.Name, p.BootTimeout, logPath)
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-t.C:
+		case <-exited:
+			return fmt.Errorf("emulator %q exited before finishing boot (see emulator log %s)", p.Name, logPath)
 		}
 	}
 }

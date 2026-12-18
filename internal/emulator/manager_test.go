@@ -3,6 +3,7 @@ package emulator
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -40,18 +41,23 @@ func (f *fakeRunner) called(argv ...string) bool {
 
 // fakeLauncher records StartDetached invocations instead of spawning.
 type fakeLauncher struct {
-	started [][]string
-	logs    []string
-	err     error
+	started         [][]string
+	logs            []string
+	err             error
+	exitImmediately bool
 }
 
-func (f *fakeLauncher) StartDetached(argv []string, logPath string) (int, error) {
+func (f *fakeLauncher) StartDetached(argv []string, logPath string) (int, <-chan struct{}, error) {
 	f.started = append(f.started, argv)
 	f.logs = append(f.logs, logPath)
 	if f.err != nil {
-		return 0, f.err
+		return 0, nil, f.err
 	}
-	return 4242, nil
+	exited := make(chan struct{})
+	if f.exitImmediately {
+		close(exited)
+	}
+	return 4242, exited, nil
 }
 
 func newTestManager(t *testing.T, r Runner, l Launcher, profiles ...Profile) *Manager {
@@ -117,6 +123,36 @@ func TestNormalizeProfiles_Validation(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestNormalizeProfiles_AutoPortSearchesFromBottom(t *testing.T) {
+	// A later auto-assign profile must not inherit a cursor past the
+	// range end after an explicit high port; it wraps to the lowest free.
+	profiles := []Profile{
+		{Name: "a", AVD: "avd-a", ConsolePort: 5584},
+		{Name: "b", AVD: "avd-b"},
+	}
+	if err := NormalizeProfiles(profiles); err != nil {
+		t.Fatalf("NormalizeProfiles: %v", err)
+	}
+	if profiles[1].ConsolePort != 5554 {
+		t.Errorf("auto port after explicit 5584 = %d, want 5554", profiles[1].ConsolePort)
+	}
+}
+
+func TestNormalizeProfiles_PortExhaustion(t *testing.T) {
+	var profiles []Profile
+	for i := 0; i < (DefaultConsolePortMax-DefaultConsolePortMin)/2+1; i++ {
+		port := DefaultConsolePortMin + 2*i
+		profiles = append(profiles, Profile{
+			Name: fmt.Sprintf("em%d", i), AVD: fmt.Sprintf("avd-%d", i), ConsolePort: port,
+		})
+	}
+	profiles = append(profiles, Profile{Name: "overflow", AVD: "avd-overflow"})
+	err := NormalizeProfiles(profiles)
+	if err == nil || !strings.Contains(err.Error(), "no free even console port") {
+		t.Fatalf("NormalizeProfiles err = %v, want exhaustion error", err)
 	}
 }
 
@@ -227,6 +263,30 @@ func TestManagerStart_BootTimeout(t *testing.T) {
 	err := m.Start(context.Background(), "dev")
 	if err == nil || !strings.Contains(err.Error(), "did not finish booting") {
 		t.Fatalf("Start err = %v, want boot timeout", err)
+	}
+	if !strings.Contains(err.Error(), "dev.log") {
+		t.Errorf("Start err %q should surface the emulator log path", err)
+	}
+}
+
+func TestManagerStart_ChildExitsImmediately(t *testing.T) {
+	r := &fakeRunner{fixtures: map[string]string{
+		"adb devices": "List of devices attached\n",
+	}}
+	l := &fakeLauncher{exitImmediately: true}
+	m := newTestManager(t, r, l, Profile{Name: "dev", AVD: "a", BootTimeout: 120})
+	done := make(chan error, 1)
+	go func() { done <- m.Start(context.Background(), "dev") }()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "exited before finishing boot") {
+			t.Fatalf("Start err = %v, want immediate exit detection", err)
+		}
+		if !strings.Contains(err.Error(), "dev.log") {
+			t.Errorf("Start err %q should surface the emulator log path", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Start blocked despite child exit; want immediate failure")
 	}
 }
 

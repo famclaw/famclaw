@@ -13,6 +13,10 @@ const (
 	DefaultRAMMB       = 2048
 	DefaultCores       = 2
 	DefaultBootTimeout = 120 // seconds
+
+	// DefaultConsolePortMin/Max bound the even emulator console-port range.
+	DefaultConsolePortMin = 5554
+	DefaultConsolePortMax = 5584
 )
 
 // Profile is one emulator configuration: which AVD to start, with which
@@ -74,7 +78,6 @@ func NormalizeProfiles(profiles []Profile) error {
 	seenName := make(map[string]bool, len(profiles))
 	seenAVD := make(map[string]bool, len(profiles))
 	seenPort := make(map[int]bool, len(profiles))
-	nextPort := 5554
 	for i := range profiles {
 		p := &profiles[i]
 		p.Name = strings.TrimSpace(p.Name)
@@ -104,20 +107,28 @@ func NormalizeProfiles(profiles []Profile) error {
 			p.BootTimeout = DefaultBootTimeout
 		}
 		if p.ConsolePort == 0 {
-			// Auto-assign the next free even port from the emulator range.
-			for seenPort[nextPort] {
-				nextPort += 2
+			// Auto-assign the lowest free even port in the emulator range.
+			// The scan must not inherit a cursor past the range end (e.g.
+			// after an explicit 5584), so always search from the bottom.
+			assigned := false
+			for port := DefaultConsolePortMin; port <= DefaultConsolePortMax; port += 2 {
+				if !seenPort[port] {
+					p.ConsolePort = port
+					assigned = true
+					break
+				}
 			}
-			p.ConsolePort = nextPort
+			if !assigned {
+				return fmt.Errorf("emulator %q: no free even console port in %d..%d", p.Name, DefaultConsolePortMin, DefaultConsolePortMax)
+			}
 		}
-		if p.ConsolePort < 5554 || p.ConsolePort > 5584 || p.ConsolePort%2 != 0 {
-			return fmt.Errorf("emulator %q: console_port %d must be an even port in 5554..5584", p.Name, p.ConsolePort)
+		if p.ConsolePort < DefaultConsolePortMin || p.ConsolePort > DefaultConsolePortMax || p.ConsolePort%2 != 0 {
+			return fmt.Errorf("emulator %q: console_port %d must be an even port in %d..%d", p.Name, p.ConsolePort, DefaultConsolePortMin, DefaultConsolePortMax)
 		}
 		if seenPort[p.ConsolePort] {
 			return fmt.Errorf("emulator %q: console_port %d already assigned", p.Name, p.ConsolePort)
 		}
 		seenPort[p.ConsolePort] = true
-		nextPort = p.ConsolePort + 2
 	}
 	return nil
 }
