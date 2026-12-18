@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/famclaw/famclaw/internal/honeybadger"
@@ -43,7 +44,13 @@ type InstallConfig struct {
 }
 
 // Registry manages installed skills on disk.
+//
+// The mutable configuration fields (dir, cfg, roleEnablement) are guarded by
+// mu so a config hot-reload can swap them while chat goroutines resolve the
+// skill inventory concurrently. Filesystem reads (List, IsEnabled) hit disk
+// per call and never hold mu across I/O.
 type Registry struct {
+	mu             sync.RWMutex
 	dir            string
 	scanner        Scanner // may be nil if scanning is disabled
 	cfg            InstallConfig
@@ -56,18 +63,72 @@ type Registry struct {
 // roleEnablement is a map of role to slice of skill names that are enabled for that role.
 // It may be nil or empty.
 func NewRegistry(dir string, scanner Scanner, cfg InstallConfig, roleEnablement map[string][]string) *Registry {
-	// Convert the roleEnablement map[string][]string to map[string]map[string]bool for fast lookup.
-	re := make(map[string]map[string]bool)
-	if roleEnablement != nil {
-		for role, skills := range roleEnablement {
-			skillSet := make(map[string]bool)
-			for _, skill := range skills {
-				skillSet[skill] = true
-			}
-			re[role] = skillSet
+	return &Registry{
+		dir:            dir,
+		scanner:        scanner,
+		cfg:            cfg,
+		roleEnablement: convertRoleEnablement(roleEnablement),
+	}
+}
+
+// convertRoleEnablement turns the config's role -> enabled-skill-names map
+// into the set-per-role form used for fast lookup. A nil map stays nil so
+// roleAllows keeps granting unrestricted access.
+func convertRoleEnablement(roleEnablement map[string][]string) map[string]map[string]bool {
+	if roleEnablement == nil {
+		return nil
+	}
+	re := make(map[string]map[string]bool, len(roleEnablement))
+	for role, skills := range roleEnablement {
+		skillSet := make(map[string]bool, len(skills))
+		for _, skill := range skills {
+			skillSet[skill] = true
+		}
+		re[role] = skillSet
+	}
+	return re
+}
+
+// dirSnapshot returns the current skills root without holding the lock across
+// the caller's filesystem I/O.
+func (r *Registry) dirSnapshot() string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.dir
+}
+
+// installSnapshot returns the current install-time security gate config.
+func (r *Registry) installSnapshot() InstallConfig {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.cfg
+}
+
+// Reload swaps the registry's mutable configuration at runtime: the skills
+// root directory, the per-role enablement map, and the install-time security
+// gate. It is safe for concurrent use — chat goroutines may be resolving the
+// skill inventory while a config reload swaps these values. An empty dir
+// keeps the current root; a new root that exists but cannot be read is
+// rejected BEFORE the swap, so a bad path reports a failed reload instead of
+// silently emptying the inventory.
+func (r *Registry) Reload(dir string, roleEnablement map[string][]string, install InstallConfig) error {
+	r.mu.RLock()
+	sameDir := dir == "" || dir == r.dir
+	r.mu.RUnlock()
+	if !sameDir {
+		if _, err := os.ReadDir(dir); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("validating new skills dir %q: %w", dir, err)
 		}
 	}
-	return &Registry{dir: dir, scanner: scanner, cfg: cfg, roleEnablement: re}
+	re := convertRoleEnablement(roleEnablement)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if dir != "" {
+		r.dir = dir
+	}
+	r.roleEnablement = re
+	r.cfg = install
+	return nil
 }
 
 // WithReporter attaches a SecCheckReporter so that scans persist a row to the
@@ -80,8 +141,10 @@ func (r *Registry) WithReporter(reporter SecCheckReporter) *Registry {
 
 // Install parses, scans (if configured), and installs a skill.
 func (r *Registry) Install(ctx context.Context, nameOrPath string) (*Skill, error) {
+	dir := r.dirSnapshot()
+	install := r.installSnapshot()
 	// Ensure skills dir exists
-	if err := os.MkdirAll(r.dir, 0755); err != nil {
+	if err := os.MkdirAll(dir, 0755); err != nil {
 		return nil, fmt.Errorf("creating skills dir: %w", err)
 	}
 
@@ -111,7 +174,7 @@ func (r *Registry) Install(ctx context.Context, nameOrPath string) (*Skill, erro
 	// refusal (fail-closed) — never an install of an unscanned skill.
 	// `auto_seccheck` is a legacy alias; once `Enabled` is true, install-time
 	// scanning is always required.
-	if r.cfg.Enabled {
+	if install.Enabled {
 		scanTarget, online := resolveScanTarget(nameOrPath)
 		result, err := r.scan(ctx, skill, scanTarget, online)
 		if err != nil {
@@ -126,7 +189,7 @@ func (r *Registry) Install(ctx context.Context, nameOrPath string) (*Skill, erro
 
 		switch result.Verdict {
 		case "FAIL":
-			if r.cfg.BlockOnFail {
+			if install.BlockOnFail {
 				return nil, fmt.Errorf(
 					"skill rejected by security scan: %s\nreasoning: %s\nkey finding: %s",
 					result.Verdict, result.Reasoning, result.KeyFinding)
@@ -143,11 +206,11 @@ func (r *Registry) Install(ctx context.Context, nameOrPath string) (*Skill, erro
 	}
 
 	// Copy skill file to registry dir
-	destDir := filepath.Join(r.dir, skill.Name)
+	destDir := filepath.Join(dir, skill.Name)
 
 	// Defense-in-depth: verify the resolved directory is still inside the
 	// skills root, catching symlinks or unexpected filesystem layout.
-	if err := ValidateInstalledDir(r.dir, destDir); err != nil {
+	if err := ValidateInstalledDir(dir, destDir); err != nil {
 		return nil, fmt.Errorf("skill directory path invalid: %w", err)
 	}
 
@@ -175,7 +238,8 @@ func (r *Registry) Install(ctx context.Context, nameOrPath string) (*Skill, erro
 
 // List returns all installed skills.
 func (r *Registry) List() ([]*Skill, error) {
-	entries, err := os.ReadDir(r.dir)
+	root := r.dirSnapshot()
+	entries, err := os.ReadDir(root)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
@@ -188,7 +252,7 @@ func (r *Registry) List() ([]*Skill, error) {
 		if !e.IsDir() {
 			continue
 		}
-		dir := filepath.Join(r.dir, e.Name())
+		dir := filepath.Join(root, e.Name())
 		adaptSkill, err := skilladapt.DetectAndParse(dir)
 		if err == nil {
 			skills = append(skills, adaptSkillToSkill(adaptSkill))
@@ -210,7 +274,7 @@ func (r *Registry) Remove(name string) error {
 	if err := ValidateName(name); err != nil {
 		return fmt.Errorf("invalid skill name: %w", err)
 	}
-	dir := filepath.Join(r.dir, name)
+	dir := filepath.Join(r.dirSnapshot(), name)
 	if _, err := os.Stat(dir); os.IsNotExist(err) {
 		return fmt.Errorf("skill %q not installed", name)
 	}
@@ -222,11 +286,11 @@ func (r *Registry) Enable(name string) error {
 	if err := ValidateName(name); err != nil {
 		return fmt.Errorf("invalid skill name: %w", err)
 	}
-	dir := filepath.Join(r.dir, name)
+	dir := filepath.Join(r.dirSnapshot(), name)
 	if _, err := os.Stat(dir); os.IsNotExist(err) {
 		return fmt.Errorf("skill %q not installed", name)
 	}
-	disabledFile := filepath.Join(r.dir, name, ".disabled")
+	disabledFile := filepath.Join(dir, ".disabled")
 	if err := os.Remove(disabledFile); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("enabling skill: %w", err)
 	}
@@ -238,7 +302,7 @@ func (r *Registry) Disable(name string) error {
 	if err := ValidateName(name); err != nil {
 		return fmt.Errorf("invalid skill name: %w", err)
 	}
-	dir := filepath.Join(r.dir, name)
+	dir := filepath.Join(r.dirSnapshot(), name)
 	if _, err := os.Stat(dir); os.IsNotExist(err) {
 		return fmt.Errorf("skill %q not installed", name)
 	}
@@ -261,7 +325,7 @@ func adaptSkillToSkill(s *skilladapt.Skill) *Skill {
 
 // IsEnabled returns true if the skill is not disabled.
 func (r *Registry) IsEnabled(name string) bool {
-	disabledFile := filepath.Join(r.dir, name, ".disabled")
+	disabledFile := filepath.Join(r.dirSnapshot(), name, ".disabled")
 	_, err := os.Stat(disabledFile)
 	return os.IsNotExist(err)
 }
@@ -271,6 +335,8 @@ func (r *Registry) IsEnabled(name string) bool {
 // a nil/absent enablement map, or a role with no entry, grants access; a role
 // with an explicit entry restricts access to the skills listed for it.
 func (r *Registry) roleAllows(name, role string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	if r.roleEnablement == nil {
 		return true
 	}
@@ -351,7 +417,7 @@ func (r *Registry) scan(ctx context.Context, skill *Skill, target string, online
 		return nil, ErrScannerUnavailable
 	}
 	opts := honeybadger.ScanOptions{
-		Paranoia: r.cfg.Paranoia,
+		Paranoia: r.installSnapshot().Paranoia,
 		Offline:  !online,
 	}
 	return r.scanner.Scan(ctx, target, opts)
@@ -394,7 +460,7 @@ func (r *Registry) ScanAll(ctx context.Context, stale time.Duration) error {
 			continue
 		}
 		// Scan the skill's installed directory, not the SKILL.md path.
-		target := filepath.Join(r.dir, sk.Name)
+		target := filepath.Join(r.dirSnapshot(), sk.Name)
 		if sk.Path != "" {
 			target = filepath.Dir(sk.Path)
 		}

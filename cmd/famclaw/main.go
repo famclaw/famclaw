@@ -1216,7 +1216,11 @@ func main() {
 	reloadRegistry.RequireRestart("session-store", "session store opened once at startup")
 	reloadRegistry.RequireRestart("credential-vault", "vault bound to machine ID at startup")
 	reloadRegistry.RequireRestart("builtin-tools", "tool list snapshot from config; requires restart")
-	reloadRegistry.RequireRestart("skill-registry", "enabled skills snapshot from config; requires restart")
+	// skill-registry IS hot-reloadable: the prompt inventory is resolved
+	// fresh per message (FAC-42), so a config change to skills.dir,
+	// skills.role_enablement, or the seccheck install gate only needs the
+	// registry's mutable config swapped.
+	reloadRegistry.Register("skill-registry", skillbridge.ReloadReloader{Registry: reg})
 	reloadRegistry.RequireRestart("reminder-scheduler", "polling interval fixed at startup")
 	reloadRegistry.RequireRestart("agent-scheduler", "subagent concurrency cap fixed at startup")
 	if cfg.Gateways.Telegram.Enabled && cfg.Gateways.Telegram.Token != "" {
@@ -1308,6 +1312,57 @@ func main() {
 						return
 					}
 					log.Printf("Config watcher error: %v", err)
+				}
+			}
+		}()
+	}
+
+	// Skills directory watcher: hand-placed or edited skill folders take
+	// effect at runtime without a restart — the prompt inventory is resolved
+	// fresh per message (FAC-42), and this watcher closes the loop on the
+	// security side: a debounced rescan scans any new skill folder (ScanAll
+	// skips skills with fresh reports), keeping the "scans every skill" claim
+	// true for skills dropped in by hand, not just API installs.
+	rescanSkillsDir := func() {
+		if hbScanner != nil {
+			interval := 168 * time.Hour
+			if d, err := time.ParseDuration(cfg.SecCheck.RescanInterval); err == nil && d > 0 {
+				interval = d
+			}
+			if err := reg.ScanAll(gwCtx, interval); err != nil {
+				log.Printf("⚠️  [seccheck] post-change rescan: %v", err)
+			}
+		}
+		if skills, err := reg.List(); err == nil {
+			names := make([]string, 0, len(skills))
+			for _, sk := range skills {
+				if reg.IsEnabled(sk.Name) {
+					names = append(names, sk.Name)
+				}
+			}
+			log.Printf("[skills] directory changed; enabled: %v", names)
+		}
+	}
+	skillsDir := cfg.Skills.Dir
+	if err := os.MkdirAll(skillsDir, 0o755); err != nil {
+		log.Printf("[skills] failed to ensure skills dir %q: %v", skillsDir, err)
+	}
+	if skillsWatcher, err := reload.NewDirWatcher(skillsDir, reload.DefaultWatchDebounce); err != nil {
+		log.Printf("[skills] failed to watch %q: %v", skillsDir, err)
+	} else {
+		defer skillsWatcher.Close()
+		go func() {
+			for {
+				select {
+				case <-gwCtx.Done():
+					return
+				case <-skillsWatcher.Events():
+					rescanSkillsDir()
+				case err, ok := <-skillsWatcher.Errors():
+					if !ok {
+						return
+					}
+					log.Printf("[skills] watcher error: %v", err)
 				}
 			}
 		}()

@@ -107,11 +107,19 @@ func (w *ConfigWatcher) loop() {
 }
 
 func (w *ConfigWatcher) loopChannels(eventCh func() <-chan fsnotify.Event, errorCh func() <-chan error) {
-	defer close(w.done)
+	debounceLoop(w.closed, w.done, eventCh, errorCh, w.errors, w.debounce, w.fire)
+}
+
+// debounceLoop drives the shared fsnotify debounce loop used by both
+// ConfigWatcher and DirWatcher: each related event (re)starts the timer, and
+// timer expiry delivers via fire. It returns when closed or when an underlying
+// channel ends, and always closes done so Close can wait for it.
+func debounceLoop(closed <-chan struct{}, done chan struct{}, eventCh func() <-chan fsnotify.Event, errorCh func() <-chan error, errors chan<- error, debounce time.Duration, fire func()) {
+	defer close(done)
 	var timer *time.Timer
 	for {
 		select {
-		case <-w.closed:
+		case <-closed:
 			if timer != nil {
 				timer.Stop()
 			}
@@ -121,7 +129,7 @@ func (w *ConfigWatcher) loopChannels(eventCh func() <-chan fsnotify.Event, error
 				return
 			}
 			select {
-			case w.errors <- err:
+			case errors <- err:
 			default: // drop to avoid blocking on full buffer
 			}
 		case ev, ok := <-eventCh():
@@ -134,7 +142,7 @@ func (w *ConfigWatcher) loopChannels(eventCh func() <-chan fsnotify.Event, error
 			if timer != nil {
 				timer.Stop()
 			}
-			timer = time.AfterFunc(w.debounce, w.fire)
+			timer = time.AfterFunc(debounce, fire)
 		}
 	}
 }
