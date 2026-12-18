@@ -14,10 +14,11 @@ git clone https://github.com/famclaw/skills /tmp/famclaw-skills
 
 # Copy to skills directory
 cp -r /tmp/famclaw-skills/seccheck ~/.famclaw/skills/seccheck
-
-# Restart FamClaw
-sudo systemctl restart famclaw
 ```
+
+No restart needed: the running process watches the skills directory, and the
+new folder is security-scanned and picked up for the next message
+automatically.
 
 ### Planned CLI (not yet implemented)
 
@@ -111,11 +112,8 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o my-tool ./cmd/my-tool
 ### 3. Test locally
 
 ```bash
-# Copy SKILL.md to the skills directory
+# Copy SKILL.md to the skills directory — picked up automatically, no restart
 cp -r my-skill/ ~/.famclaw/skills/my-skill/
-
-# Restart FamClaw
-sudo systemctl restart famclaw
 ```
 
 ### 4. Submit to the registry

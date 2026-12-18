@@ -2,16 +2,19 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/famclaw/famclaw/internal/config"
+	"github.com/famclaw/famclaw/internal/reload"
 	"github.com/famclaw/famclaw/internal/websearch"
 )
 
@@ -448,5 +451,94 @@ func TestMaybeGenerateSecret(t *testing.T) {
 				t.Fatalf("host %q: Validate() error = %v, want the actionable 'binds to all interfaces' message", host, err)
 			}
 		})
+	}
+}
+
+// TestComponentReloaded pins the gate that decides whether the skills
+// watcher may follow a config change to skills.dir: the re-point must only
+// happen when the skill-registry component actually reloaded, because a
+// failed registry reload keeps the old root and moving the watcher anyway
+// would desync the two (old root unscanned, new root watched but never
+// served).
+func TestComponentReloaded(t *testing.T) {
+	tests := []struct {
+		name     string
+		statuses []reload.Status
+		want     bool
+	}{
+		{"reloaded", []reload.Status{{Name: "skill-registry", Outcome: reload.OutcomeReloaded}}, true},
+		{"failed", []reload.Status{{Name: "skill-registry", Outcome: reload.OutcomeFailed, Detail: "unreadable"}}, false},
+		{"requires restart", []reload.Status{{Name: "skill-registry", Outcome: reload.OutcomeRequiresRestart}}, false},
+		{"other component reloaded", []reload.Status{{Name: "gateway", Outcome: reload.OutcomeReloaded}}, false},
+		{"mixed: target failed among reloaded", []reload.Status{{Name: "skill-registry", Outcome: reload.OutcomeFailed}, {Name: "gateway", Outcome: reload.OutcomeReloaded}}, false},
+		{"mixed: target reloaded among failed", []reload.Status{{Name: "skill-registry", Outcome: reload.OutcomeReloaded}, {Name: "gateway", Outcome: reload.OutcomeFailed}}, true},
+		{"empty statuses", nil, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := componentReloaded(tt.statuses, "skill-registry"); got != tt.want {
+				t.Errorf("componentReloaded(%+v, %q) = %v, want %v", tt.statuses, "skill-registry", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestGuardedValue covers the mutex-protected snapshot the skills-watcher
+// goroutine reads instead of the mutable cfg variable (a direct cfg read
+// there would race the config-reload goroutine's cfg assignment).
+func TestGuardedValue(t *testing.T) {
+	tests := []struct {
+		name     string
+		initial  string
+		sequence []string // applied in order; final entry is what Get must return
+		want     string
+	}{
+		{"initial value only", "168h", nil, "168h"},
+		{"single set overwrites initial", "168h", []string{"24h"}, "24h"},
+		{"empty initial, set later", "", []string{"72h"}, "72h"},
+		{"set to empty string", "168h", []string{""}, ""},
+		{"last write wins across sets", "a", []string{"b", "c", "d"}, "d"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := newGuardedValue(tt.initial)
+			for _, v := range tt.sequence {
+				g.Set(v)
+			}
+			if got := g.Get(); got != tt.want {
+				t.Errorf("Get() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestGuardedValueConcurrentReadersAndWriters hammers one guardedValue from
+// many goroutines; with -race it fails if the mutex is ever dropped. The
+// final Get must observe a value some writer actually stored.
+func TestGuardedValueConcurrentReadersAndWriters(t *testing.T) {
+	g := newGuardedValue("initial")
+	const goroutines, iterations = 8, 200
+	var wg sync.WaitGroup
+	for i := 0; i < goroutines; i++ {
+		wg.Add(2)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < iterations; j++ {
+				g.Set(fmt.Sprintf("writer-%d-%d", id, j))
+			}
+		}(i)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < iterations; j++ {
+				if v := g.Get(); v != "initial" && !strings.HasPrefix(v, "writer-") {
+					t.Errorf("Get() = %q, want a writer value or the initial value", v)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if v := g.Get(); !strings.HasPrefix(v, "writer-") {
+		t.Errorf("final Get() = %q, want a writer value after all sets completed", v)
 	}
 }

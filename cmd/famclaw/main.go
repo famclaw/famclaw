@@ -18,6 +18,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	// Embedded IANA tz database: the scratch-based Docker image ships no
@@ -478,6 +479,44 @@ func containsString(slice []string, s string) bool {
 		}
 	}
 	return false
+}
+
+// skillsRegistryComponent is the reload-registry name of the skill reloader.
+const skillsRegistryComponent = "skill-registry"
+
+// componentReloaded reports whether the named component's reload succeeded
+// (OutcomeReloaded) among the registry's per-component statuses.
+func componentReloaded(statuses []reload.Status, name string) bool {
+	for _, s := range statuses {
+		if s.Name == name {
+			return s.Outcome == reload.OutcomeReloaded
+		}
+	}
+	return false
+}
+
+// guardedValue holds a config-derived string that goroutines other than the
+// config-reload one read. The skills watcher fires on its own goroutine, so
+// reading the mutable cfg variable from it would race the reload goroutine's
+// cfg assignment; such values are copied into a guardedValue at startup and
+// refreshed on reload instead.
+type guardedValue struct {
+	mu  sync.Mutex
+	val string
+}
+
+func newGuardedValue(v string) *guardedValue { return &guardedValue{val: v} }
+
+func (g *guardedValue) Get() string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.val
+}
+
+func (g *guardedValue) Set(v string) {
+	g.mu.Lock()
+	g.val = v
+	g.mu.Unlock()
 }
 
 func main() {
@@ -1203,7 +1242,11 @@ func main() {
 	reloadRegistry.RequireRestart("session-store", "session store opened once at startup")
 	reloadRegistry.RequireRestart("credential-vault", "vault bound to machine ID at startup")
 	reloadRegistry.RequireRestart("builtin-tools", "tool list snapshot from config; requires restart")
-	reloadRegistry.RequireRestart("skill-registry", "enabled skills snapshot from config; requires restart")
+	// skill-registry IS hot-reloadable: the prompt inventory is resolved
+	// fresh per message (FAC-42), so a config change to skills.dir,
+	// skills.role_enablement, or the seccheck install gate only needs the
+	// registry's mutable config swapped.
+	reloadRegistry.Register(skillsRegistryComponent, skillbridge.ReloadReloader{Registry: reg})
 	reloadRegistry.RequireRestart("reminder-scheduler", "polling interval fixed at startup")
 	reloadRegistry.RequireRestart("agent-scheduler", "subagent concurrency cap fixed at startup")
 	if cfg.Gateways.Telegram.Enabled && cfg.Gateways.Telegram.Token != "" {
@@ -1221,6 +1264,47 @@ func main() {
 	if toolCache != nil {
 		reloadRegistry.RequireRestart("tool-cache", "cache sweeper started once at startup")
 	}
+
+	// Skills directory watcher: hand-placed or edited skill folders take
+	// effect at runtime without a restart — the prompt inventory is resolved
+	// fresh per message (FAC-42), and this watcher closes the loop on the
+	// security side: a debounced rescan scans any new skill folder (ScanAll
+	// skips skills with fresh reports), keeping the "scans every skill" claim
+	// true for skills dropped in by hand, not just API installs.
+	// The watcher is restartable: a config change to skills.dir swaps the
+	// registry's root (ReloadReloader above), and Repoint re-points the
+	// watcher at the new root — otherwise hand-placed folders in the new
+	// root would never be security-scanned.
+	// The rescan interval is guarded rather than read straight from cfg:
+	// this closure runs on the watcher's goroutine while the config-reload
+	// goroutine reassigns cfg, so closing over cfg here would be a data race.
+	rescanInterval := newGuardedValue(cfg.SecCheck.RescanInterval)
+	rescanSkillsDir := func() {
+		if hbScanner != nil {
+			interval := 168 * time.Hour
+			if d, err := time.ParseDuration(rescanInterval.Get()); err == nil && d > 0 {
+				interval = d
+			}
+			if err := reg.ScanAll(gwCtx, interval); err != nil {
+				log.Printf("⚠️  [seccheck] post-change rescan: %v", err)
+			}
+		}
+		skills, err := reg.List()
+		if err != nil {
+			log.Printf("[skills] directory changed; listing skills: %v", err)
+			return
+		}
+		names := make([]string, 0, len(skills))
+		for _, sk := range skills {
+			if reg.IsEnabled(sk.Name) {
+				names = append(names, sk.Name)
+			}
+		}
+		log.Printf("[skills] directory changed; enabled: %v", names)
+	}
+	skillsWatcher := reload.NewManagedDirWatcher(gwCtx, cfg.Skills.Dir, reload.DefaultWatchDebounce,
+		rescanSkillsDir, func(err error) { log.Printf("[skills] watcher: %v", err) })
+	defer skillsWatcher.Close()
 
 	// Set up config file watcher for hot-reload. reloadConfigFromFile is
 	// invoked for every coalesced change event — in-place writes AND atomic
@@ -1252,6 +1336,17 @@ func main() {
 		log.Printf("Config file changed, reloading configuration...")
 		statuses := reloadRegistry.Reload(newCfg)
 		cfg = newCfg
+		// Refresh the guarded snapshot the skills-watcher goroutine reads.
+		rescanInterval.Set(newCfg.SecCheck.RescanInterval)
+		// Re-point the skills watcher when skills.dir changed — but only
+		// when the registry's reload actually succeeded: Registry.Reload
+		// keeps the old root when the new one is unusable, and moving the
+		// watcher anyway would desync the two — hand-placed folders in the
+		// old root would stop being scanned while the new root's folders
+		// were watched but never served.
+		if componentReloaded(statuses, skillsRegistryComponent) {
+			skillsWatcher.Repoint(newCfg.Skills.Dir)
+		}
 
 		// Summarize outcomes
 		var reloaded, failed, needsRestart []string

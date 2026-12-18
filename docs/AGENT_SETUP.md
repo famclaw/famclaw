@@ -200,7 +200,8 @@ Parent admins can manage web fetch settings via:
 
 These endpoints are only available to users with the "parent" role.
 - **MCP runtime management:** List and add MCP servers conversationally via the parent-only `mcp_list` and `mcp_add` built-in tools, or add/remove via the `/api/mcp` endpoints (session-authenticated, parent role) — no config edit or restart required. The running MCP pool is reloaded in place. See [SKILLS.md](./SKILLS.md) and the MCP section of the README.
-- **Config hot-reload:** FamClaw watches `config.yaml` and reloads non-destructive changes in place — including MCP server add/remove, gateway toggles, and tool config — without a restart. Each component reports its actual reload outcome (success, failure, or "requires restart" for non-reloadable components); false success is no longer reported. The voice transcriber is hot-reloadable. The file watcher stops cleanly on shutdown.
+- **Config hot-reload:** FamClaw watches `config.yaml` and reloads non-destructive changes in place — including MCP server add/remove, gateway toggles, tool config, and the skill registry (skills dir, per-role skill enablement, install-time security gate) — without a restart. Each component reports its actual reload outcome (success, failure, or "requires restart" for non-reloadable components); false success is no longer reported. The voice transcriber is hot-reloadable. The file watcher stops cleanly on shutdown.
+- **Skills directory watcher:** the running process also watches the skills dir; folders added, edited, or removed by hand are security-rescanned and reflected in the next message's skill inventory without a restart (see [SKILLS.md](./SKILLS.md)).
 ## Next Steps
 
 After successful setup, FamClaw will:
