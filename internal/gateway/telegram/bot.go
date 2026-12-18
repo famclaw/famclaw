@@ -13,10 +13,13 @@ import (
 	"image/png"
 	"io"
 	"log"
+	"mime/multipart"
 	"net/http"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/famclaw/famclaw/internal/gateway"
 	"github.com/famclaw/famclaw/internal/notify"
@@ -27,6 +30,12 @@ const maxImageBytes = 5 * 1024 * 1024  // 5MB cap (RPi-friendly)
 const maxImageWidth = 1280             // Maximum width in pixels (preserve aspect ratio)
 const maxImageHeight = 720             // Maximum height in pixels (preserve aspect ratio)
 const maxAudioBytes = 25 * 1024 * 1024 // 25MB cap (matches transcription max_bytes default)
+
+// maxTelegramCaptionChars is Telegram's caption limit for sendDocument and
+// friends (1024 characters). An over-long caption is rejected locally with an
+// actionable error instead of failing at the Telegram API.
+const maxTelegramCaptionChars = 1024
+
 // Bot is a Telegram gateway using the Bot API with long-polling.
 type Bot struct {
 	token    string
@@ -439,6 +448,91 @@ func (b *Bot) Send(ctx context.Context, chatID string, text string) error {
 		if err := b.sendMessage(ctx, id, chunk); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// SendFile implements gateway.FileSender: it delivers a file attachment to
+// the requester's current conversation via the Bot API sendDocument method.
+// In a group conversation (dest.GroupID set) the file is posted to the group
+// chat — the bot is already a member there since the user messaged it in that
+// chat. In a DM it posts to the user's chat. The caption is optional and
+// capped at Telegram's 1024-character limit.
+func (b *Bot) SendFile(ctx context.Context, dest gateway.OutboundDestination, file gateway.OutboundFile, caption string) error {
+	chatID := dest.GroupID
+	if chatID == "" {
+		chatID = dest.ExternalID
+	}
+	if _, err := fmt.Sscanf(chatID, "%d", new(int64)); err != nil {
+		return fmt.Errorf("invalid telegram chat_id %q: %w", chatID, err)
+	}
+	if n := utf8.RuneCountInString(caption); n > maxTelegramCaptionChars {
+		return fmt.Errorf("send_file: caption is %d characters, above Telegram's %d-character limit — shorten it and retry", n, maxTelegramCaptionChars)
+	}
+	// Upload under the basename: path components must never leak into the
+	// filename presented to the platform.
+	name := filepath.Base(file.Name)
+	if file.Name == "" || name == "." || name == ".." {
+		return fmt.Errorf("invalid telegram filename %q", file.Name)
+	}
+
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	if err := mw.WriteField("chat_id", chatID); err != nil {
+		return fmt.Errorf("building sendDocument form: %w", err)
+	}
+	if caption != "" {
+		if err := mw.WriteField("caption", caption); err != nil {
+			return fmt.Errorf("building sendDocument form: %w", err)
+		}
+	}
+	part, err := mw.CreateFormFile("document", name)
+	if err != nil {
+		return fmt.Errorf("building sendDocument form: %w", err)
+	}
+	if _, err := part.Write(file.Data); err != nil {
+		return fmt.Errorf("building sendDocument form: %w", err)
+	}
+	if err := mw.Close(); err != nil {
+		return fmt.Errorf("building sendDocument form: %w", err)
+	}
+
+	u := fmt.Sprintf("%s/bot%s/sendDocument", b.endpoint, b.token)
+	req, err := http.NewRequestWithContext(ctx, "POST", u, &body)
+	if err != nil {
+		return fmt.Errorf("creating sendDocument request: %w", err)
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+
+	resp, err := b.client.Do(req)
+	if err != nil {
+		return notify.RedactWebhookURLInError(fmt.Errorf("sending document: %w", err))
+	}
+	defer resp.Body.Close()
+
+	respBody, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		// Same stale-chat fast-path as sendMessage: a 404, or the 400
+		// "chat not found" for an unknown/removed chat, means the destination
+		// is gone so callers fast-path it instead of burning retries.
+		if isStaleChat(resp.StatusCode, tgAPIErrorDescription(respBody)) {
+			return &gateway.InvalidChatError{
+				Gateway: "telegram",
+				ChatID:  chatID,
+				Cause:   fmt.Errorf("telegram sendDocument error %d: %s", resp.StatusCode, respBody),
+			}
+		}
+		return fmt.Errorf("telegram sendDocument error %d: %s", resp.StatusCode, respBody)
+	}
+	var apiResult struct {
+		OK          bool   `json:"ok"`
+		Description string `json:"description"`
+	}
+	if err := json.Unmarshal(respBody, &apiResult); err != nil {
+		return fmt.Errorf("parsing sendDocument response: %w", err)
+	}
+	if !apiResult.OK {
+		return fmt.Errorf("telegram sendDocument API error: %s", apiResult.Description)
 	}
 	return nil
 }

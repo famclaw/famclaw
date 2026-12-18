@@ -939,8 +939,8 @@ func main() {
 	)
 	registered = append(registered, "file_read", "file_write", "file_stat", "file_list")
 	// File delivery (send_file) — always registered; OPA tool_policy gates
-	// the call and the gateway must implement gateway.FileSender (Discord
-	// today) for the tool to deliver anything.
+	// the call and the gateway must implement gateway.FileSender (Telegram
+	// and Discord today) for the tool to deliver anything.
 	builtinTools = append(builtinTools, filesend.Tool())
 	registered = append(registered, "send_file")
 	var browserPool *browser.Pool
