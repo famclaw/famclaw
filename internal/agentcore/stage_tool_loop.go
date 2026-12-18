@@ -1328,6 +1328,9 @@ func rebuildResultLine(tr ToolResult) string {
 	} else {
 		line = fmt.Sprintf("[%s args=%s ok bytes=%d]", tr.ToolName, argsJSON, len(tr.Output))
 	}
+	// Collapse CR/LF/tab so an embedded tool name or result cannot break the
+	// one-line-per-result contract of the rebuilt history block.
+	line = strings.NewReplacer("\r", " ", "\n", " ", "\t", " ").Replace(line)
 	const lineMax = 240
 	if len(line) > lineMax {
 		line = line[:lineMax]
