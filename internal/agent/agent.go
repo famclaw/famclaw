@@ -2778,10 +2778,6 @@ func (a *Agent) buildMessages(ctx context.Context, history []*store.Message, cur
 
 	return msgs
 }
-func defaultSystemPrompt(user *config.UserConfig) string {
-	base := "You are FamClaw, a helpful, friendly, and safe family AI assistant."
-	return base + "\n\n" + ageContextPrompt(user)
-}
 
 func ageContextPrompt(user *config.UserConfig) string {
 	switch user.AgeGroup {

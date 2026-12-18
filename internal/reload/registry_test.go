@@ -10,7 +10,6 @@ import (
 // fakeReloader is a test Reloader whose behaviour is configurable.
 type fakeReloader struct {
 	calls     int
-	err       error
 	gotCfg    *config.Config
 	returnErr bool
 }
