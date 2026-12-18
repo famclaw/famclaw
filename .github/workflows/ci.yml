@@ -71,6 +71,54 @@ jobs:
       - name: Vet
         run: go vet ./...
 
+      - name: Reuse guard (no backup files, no unwired internal packages)
+        run: |
+          set -euo pipefail
+          bad=$(git ls-files | grep -E '\.(bak|backup|old|orig|tmp)$' || true)
+          if [ -n "$bad" ]; then
+            echo "FAIL: tracked backup/temp files must not be committed:"
+            echo "$bad"
+            exit 1
+          fi
+          # Every internal/ package must be reachable from ./cmd/... — an
+          # internal package that never appears in the cmd dependency graph
+          # is unwired dead code (see AGENTS.md "Reuse-First & No Dead Code").
+          # Two false-positive classes are unioned into the wired set before
+          # comparing:
+          # 1. `go list -deps` only follows non-test imports, so a package
+          #    used solely by _test.go files of reachable packages (test
+          #    helper/fixture) would be flagged. The TestImports/XTestImports
+          #    of the production graph are added, so test-only usage counts.
+          # 2. Build-tagged files are invisible to a default-tag `go list`,
+          #    so a package exercised only by `-tags integration` tests would
+          #    be flagged. Both tag configurations are resolved and unioned.
+          # A package nothing (prod or test, any tag) imports still fails.
+          : > "$RUNNER_TEMP/wired.txt"
+          : > "$RUNNER_TEMP/internal.txt"
+          for tags in "" "integration"; do
+            if [ -n "$tags" ]; then tag_args=(-tags "$tags"); else tag_args=(); fi
+            CGO_ENABLED=0 go list -deps "${tag_args[@]}" ./cmd/... >> "$RUNNER_TEMP/wired.txt"
+            CGO_ENABLED=0 go list "${tag_args[@]}" ./internal/... >> "$RUNNER_TEMP/internal.txt"
+          done
+          LC_ALL=C sort -u -o "$RUNNER_TEMP/wired.txt" "$RUNNER_TEMP/wired.txt"
+          prod_graph=$(grep '^github.com/famclaw/famclaw/' "$RUNNER_TEMP/wired.txt" || true)
+          if [ -n "$prod_graph" ]; then
+            for tags in "" "integration"; do
+              if [ -n "$tags" ]; then tag_args=(-tags "$tags"); else tag_args=(); fi
+              CGO_ENABLED=0 go list -f '{{range .TestImports}}{{println .}}{{end}}{{range .XTestImports}}{{println .}}{{end}}' \
+                "${tag_args[@]}" $prod_graph >> "$RUNNER_TEMP/wired.txt"
+            done
+          fi
+          LC_ALL=C sort -u -o "$RUNNER_TEMP/wired.txt" "$RUNNER_TEMP/wired.txt"
+          LC_ALL=C sort -u -o "$RUNNER_TEMP/internal.txt" "$RUNNER_TEMP/internal.txt"
+          unwired=$(LC_ALL=C comm -23 "$RUNNER_TEMP/internal.txt" "$RUNNER_TEMP/wired.txt")
+          if [ -n "$unwired" ]; then
+            echo "FAIL: internal packages unreachable from ./cmd/... (unwired dead code):"
+            echo "$unwired"
+            exit 1
+          fi
+          echo "Reuse guard passed: no backup files tracked; all internal packages reachable from ./cmd/..."
+
       - name: Shell scripts (shellcheck + install-rpi.sh atomic install)
         run: |
           sudo apt-get update
