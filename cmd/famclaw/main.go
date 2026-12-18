@@ -1239,6 +1239,40 @@ func main() {
 		reloadRegistry.RequireRestart("tool-cache", "cache sweeper started once at startup")
 	}
 
+	// Skills directory watcher: hand-placed or edited skill folders take
+	// effect at runtime without a restart — the prompt inventory is resolved
+	// fresh per message (FAC-42), and this watcher closes the loop on the
+	// security side: a debounced rescan scans any new skill folder (ScanAll
+	// skips skills with fresh reports), keeping the "scans every skill" claim
+	// true for skills dropped in by hand, not just API installs.
+	// The watcher is restartable: a config change to skills.dir swaps the
+	// registry's root (ReloadReloader above), and Repoint re-points the
+	// watcher at the new root — otherwise hand-placed folders in the new
+	// root would never be security-scanned.
+	rescanSkillsDir := func() {
+		if hbScanner != nil {
+			interval := 168 * time.Hour
+			if d, err := time.ParseDuration(cfg.SecCheck.RescanInterval); err == nil && d > 0 {
+				interval = d
+			}
+			if err := reg.ScanAll(gwCtx, interval); err != nil {
+				log.Printf("⚠️  [seccheck] post-change rescan: %v", err)
+			}
+		}
+		if skills, err := reg.List(); err == nil {
+			names := make([]string, 0, len(skills))
+			for _, sk := range skills {
+				if reg.IsEnabled(sk.Name) {
+					names = append(names, sk.Name)
+				}
+			}
+			log.Printf("[skills] directory changed; enabled: %v", names)
+		}
+	}
+	skillsWatcher := reload.NewManagedDirWatcher(gwCtx, cfg.Skills.Dir, reload.DefaultWatchDebounce,
+		rescanSkillsDir, func(err error) { log.Printf("[skills] watcher: %v", err) })
+	defer skillsWatcher.Close()
+
 	// Set up config file watcher for hot-reload. reloadConfigFromFile is
 	// invoked for every coalesced change event — in-place writes AND atomic
 	// replacements (temp + rename, which config.Save and most editors use).
@@ -1269,6 +1303,10 @@ func main() {
 		log.Printf("Config file changed, reloading configuration...")
 		statuses := reloadRegistry.Reload(newCfg)
 		cfg = newCfg
+		// Re-point the skills watcher when skills.dir changed: the registry
+		// swapped its root above, and a watcher left on the old directory
+		// would leave hand-placed folders in the new root unscanned.
+		skillsWatcher.Repoint(newCfg.Skills.Dir)
 
 		// Summarize outcomes
 		var reloaded, failed, needsRestart []string
@@ -1312,57 +1350,6 @@ func main() {
 						return
 					}
 					log.Printf("Config watcher error: %v", err)
-				}
-			}
-		}()
-	}
-
-	// Skills directory watcher: hand-placed or edited skill folders take
-	// effect at runtime without a restart — the prompt inventory is resolved
-	// fresh per message (FAC-42), and this watcher closes the loop on the
-	// security side: a debounced rescan scans any new skill folder (ScanAll
-	// skips skills with fresh reports), keeping the "scans every skill" claim
-	// true for skills dropped in by hand, not just API installs.
-	rescanSkillsDir := func() {
-		if hbScanner != nil {
-			interval := 168 * time.Hour
-			if d, err := time.ParseDuration(cfg.SecCheck.RescanInterval); err == nil && d > 0 {
-				interval = d
-			}
-			if err := reg.ScanAll(gwCtx, interval); err != nil {
-				log.Printf("⚠️  [seccheck] post-change rescan: %v", err)
-			}
-		}
-		if skills, err := reg.List(); err == nil {
-			names := make([]string, 0, len(skills))
-			for _, sk := range skills {
-				if reg.IsEnabled(sk.Name) {
-					names = append(names, sk.Name)
-				}
-			}
-			log.Printf("[skills] directory changed; enabled: %v", names)
-		}
-	}
-	skillsDir := cfg.Skills.Dir
-	if err := os.MkdirAll(skillsDir, 0o755); err != nil {
-		log.Printf("[skills] failed to ensure skills dir %q: %v", skillsDir, err)
-	}
-	if skillsWatcher, err := reload.NewDirWatcher(skillsDir, reload.DefaultWatchDebounce); err != nil {
-		log.Printf("[skills] failed to watch %q: %v", skillsDir, err)
-	} else {
-		defer skillsWatcher.Close()
-		go func() {
-			for {
-				select {
-				case <-gwCtx.Done():
-					return
-				case <-skillsWatcher.Events():
-					rescanSkillsDir()
-				case err, ok := <-skillsWatcher.Errors():
-					if !ok {
-						return
-					}
-					log.Printf("[skills] watcher error: %v", err)
 				}
 			}
 		}()
