@@ -21,17 +21,45 @@ type Launcher interface {
 
 // execLauncher is the production Launcher.
 type execLauncher struct {
-	// logDir is where emulator logs are written (default: temp dir/famclaw-emulators).
+	// logDir is where emulator logs are written. It must live under a
+	// per-user location (default: user cache dir) and be private.
 	logDir string
 }
 
 // NewRealLauncher returns a production Launcher writing logs under logDir.
-// An empty logDir defaults to <tmpdir>/famclaw-emulators.
+// An empty logDir defaults to <user cache dir>/famclaw-emulators, falling
+// back to <tmpdir>/famclaw-emulators when no per-user cache dir resolves.
+// The directory is forced private (0o700) and symlink log paths are
+// refused, so a hostile local user cannot pre-plant it in a shared location.
 func NewRealLauncher(logDir string) Launcher {
 	if logDir == "" {
-		logDir = filepath.Join(os.TempDir(), "famclaw-emulators")
+		if cache, err := os.UserCacheDir(); err == nil {
+			logDir = filepath.Join(cache, "famclaw-emulators")
+		} else {
+			logDir = filepath.Join(os.TempDir(), "famclaw-emulators")
+		}
 	}
 	return execLauncher{logDir: logDir}
+}
+
+// ensurePrivateDir creates dir if missing and fails closed when an existing
+// dir (possibly pre-planted by another local user) is group/other writable
+// or accessible.
+func ensurePrivateDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("creating emulator log dir: %w", err)
+	}
+	fi, err := os.Stat(dir)
+	if err != nil {
+		return fmt.Errorf("stat emulator log dir: %w", err)
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("emulator log path %q is not a directory", dir)
+	}
+	if perm := fi.Mode().Perm(); perm&0o077 != 0 {
+		return fmt.Errorf("emulator log dir %q is group/other accessible (mode %04o); remove it and retry", dir, perm)
+	}
+	return nil
 }
 
 // StartDetached spawns argv detached with output appended to a per-command
@@ -44,10 +72,10 @@ func (l execLauncher) StartDetached(argv []string, logPath string) (int, <-chan 
 		base := filepath.Base(argv[0])
 		logPath = filepath.Join(l.logDir, base+".log")
 	}
-	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
-		return 0, nil, fmt.Errorf("creating emulator log dir: %w", err)
+	if err := ensurePrivateDir(filepath.Dir(logPath)); err != nil {
+		return 0, nil, err
 	}
-	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND|openNoFollow, 0o600)
 	if err != nil {
 		return 0, nil, fmt.Errorf("opening emulator log %q: %w", logPath, err)
 	}

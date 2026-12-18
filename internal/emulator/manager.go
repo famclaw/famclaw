@@ -36,6 +36,10 @@ type Manager struct {
 	runner   Runner
 	launcher Launcher
 	profiles map[string]*Profile
+	// startLocks serializes check-and-spawn per profile so concurrent
+	// Start calls cannot double-spawn the same emulator. Immutable after
+	// NewManager, so reads need no lock.
+	startLocks map[string]*sync.Mutex
 
 	commandTimeout time.Duration
 	pollInterval   time.Duration
@@ -53,6 +57,7 @@ func NewManager(profiles []Profile, r Runner, l Launcher) (*Manager, error) {
 		runner:         r,
 		launcher:       l,
 		profiles:       make(map[string]*Profile, len(cp)),
+		startLocks:     make(map[string]*sync.Mutex, len(cp)),
 		commandTimeout: DefaultADBTimeout,
 		pollInterval:   2 * time.Second,
 		now:            time.Now,
@@ -60,6 +65,7 @@ func NewManager(profiles []Profile, r Runner, l Launcher) (*Manager, error) {
 	for i := range cp {
 		p := cp[i]
 		m.profiles[p.Name] = &p
+		m.startLocks[p.Name] = &sync.Mutex{}
 	}
 	return m, nil
 }
@@ -131,8 +137,16 @@ func (m *Manager) ListRunning(ctx context.Context) ([]string, error) {
 }
 
 // Start launches the emulator for name if not already running and waits for
-// boot. Safe to call repeatedly (idempotent while running).
+// boot. Safe to call repeatedly (idempotent while running). Concurrent calls
+// for the same profile are serialized per profile so they cannot observe a
+// stale "not running" state and double-spawn.
 func (m *Manager) Start(ctx context.Context, name string) error {
+	mu := m.startLocks[name]
+	if mu == nil {
+		return fmt.Errorf("unknown emulator profile %q", name)
+	}
+	mu.Lock()
+	defer mu.Unlock()
 	p, ok := m.Find(name)
 	if !ok {
 		return fmt.Errorf("unknown emulator profile %q", name)

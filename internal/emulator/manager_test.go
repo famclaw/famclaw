@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -287,6 +289,55 @@ func TestManagerStart_ChildExitsImmediately(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Start blocked despite child exit; want immediate failure")
+	}
+}
+
+// countingLauncher records the maximum number of concurrently in-flight
+// StartDetached calls, to assert per-profile serialization.
+type countingLauncher struct {
+	inner    *fakeLauncher
+	inFlight *int32
+	maxSeen  *int32
+}
+
+func (c countingLauncher) StartDetached(argv []string, logPath string) (int, <-chan struct{}, error) {
+	n := atomic.AddInt32(c.inFlight, 1)
+	for {
+		old := atomic.LoadInt32(c.maxSeen)
+		if n <= old || atomic.CompareAndSwapInt32(c.maxSeen, old, n) {
+			break
+		}
+	}
+	defer atomic.AddInt32(c.inFlight, -1)
+	time.Sleep(30 * time.Millisecond)
+	return c.inner.StartDetached(argv, logPath)
+}
+
+func TestManagerStart_SerializesConcurrentCalls(t *testing.T) {
+	r := &fakeRunner{fixtures: map[string]string{
+		"adb devices": "List of devices attached\n",
+	}}
+	inner := &fakeLauncher{}
+	var inFlight, maxSeen int32
+	m := newTestManager(t, r, countingLauncher{inner: inner, inFlight: &inFlight, maxSeen: &maxSeen},
+		Profile{Name: "dev", AVD: "a", BootTimeout: 1})
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			errs[i] = m.Start(context.Background(), "dev")
+		}(i)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err == nil || !strings.Contains(err.Error(), "did not finish booting") {
+			t.Errorf("Start[%d] err = %v, want boot timeout", i, err)
+		}
+	}
+	if got := atomic.LoadInt32(&maxSeen); got != 1 {
+		t.Fatalf("max concurrent StartDetached = %d, want 1 (serialized per profile)", got)
 	}
 }
 
