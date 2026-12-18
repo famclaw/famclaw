@@ -35,7 +35,6 @@ The process starts with `cmd/famclaw/main.go`, which loads configuration from th
 | sandboxpath | Shared per-conversation sandbox-root resolution (single source of truth for file_* confinement and inbound file attachments) | `SanitizeDirName`, `ConversationRoot`, `EffectiveRoot` | gateway |
 | skillbridge | Skill loading and registration | `Registry`, `List`, `Install` | - |
 | skilladapt | Multi-format skill adapters (SKILL.md / SOUL.md) | `Skill` | - |
-| toolreg | Unified tool registry and token-budget selection | `Tool`, `Registry`, `SelectOptions` | mcp |
 | mcp | Multi-transport tool server pool (stdio/HTTP/SSE) | `Pool`, `NewPool`, `RegisterFromConfig` | - |
 | llm | LLM client abstraction and tool calling | `Client`, `NewClient`, `Ping` | - |
 | classifier | Message classification and topic detection | `Classifier`, `Classify` | - |
