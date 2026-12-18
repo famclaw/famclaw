@@ -26,25 +26,31 @@ type execLauncher struct {
 	logDir string
 }
 
+// defaultLogDir is the per-user location emulator logs are written to when
+// no explicit dir is configured. It must never be a shared location like
+// /tmp: on a multi-user host another local user could pre-create or replace
+// entries there. Falls back to tmpdir only when no cache dir resolves.
+func defaultLogDir() string {
+	if cache, err := os.UserCacheDir(); err == nil {
+		return filepath.Join(cache, "famclaw-emulators")
+	}
+	return filepath.Join(os.TempDir(), "famclaw-emulators")
+}
+
 // NewRealLauncher returns a production Launcher writing logs under logDir.
-// An empty logDir defaults to <user cache dir>/famclaw-emulators, falling
-// back to <tmpdir>/famclaw-emulators when no per-user cache dir resolves.
-// The directory is forced private (0o700) and symlink log paths are
+// An empty logDir defaults to defaultLogDir(). The directory is forced
+// private (0o700, owned by the current user) and symlink log paths are
 // refused, so a hostile local user cannot pre-plant it in a shared location.
 func NewRealLauncher(logDir string) Launcher {
 	if logDir == "" {
-		if cache, err := os.UserCacheDir(); err == nil {
-			logDir = filepath.Join(cache, "famclaw-emulators")
-		} else {
-			logDir = filepath.Join(os.TempDir(), "famclaw-emulators")
-		}
+		logDir = defaultLogDir()
 	}
 	return execLauncher{logDir: logDir}
 }
 
 // ensurePrivateDir creates dir if missing and fails closed when an existing
-// dir (possibly pre-planted by another local user) is group/other writable
-// or accessible.
+// dir (possibly pre-planted by another local user) is group/other
+// accessible or owned by someone else.
 func ensurePrivateDir(dir string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("creating emulator log dir: %w", err)
@@ -58,6 +64,9 @@ func ensurePrivateDir(dir string) error {
 	}
 	if perm := fi.Mode().Perm(); perm&0o077 != 0 {
 		return fmt.Errorf("emulator log dir %q is group/other accessible (mode %04o); remove it and retry", dir, perm)
+	}
+	if err := checkDirOwner(dir); err != nil {
+		return err
 	}
 	return nil
 }

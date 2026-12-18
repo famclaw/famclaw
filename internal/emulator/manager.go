@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -36,10 +35,10 @@ type Manager struct {
 	runner   Runner
 	launcher Launcher
 	profiles map[string]*Profile
-	// startLocks serializes check-and-spawn per profile so concurrent
-	// Start calls cannot double-spawn the same emulator. Immutable after
-	// NewManager, so reads need no lock.
-	startLocks map[string]*sync.Mutex
+	// profileLocks serializes lifecycle operations (Start/Stop) per profile
+	// so concurrent calls cannot interleave check-and-mutate steps.
+	// Immutable after NewManager, so reads need no lock.
+	profileLocks map[string]*sync.Mutex
 
 	commandTimeout time.Duration
 	pollInterval   time.Duration
@@ -57,7 +56,7 @@ func NewManager(profiles []Profile, r Runner, l Launcher) (*Manager, error) {
 		runner:         r,
 		launcher:       l,
 		profiles:       make(map[string]*Profile, len(cp)),
-		startLocks:     make(map[string]*sync.Mutex, len(cp)),
+		profileLocks:   make(map[string]*sync.Mutex, len(cp)),
 		commandTimeout: DefaultADBTimeout,
 		pollInterval:   2 * time.Second,
 		now:            time.Now,
@@ -65,7 +64,7 @@ func NewManager(profiles []Profile, r Runner, l Launcher) (*Manager, error) {
 	for i := range cp {
 		p := cp[i]
 		m.profiles[p.Name] = &p
-		m.startLocks[p.Name] = &sync.Mutex{}
+		m.profileLocks[p.Name] = &sync.Mutex{}
 	}
 	return m, nil
 }
@@ -141,7 +140,7 @@ func (m *Manager) ListRunning(ctx context.Context) ([]string, error) {
 // for the same profile are serialized per profile so they cannot observe a
 // stale "not running" state and double-spawn.
 func (m *Manager) Start(ctx context.Context, name string) error {
-	mu := m.startLocks[name]
+	mu := m.profileLocks[name]
 	if mu == nil {
 		return fmt.Errorf("unknown emulator profile %q", name)
 	}
@@ -183,8 +182,16 @@ func (m *Manager) Start(ctx context.Context, name string) error {
 	return nil
 }
 
-// Stop kills the emulator attached to the profile's console port.
+// Stop kills the emulator attached to the profile's console port. Serialized
+// per profile with Start so a concurrent start cannot observe a half-torn-down
+// emulator or issue a duplicate destructive launch.
 func (m *Manager) Stop(ctx context.Context, name string) error {
+	mu := m.profileLocks[name]
+	if mu == nil {
+		return fmt.Errorf("unknown emulator profile %q", name)
+	}
+	mu.Lock()
+	defer mu.Unlock()
 	p, ok := m.Find(name)
 	if !ok {
 		return fmt.Errorf("unknown emulator profile %q", name)
@@ -266,9 +273,11 @@ func (m *Manager) run(ctx context.Context, argv ...string) ([]byte, error) {
 	return m.runner.Run(cctx, argv...)
 }
 
-// logPath is where the launcher writes this profile's emulator output.
+// logPath is where the launcher writes this profile's emulator output. It
+// uses the same per-user location the launcher hardens by default, never a
+// shared /tmp path.
 func (m *Manager) logPath(name string) string {
-	return filepath.Join(os.TempDir(), "famclaw-emulators", name+".log")
+	return filepath.Join(defaultLogDir(), name+".log")
 }
 
 // screenState maps dumpsys power output to on/off/unknown.

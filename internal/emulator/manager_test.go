@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -338,6 +340,73 @@ func TestManagerStart_SerializesConcurrentCalls(t *testing.T) {
 	}
 	if got := atomic.LoadInt32(&maxSeen); got != 1 {
 		t.Fatalf("max concurrent StartDetached = %d, want 1 (serialized per profile)", got)
+	}
+}
+
+// blockingLauncher stalls inside StartDetached until released, so a test can
+// hold the Start profile lock open deterministically.
+type blockingLauncher struct {
+	entered   chan struct{}
+	release   chan struct{}
+	enterOnce sync.Once
+}
+
+func (b *blockingLauncher) StartDetached(_ []string, _ string) (int, <-chan struct{}, error) {
+	b.enterOnce.Do(func() { close(b.entered) })
+	<-b.release
+	return 4242, make(chan struct{}), nil
+}
+
+func TestManagerStop_SerializesWithStart(t *testing.T) {
+	r := &fakeRunner{fixtures: map[string]string{
+		"adb devices": "List of devices attached\n",
+	}}
+	l := &blockingLauncher{entered: make(chan struct{}), release: make(chan struct{})}
+	m := newTestManager(t, r, l, Profile{Name: "dev", AVD: "a", BootTimeout: 1})
+	startDone := make(chan error, 1)
+	go func() { startDone <- m.Start(context.Background(), "dev") }()
+	<-l.entered // Start holds the profile lock and is stuck in StartDetached.
+	stopDone := make(chan error, 1)
+	go func() { stopDone <- m.Stop(context.Background(), "dev") }()
+	select {
+	case err := <-stopDone:
+		t.Fatalf("Stop completed (%v) while Start held the profile lock", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+	close(l.release)
+	select {
+	case err := <-startDone:
+		if err == nil || !strings.Contains(err.Error(), "did not finish booting") {
+			t.Errorf("Start err = %v, want boot timeout", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Start did not finish after release")
+	}
+	select {
+	case err := <-stopDone:
+		if !errors.Is(err, ErrNotRunning) {
+			t.Errorf("Stop err = %v, want ErrNotRunning", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stop did not proceed after Start released the lock")
+	}
+}
+
+func TestManagerLogPath_PerUserDir(t *testing.T) {
+	cache, err := os.UserCacheDir()
+	if err != nil {
+		t.Skipf("no user cache dir: %v", err)
+	}
+	r := &fakeRunner{}
+	l := &fakeLauncher{}
+	m := newTestManager(t, r, l, Profile{Name: "dev", AVD: "a"})
+	got := m.logPath("dev")
+	wantPrefix := filepath.Join(cache, "famclaw-emulators") + string(os.PathSeparator)
+	if !strings.HasPrefix(got, wantPrefix) {
+		t.Errorf("logPath = %q, want prefix %q", got, wantPrefix)
+	}
+	if !strings.HasSuffix(got, "dev.log") {
+		t.Errorf("logPath = %q, want suffix dev.log", got)
 	}
 }
 
