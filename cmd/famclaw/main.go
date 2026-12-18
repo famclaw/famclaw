@@ -1259,15 +1259,18 @@ func main() {
 				log.Printf("⚠️  [seccheck] post-change rescan: %v", err)
 			}
 		}
-		if skills, err := reg.List(); err == nil {
-			names := make([]string, 0, len(skills))
-			for _, sk := range skills {
-				if reg.IsEnabled(sk.Name) {
-					names = append(names, sk.Name)
-				}
-			}
-			log.Printf("[skills] directory changed; enabled: %v", names)
+		skills, err := reg.List()
+		if err != nil {
+			log.Printf("[skills] directory changed; listing skills: %v", err)
+			return
 		}
+		names := make([]string, 0, len(skills))
+		for _, sk := range skills {
+			if reg.IsEnabled(sk.Name) {
+				names = append(names, sk.Name)
+			}
+		}
+		log.Printf("[skills] directory changed; enabled: %v", names)
 	}
 	skillsWatcher := reload.NewManagedDirWatcher(gwCtx, cfg.Skills.Dir, reload.DefaultWatchDebounce,
 		rescanSkillsDir, func(err error) { log.Printf("[skills] watcher: %v", err) })
