@@ -33,14 +33,56 @@ func (f *fakeRunner) Run(_ context.Context, argv ...string) ([]byte, error) {
 	return nil, errors.New("fake runner: unexpected command: " + key)
 }
 
-func (f *fakeRunner) called(argv ...string) bool {
-	key := strings.Join(argv, " ")
-	for _, call := range f.calls {
-		if strings.Join(call, " ") == key {
-			return true
-		}
+// serialRunner mimics adb with mutable state: "adb devices" lists the
+// attached serials and "adb -s <serial> emu kill" detaches one, like a real
+// teardown (static fixtures cannot model the post-kill window).
+type serialRunner struct {
+	mu      sync.Mutex
+	serials map[string]string // serial -> adb state ("device" or "offline")
+	// persist keeps the serial listed even after emu kill, to exercise the
+	// bounded post-kill wait.
+	persist bool
+}
+
+func newSerialRunner(serials ...string) *serialRunner {
+	r := &serialRunner{serials: make(map[string]string, len(serials))}
+	for _, s := range serials {
+		r.serials[s] = "device"
 	}
-	return false
+	return r
+}
+
+func (f *serialRunner) add(serial, state string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.serials[serial] = state
+}
+
+func (f *serialRunner) has(serial string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	_, ok := f.serials[serial]
+	return ok
+}
+
+func (f *serialRunner) Run(_ context.Context, argv ...string) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(argv) == 2 && argv[0] == "adb" && argv[1] == "devices" {
+		var b strings.Builder
+		b.WriteString("List of devices attached\n")
+		for s, state := range f.serials {
+			fmt.Fprintf(&b, "%s\t%s\n", s, state)
+		}
+		return []byte(b.String()), nil
+	}
+	if len(argv) == 5 && argv[0] == "adb" && argv[1] == "-s" && argv[3] == "emu" && argv[4] == "kill" {
+		if !f.persist {
+			delete(f.serials, argv[2])
+		}
+		return nil, nil
+	}
+	return nil, fmt.Errorf("serialRunner: unexpected command: %s", strings.Join(argv, " "))
 }
 
 // fakeLauncher records StartDetached invocations instead of spawning.
@@ -307,23 +349,20 @@ func TestManagerStart_ChildExitsImmediately(t *testing.T) {
 }
 
 func TestManagerStop_OfflineEmulatorIsKilled(t *testing.T) {
-	r := &fakeRunner{fixtures: map[string]string{
-		"adb devices":                   "List of devices attached\nemulator-5554\toffline\n",
-		"adb -s emulator-5554 emu kill": "",
-	}}
+	r := newSerialRunner()
+	r.add("emulator-5554", "offline")
 	m := newTestManager(t, r, &fakeLauncher{}, Profile{Name: "dev", AVD: "a"})
 	if err := m.Stop(context.Background(), "dev"); err != nil {
 		t.Fatalf("Stop on offline emulator: %v", err)
 	}
-	if !r.called("adb", "-s", "emulator-5554", "emu", "kill") {
-		t.Error("emu kill not issued for offline emulator")
+	if r.has("emulator-5554") {
+		t.Error("offline serial still listed; emu kill must detach it")
 	}
 }
 
 func TestManagerStart_OfflineEmulatorNotDoubleSpawned(t *testing.T) {
-	r := &fakeRunner{fixtures: map[string]string{
-		"adb devices": "List of devices attached\nemulator-5554\toffline\n",
-	}}
+	r := newSerialRunner()
+	r.add("emulator-5554", "offline")
 	l := &fakeLauncher{}
 	m := newTestManager(t, r, l, Profile{Name: "dev", AVD: "a"})
 	if err := m.Start(context.Background(), "dev"); err != nil {
@@ -455,21 +494,36 @@ func TestManagerLogPath_PerUserDir(t *testing.T) {
 }
 
 func TestManagerStop(t *testing.T) {
-	r := &fakeRunner{fixtures: map[string]string{
-		"adb devices":                   "List of devices attached\n",
-		"adb -s emulator-5554 emu kill": "",
-	}}
+	r := newSerialRunner()
 	l := &fakeLauncher{}
 	m := newTestManager(t, r, l, Profile{Name: "dev", AVD: "a"})
 	if err := m.Stop(context.Background(), "dev"); !errors.Is(err, ErrNotRunning) {
 		t.Fatalf("Stop while down = %v, want ErrNotRunning", err)
 	}
-	r.fixtures["adb devices"] = "List of devices attached\nemulator-5554\tdevice\n"
+	r.add("emulator-5554", "device")
 	if err := m.Stop(context.Background(), "dev"); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
-	if !r.called("adb", "-s", "emulator-5554", "emu", "kill") {
-		t.Error("emu kill not issued")
+	if r.has("emulator-5554") {
+		t.Error("serial still listed after Stop; emu kill must detach it")
+	}
+}
+
+func TestManagerStop_WaitForGoneIsBounded(t *testing.T) {
+	r := newSerialRunner("emulator-5554")
+	r.persist = true // adb keeps listing the serial even after the kill.
+	l := &fakeLauncher{}
+	m := newTestManager(t, r, l, Profile{Name: "dev", AVD: "a"})
+	m.stopWait = 50 * time.Millisecond
+	done := make(chan error, 1)
+	go func() { done <- m.Stop(context.Background(), "dev") }()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "still listed by adb") {
+			t.Fatalf("Stop err = %v, want bounded wait failure", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stop blocked past the bounded post-kill wait")
 	}
 }
 

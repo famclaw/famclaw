@@ -42,6 +42,7 @@ type Manager struct {
 
 	commandTimeout time.Duration
 	pollInterval   time.Duration
+	stopWait       time.Duration
 	now            func() time.Time
 }
 
@@ -59,6 +60,7 @@ func NewManager(profiles []Profile, r Runner, l Launcher) (*Manager, error) {
 		profileLocks:   make(map[string]*sync.Mutex, len(cp)),
 		commandTimeout: DefaultADBTimeout,
 		pollInterval:   2 * time.Second,
+		stopWait:       5 * time.Second,
 		now:            time.Now,
 	}
 	for i := range cp {
@@ -220,7 +222,35 @@ func (m *Manager) Stop(ctx context.Context, name string) error {
 	if _, err := m.run(ctx, "adb", "-s", p.Serial(), "emu", "kill"); err != nil {
 		return wrapErr("emu kill", err)
 	}
-	return nil
+	// adb can keep listing the serial for device/offline for a short
+	// window after the kill; wait it out so a follow-up Start cannot
+	// observe stale state and falsely report "already running".
+	return m.waitForGone(ctx, p.Serial())
+}
+
+// waitForGone polls ListRunning until serial is no longer attached, bounded
+// by the manager's stopWait deadline and the caller's context.
+func (m *Manager) waitForGone(ctx context.Context, serial string) error {
+	deadline := m.now().Add(m.stopWait)
+	t := time.NewTicker(m.pollInterval)
+	defer t.Stop()
+	for {
+		running, err := m.ListRunning(ctx)
+		if err != nil {
+			return err
+		}
+		if !containsString(running, serial) {
+			return nil
+		}
+		if m.now().After(deadline) {
+			return fmt.Errorf("emulator %s still listed by adb %v after kill", serial, m.stopWait)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-t.C:
+		}
+	}
 }
 
 // Health probes boot completion, screen state, and recent ANRs for profile.
