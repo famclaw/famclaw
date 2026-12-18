@@ -256,6 +256,42 @@ func TestManagedDirWatcher_ConcurrentRepointAndClose(t *testing.T) {
 	m.Repoint(dirA) // no-op after Close, must not panic
 }
 
+// TestManagedDirWatcher_ContextCancelRetiresGeneration is the regression
+// test for the review finding: canceling the lifecycle context must retire
+// the generation, closing the underlying fsnotify watcher — otherwise the
+// loop goroutine and inotify descriptors leak on graceful shutdown. A
+// post-cancel Repoint must then be a no-op.
+func TestManagedDirWatcher_ContextCancelRetiresGeneration(t *testing.T) {
+	root := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	m := NewManagedDirWatcher(ctx, root, 100*time.Millisecond, nil, nil)
+	t.Cleanup(m.Close)
+
+	m.mu.Lock()
+	gen := m.gen
+	m.mu.Unlock()
+	if gen == nil {
+		t.Fatal("expected a generation to be installed for an existing dir")
+	}
+
+	cancel()
+
+	// DirWatcher.Close closes w.closed; wait for it with a deadline.
+	select {
+	case <-gen.watcher.closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("watcher not closed after context cancel: fsnotify resources leak")
+	}
+
+	// Close already ran via the cancel path, so a later Repoint is a no-op
+	// and must not create the new directory.
+	dirB := filepath.Join(t.TempDir(), "b")
+	m.Repoint(dirB)
+	if _, err := os.Stat(dirB); !os.IsNotExist(err) {
+		t.Fatalf("Repoint after context cancel created %s (stat err=%v)", dirB, err)
+	}
+}
+
 // writeSkillFileTolerant is writeSkillFile for race-test goroutines where a
 // missing parent directory mid-repoint is an expected transient.
 func writeSkillFileTolerant(path string) error {

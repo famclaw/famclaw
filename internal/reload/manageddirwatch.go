@@ -41,11 +41,12 @@ func (g *dirWatcherGen) retire() {
 // fail-safe of keeping the old root when the new one is unusable, so the
 // watcher never loses its watch entirely on a bad config change.
 //
-// Each generation's event loop exits when the lifecycle context is canceled,
-// when the generation is retired, or when the watcher's error channel is
-// closed. State transitions are mutex-guarded, no filesystem I/O happens
-// while the mutex is held, and Repoint calls are serialized so concurrent
-// callers can never orphan a generation.
+// Each generation's event loop exits when the lifecycle context is canceled
+// (retiring the generation so its fsnotify resources are released), when the
+// generation is retired, or when the watcher's error channel is closed. State
+// transitions are mutex-guarded, no filesystem I/O happens while the mutex is
+// held, and Repoint calls are serialized so concurrent callers can never
+// orphan a generation.
 type ManagedDirWatcher struct {
 	// repointMu serializes Repoint calls so the gen swap is a single
 	// sequential step and no generation can be orphaned by a race.
@@ -162,6 +163,10 @@ func (m *ManagedDirWatcher) runGeneration(gen *dirWatcherGen) {
 	for {
 		select {
 		case <-m.ctx.Done():
+			// Retire on cancel: without this the underlying fsnotify
+			// watcher and its loop goroutine leak on shutdown. Close is
+			// idempotent and also makes later Repoint calls no-ops.
+			m.Close()
 			return
 		case <-gen.stopped:
 			return
@@ -171,6 +176,9 @@ func (m *ManagedDirWatcher) runGeneration(gen *dirWatcherGen) {
 			}
 		case err, ok := <-w.Errors():
 			if !ok {
+				// The watcher's error channel closed: it is dead, so
+				// retire this generation to release its resources.
+				gen.retire()
 				return
 			}
 			m.reportError(err)

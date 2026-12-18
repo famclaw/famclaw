@@ -493,6 +493,20 @@ func containsString(slice []string, s string) bool {
 	return false
 }
 
+// skillsRegistryComponent is the reload-registry name of the skill reloader.
+const skillsRegistryComponent = "skill-registry"
+
+// componentReloaded reports whether the named component's reload succeeded
+// (OutcomeReloaded) among the registry's per-component statuses.
+func componentReloaded(statuses []reload.Status, name string) bool {
+	for _, s := range statuses {
+		if s.Name == name {
+			return s.Outcome == reload.OutcomeReloaded
+		}
+	}
+	return false
+}
+
 func main() {
 	log.SetFlags(log.Ldate | log.Ltime | log.Lshortfile)
 
@@ -1220,7 +1234,7 @@ func main() {
 	// fresh per message (FAC-42), so a config change to skills.dir,
 	// skills.role_enablement, or the seccheck install gate only needs the
 	// registry's mutable config swapped.
-	reloadRegistry.Register("skill-registry", skillbridge.ReloadReloader{Registry: reg})
+	reloadRegistry.Register(skillsRegistryComponent, skillbridge.ReloadReloader{Registry: reg})
 	reloadRegistry.RequireRestart("reminder-scheduler", "polling interval fixed at startup")
 	reloadRegistry.RequireRestart("agent-scheduler", "subagent concurrency cap fixed at startup")
 	if cfg.Gateways.Telegram.Enabled && cfg.Gateways.Telegram.Token != "" {
@@ -1306,10 +1320,15 @@ func main() {
 		log.Printf("Config file changed, reloading configuration...")
 		statuses := reloadRegistry.Reload(newCfg)
 		cfg = newCfg
-		// Re-point the skills watcher when skills.dir changed: the registry
-		// swapped its root above, and a watcher left on the old directory
-		// would leave hand-placed folders in the new root unscanned.
-		skillsWatcher.Repoint(newCfg.Skills.Dir)
+		// Re-point the skills watcher when skills.dir changed — but only
+		// when the registry's reload actually succeeded: Registry.Reload
+		// keeps the old root when the new one is unusable, and moving the
+		// watcher anyway would desync the two — hand-placed folders in the
+		// old root would stop being scanned while the new root's folders
+		// were watched but never served.
+		if componentReloaded(statuses, skillsRegistryComponent) {
+			skillsWatcher.Repoint(newCfg.Skills.Dir)
+		}
 
 		// Summarize outcomes
 		var reloaded, failed, needsRestart []string

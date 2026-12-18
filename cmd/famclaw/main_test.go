@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/famclaw/famclaw/internal/config"
+	"github.com/famclaw/famclaw/internal/reload"
 	"github.com/famclaw/famclaw/internal/websearch"
 )
 
@@ -446,6 +447,35 @@ func TestMaybeGenerateSecret(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), "binds to all interfaces") {
 				t.Fatalf("host %q: Validate() error = %v, want the actionable 'binds to all interfaces' message", host, err)
+			}
+		})
+	}
+}
+
+// TestComponentReloaded pins the gate that decides whether the skills
+// watcher may follow a config change to skills.dir: the re-point must only
+// happen when the skill-registry component actually reloaded, because a
+// failed registry reload keeps the old root and moving the watcher anyway
+// would desync the two (old root unscanned, new root watched but never
+// served).
+func TestComponentReloaded(t *testing.T) {
+	tests := []struct {
+		name     string
+		statuses []reload.Status
+		want     bool
+	}{
+		{"reloaded", []reload.Status{{Name: "skill-registry", Outcome: reload.OutcomeReloaded}}, true},
+		{"failed", []reload.Status{{Name: "skill-registry", Outcome: reload.OutcomeFailed, Detail: "unreadable"}}, false},
+		{"requires restart", []reload.Status{{Name: "skill-registry", Outcome: reload.OutcomeRequiresRestart}}, false},
+		{"other component reloaded", []reload.Status{{Name: "gateway", Outcome: reload.OutcomeReloaded}}, false},
+		{"mixed: target failed among reloaded", []reload.Status{{Name: "skill-registry", Outcome: reload.OutcomeFailed}, {Name: "gateway", Outcome: reload.OutcomeReloaded}}, false},
+		{"mixed: target reloaded among failed", []reload.Status{{Name: "skill-registry", Outcome: reload.OutcomeReloaded}, {Name: "gateway", Outcome: reload.OutcomeFailed}}, true},
+		{"empty statuses", nil, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := componentReloaded(tt.statuses, "skill-registry"); got != tt.want {
+				t.Errorf("componentReloaded(%+v, %q) = %v, want %v", tt.statuses, "skill-registry", got, tt.want)
 			}
 		})
 	}
