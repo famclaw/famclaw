@@ -83,9 +83,20 @@ jobs:
           # Every internal/ package must be reachable from ./cmd/... — an
           # internal package that never appears in the cmd dependency graph
           # is unwired dead code (see AGENTS.md "Reuse-First & No Dead Code").
-          CGO_ENABLED=0 go list -deps ./cmd/... | LC_ALL=C sort -u > "$RUNNER_TEMP/cmd-deps.txt"
+          # `go list -deps` only follows non-test imports, so a package used
+          # solely by _test.go files of reachable packages (test helper /
+          # fixture) would be a false positive. Union in the test imports of
+          # the production graph so test-only usage counts as wired, while a
+          # package nothing (prod or test) imports still fails the gate.
+          CGO_ENABLED=0 go list -deps ./cmd/... | LC_ALL=C sort -u > "$RUNNER_TEMP/wired.txt"
           CGO_ENABLED=0 go list ./internal/... | LC_ALL=C sort -u > "$RUNNER_TEMP/internal.txt"
-          unwired=$(LC_ALL=C comm -23 "$RUNNER_TEMP/internal.txt" "$RUNNER_TEMP/cmd-deps.txt")
+          prod_graph=$(grep '^github.com/famclaw/famclaw/' "$RUNNER_TEMP/wired.txt" || true)
+          if [ -n "$prod_graph" ]; then
+            CGO_ENABLED=0 go list -f '{{range .TestImports}}{{println .}}{{end}}{{range .XTestImports}}{{println .}}{{end}}' $prod_graph \
+              | LC_ALL=C sort -u >> "$RUNNER_TEMP/wired.txt"
+          fi
+          LC_ALL=C sort -u -o "$RUNNER_TEMP/wired.txt" "$RUNNER_TEMP/wired.txt"
+          unwired=$(LC_ALL=C comm -23 "$RUNNER_TEMP/internal.txt" "$RUNNER_TEMP/wired.txt")
           if [ -n "$unwired" ]; then
             echo "FAIL: internal packages unreachable from ./cmd/... (unwired dead code):"
             echo "$unwired"
