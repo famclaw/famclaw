@@ -18,6 +18,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	// Embedded IANA tz database: the scratch-based Docker image ships no
@@ -505,6 +506,30 @@ func componentReloaded(statuses []reload.Status, name string) bool {
 		}
 	}
 	return false
+}
+
+// guardedValue holds a config-derived string that goroutines other than the
+// config-reload one read. The skills watcher fires on its own goroutine, so
+// reading the mutable cfg variable from it would race the reload goroutine's
+// cfg assignment; such values are copied into a guardedValue at startup and
+// refreshed on reload instead.
+type guardedValue struct {
+	mu  sync.Mutex
+	val string
+}
+
+func newGuardedValue(v string) *guardedValue { return &guardedValue{val: v} }
+
+func (g *guardedValue) Get() string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.val
+}
+
+func (g *guardedValue) Set(v string) {
+	g.mu.Lock()
+	g.val = v
+	g.mu.Unlock()
 }
 
 func main() {
@@ -1263,10 +1288,14 @@ func main() {
 	// registry's root (ReloadReloader above), and Repoint re-points the
 	// watcher at the new root — otherwise hand-placed folders in the new
 	// root would never be security-scanned.
+	// The rescan interval is guarded rather than read straight from cfg:
+	// this closure runs on the watcher's goroutine while the config-reload
+	// goroutine reassigns cfg, so closing over cfg here would be a data race.
+	rescanInterval := newGuardedValue(cfg.SecCheck.RescanInterval)
 	rescanSkillsDir := func() {
 		if hbScanner != nil {
 			interval := 168 * time.Hour
-			if d, err := time.ParseDuration(cfg.SecCheck.RescanInterval); err == nil && d > 0 {
+			if d, err := time.ParseDuration(rescanInterval.Get()); err == nil && d > 0 {
 				interval = d
 			}
 			if err := reg.ScanAll(gwCtx, interval); err != nil {
@@ -1320,6 +1349,8 @@ func main() {
 		log.Printf("Config file changed, reloading configuration...")
 		statuses := reloadRegistry.Reload(newCfg)
 		cfg = newCfg
+		// Refresh the guarded snapshot the skills-watcher goroutine reads.
+		rescanInterval.Set(newCfg.SecCheck.RescanInterval)
 		// Re-point the skills watcher when skills.dir changed — but only
 		// when the registry's reload actually succeeded: Registry.Reload
 		// keeps the old root when the new one is unusable, and moving the
