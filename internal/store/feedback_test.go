@@ -97,6 +97,14 @@ func TestRecordAnswerFeedback(t *testing.T) {
 			wantProvenance: true,
 		},
 		{
+			name:           "provenance disclosure tolerates leading whitespace",
+			userName:       "alice",
+			content:        "   " + note + "\n\n" + "I could not confirm the reservation.",
+			rating:         RatingDown,
+			wantRating:     RatingDown,
+			wantProvenance: true,
+		},
+		{
 			name:       "repeat-guard stuck message flagged by caller signal",
 			userName:   "alice",
 			content:    stuck,

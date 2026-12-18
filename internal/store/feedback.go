@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -96,7 +97,7 @@ func (d *DB) RecordAnswerFeedback(ctx context.Context, userName string, messageI
 		WHERE m.id = ?`, messageID).
 		Scan(&convID, &role, &content, &owner)
 	if err != nil {
-		if err == sql.ErrNoRows {
+		if errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("recording answer feedback: message %d not found", messageID)
 		}
 		return fmt.Errorf("recording answer feedback: loading message %d: %w", messageID, err)
@@ -113,7 +114,10 @@ func (d *DB) RecordAnswerFeedback(ctx context.Context, userName string, messageI
 		return err
 	}
 
-	provenanceHit := strings.HasPrefix(content, receipt.UnverifiedResultNote)
+	// TrimSpace mirrors agent.IsRepeatGuardStuckMessage, which tolerates
+	// leading whitespace before the note, so the two derived signals cannot
+	// disagree on a whitespace-prefixed answer.
+	provenanceHit := strings.HasPrefix(strings.TrimSpace(content), receipt.UnverifiedResultNote)
 	_, err = d.sql.ExecContext(ctx, `
 		INSERT INTO answer_feedback
 			(user_name, conversation_id, message_id, rating, provenance_hit,
@@ -147,7 +151,7 @@ func (d *DB) latestReceiptOutcome(ctx context.Context, userName, convID string) 
 		WHERE user_name = ? AND conversation_id = ?
 		ORDER BY rowid DESC LIMIT 1`, userName, convID).Scan(&outcome)
 	if err != nil {
-		if err == sql.ErrNoRows {
+		if errors.Is(err, sql.ErrNoRows) {
 			return "", nil
 		}
 		return "", fmt.Errorf("recording answer feedback: reading receipts: %w", err)
@@ -170,7 +174,7 @@ func (d *DB) LatestAssistantMessage(ctx context.Context, userName, convID string
 	m := &Message{}
 	if err := row.Scan(&m.ID, &m.ConversationID, &m.Role, &m.Content,
 		&m.Category, &m.PolicyAction, &m.Gateway, &m.CreatedAt); err != nil {
-		if err == sql.ErrNoRows {
+		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("querying latest assistant message: %w", err)
@@ -195,7 +199,7 @@ func (d *DB) LatestUserMessageBefore(ctx context.Context, userName, convID strin
 	m := &Message{}
 	if err := row.Scan(&m.ID, &m.ConversationID, &m.Role, &m.Content,
 		&m.Category, &m.PolicyAction, &m.Gateway, &m.CreatedAt); err != nil {
-		if err == sql.ErrNoRows {
+		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("querying latest user message before %d: %w", beforeID, err)
@@ -262,5 +266,8 @@ func (d *DB) RecentAnswerFeedback(ctx context.Context, limit int) ([]*FeedbackEn
 		e.RepeatGuardHit = guard != 0
 		out = append(out, e)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("querying recent answer feedback: %w", err)
+	}
+	return out, nil
 }
