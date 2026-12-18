@@ -37,8 +37,10 @@ type FeedbackSignals struct {
 	// RepeatGuardHit is true when the rated answer is one of the repeat
 	// guard's stuck-message replacements.
 	RepeatGuardHit bool
-	// ToolFailuresSince is the count of failed MCP calls traced at or after
-	// the answer's creation time (a lower bound: the trace ring evicts).
+	// ToolFailuresSince is the count of failed MCP calls traced at or
+	// after the START of the rated answer's turn (the question that
+	// preceded it), so same-turn failures count. Still a lower bound: the
+	// trace ring evicts and is not conversation-scoped.
 	ToolFailuresSince int
 }
 
@@ -172,6 +174,31 @@ func (d *DB) LatestAssistantMessage(ctx context.Context, userName, convID string
 			return nil, nil
 		}
 		return nil, fmt.Errorf("querying latest assistant message: %w", err)
+	}
+	return m, nil
+}
+
+// LatestUserMessageBefore returns the newest role='user' message with id
+// < beforeID in the (user, conversation) pair, or (nil, nil) when there is
+// none. The user scope is asserted through the conversations join so a
+// caller can never resolve a message outside the named user's
+// conversations. It backs the feedback ledger's turn-start cutoff: the
+// rated answer's turn began with the question that preceded it.
+func (d *DB) LatestUserMessageBefore(ctx context.Context, userName, convID string, beforeID int64) (*Message, error) {
+	row := d.sql.QueryRowContext(ctx, `
+		SELECT m.id, m.conversation_id, m.role, m.content,
+		       COALESCE(m.category,''), COALESCE(m.policy_action,''), m.gateway, m.created_at
+		FROM messages m
+		JOIN conversations c ON c.id = m.conversation_id
+		WHERE m.conversation_id = ? AND m.role = 'user' AND c.user_name = ? AND m.id < ?
+		ORDER BY m.id DESC LIMIT 1`, convID, userName, beforeID)
+	m := &Message{}
+	if err := row.Scan(&m.ID, &m.ConversationID, &m.Role, &m.Content,
+		&m.Category, &m.PolicyAction, &m.Gateway, &m.CreatedAt); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("querying latest user message before %d: %w", beforeID, err)
 	}
 	return m, nil
 }

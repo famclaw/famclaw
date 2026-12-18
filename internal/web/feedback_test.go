@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -224,6 +225,59 @@ func TestWebChatFeedbackFrame_RerateSameAnswer(t *testing.T) {
 	}
 	if entries[0].MessageID != messageID || entries[0].Rating != store.RatingDown {
 		t.Errorf("entry = %+v, want message %d rated down", entries[0], messageID)
+	}
+
+	conn.Close()
+	waitForWsHandlerExit(t, deps, "emma")
+}
+
+// TestWebChatFeedbackFrame_CountsSameTurnToolFailures pins the turn-start
+// cutoff: one traced MCP failure recorded DURING the rated answer's turn
+// (after the question was saved, before the answer row existed) counts
+// against the feedback. With the old answer-timestamp cutoff the failure
+// precedes the cutoff and the ledger would record 0, so this test fails
+// before the fix and passes after it. messages.created_at is
+// second-resolution, so each step crosses a second boundary to keep the
+// failure strictly between the question's and the answer's created_at.
+func TestWebChatFeedbackFrame_CountsSameTurnToolFailures(t *testing.T) {
+	ts, deps := newJoinSecurityServer(t, "")
+	tr := diag.NewTracer(0, nil)
+	deps.s.SetDiagService(diag.NewService(tr, nil, nil, nil))
+
+	ctx := context.Background()
+	convID := "conv-fb-turn"
+
+	if err := deps.db.SaveMessage(convID, "emma", "user", "what's the weather?", "", "", "web"); err != nil {
+		t.Fatalf("SaveMessage question: %v", err)
+	}
+	// Cross into the next second so the tracer failure lands strictly
+	// after the question's created_at.
+	time.Sleep(1100 * time.Millisecond)
+	tr.RecordMCPCall("weather-mcp", "forecast", 5*time.Millisecond, errors.New("connection refused"))
+	// Cross another second boundary so the answer's created_at is
+	// strictly after the failure's real timestamp.
+	time.Sleep(1100 * time.Millisecond)
+	if err := deps.db.SaveMessage(convID, "emma", "assistant", "I could not check the weather.", "", "allow", "web"); err != nil {
+		t.Fatalf("SaveMessage answer: %v", err)
+	}
+
+	conn := wsChatConnect(t, ts, deps, "emma")
+	defer conn.Close()
+
+	if ack := wsFeedbackSend(t, conn, json.RawMessage(`{"rating":"down"}`)); ack["ok"] != true {
+		t.Fatalf("feedback ack = %v, want ok", ack)
+	}
+
+	entries, err := deps.db.RecentAnswerFeedback(ctx, 50)
+	if err != nil {
+		t.Fatalf("RecentAnswerFeedback: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("ledger entries = %d, want 1", len(entries))
+	}
+	if entries[0].ToolFailuresSince != 1 {
+		t.Errorf("tool_failures_since = %d, want 1 (the during-turn failure must count)",
+			entries[0].ToolFailuresSince)
 	}
 
 	conn.Close()

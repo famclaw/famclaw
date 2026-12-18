@@ -836,8 +836,9 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 // in the store: the message must be an assistant answer in a conversation
 // owned by the effective chat user, so a session can never rate another
 // member's answer. The correlated-signal snapshot the store cannot derive
-// itself (repeat-guard stuck message, MCP failures traced since the answer)
-// is computed here, where the constants and the tracer live. The ledger is
+// itself (repeat-guard stuck message, MCP failures traced since the start
+// of the rated answer's turn) is computed here, where the constants and the
+// tracer live. The ledger is
 // a passive Observe signal: nothing about this frame gates or mutates a
 // turn, and no conversation content is stored beyond what messages already
 // holds.
@@ -874,9 +875,21 @@ func (s *Server) handleFeedbackFrame(ctx context.Context, client *wsClient, user
 		ack(false, "no answer to rate in this conversation yet")
 		return
 	}
+	// Tool-failure cutoff: the turn's START, not the answer's timestamp.
+	// Same-turn failures happen while the pipeline runs — before the answer
+	// row exists — so counting from the answer's own created_at would
+	// structurally exclude them. The turn began with the newest user
+	// question preceding the rated answer; fall back to the answer's own
+	// timestamp when there is none.
+	cutoff := msg.CreatedAt
+	if turnMsg, err := s.db.LatestUserMessageBefore(ctx, userName, convID, msg.ID); err != nil {
+		log.Printf("[ws] %s: feedback turn-start lookup: %v", userName, err)
+	} else if turnMsg != nil {
+		cutoff = turnMsg.CreatedAt
+	}
 	signals := store.FeedbackSignals{
 		RepeatGuardHit:    agent.IsRepeatGuardStuckMessage(msg.Content),
-		ToolFailuresSince: s.getDiag().ToolFailuresSince(msg.CreatedAt),
+		ToolFailuresSince: s.getDiag().ToolFailuresSince(cutoff),
 	}
 	if err := s.db.RecordAnswerFeedback(ctx, userName, msg.ID, payload.Rating, signals); err != nil {
 		log.Printf("[ws] %s: record feedback: %v", userName, err)

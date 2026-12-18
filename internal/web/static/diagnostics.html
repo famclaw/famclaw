@@ -323,7 +323,7 @@ function renderFeedback(rep) {
     ['Downs in conversations with a failed receipt', fb.down_receipt_failed],
     ['Downs in conversations with an unknown receipt', fb.down_receipt_unknown],
     ['Downs in conversations with a confirmed receipt', fb.down_receipt_confirmed],
-    ['Downs with MCP tool failures traced since the answer', fb.down_tool_failures],
+    ['Downs with MCP tool failures traced since the start of their turn', fb.down_tool_failures],
   ];
   for (const [label, value] of rows) {
     const tr = document.createElement('tr');
@@ -350,7 +350,7 @@ function renderFeedback(rep) {
     if (e.provenance_hit) sig.push('provenance note');
     if (e.repeat_guard_hit) sig.push('repeat guard');
     if (e.receipt_outcome) sig.push('receipt: ' + e.receipt_outcome);
-    if (e.tool_failures_since > 0) sig.push(e.tool_failures_since + ' tool failure(s) since answer');
+    if (e.tool_failures_since > 0) sig.push(e.tool_failures_since + ' tool failure(s) since turn start');
     tr.appendChild(cell(sig.length ? sig.join(', ') : '—'));
     rBody.appendChild(tr);
   }

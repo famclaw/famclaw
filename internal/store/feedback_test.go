@@ -353,6 +353,85 @@ func TestLatestAssistantMessage(t *testing.T) {
 	}
 }
 
+func TestLatestUserMessageBefore(t *testing.T) {
+	db := openFeedbackDB(t)
+	ctx := context.Background()
+
+	got, err := db.LatestUserMessageBefore(ctx, "alice", "conv-empty", 10)
+	if err != nil {
+		t.Fatalf("LatestUserMessageBefore: %v", err)
+	}
+	if got != nil {
+		t.Errorf("message = %+v, want nil for unknown conversation", got)
+	}
+
+	saveQuestion := func(convID, userName, content string) int64 {
+		t.Helper()
+		if err := db.SaveMessage(convID, userName, "user", content, "", "", "web"); err != nil {
+			t.Fatalf("SaveMessage: %v", err)
+		}
+		var id int64
+		if err := db.SQL().QueryRowContext(ctx,
+			`SELECT id FROM messages WHERE conversation_id = ? AND role = 'user' ORDER BY id DESC LIMIT 1`,
+			convID).Scan(&id); err != nil {
+			t.Fatalf("resolving user message id: %v", err)
+		}
+		return id
+	}
+
+	q1 := saveQuestion("conv-1", "alice", "first question")
+	seedAnswer(t, db, "conv-1", "alice", "first answer")
+	q2 := saveQuestion("conv-1", "alice", "second question")
+	a2 := seedAnswer(t, db, "conv-1", "alice", "second answer")
+
+	cases := []struct {
+		name     string
+		userName string
+		convID   string
+		beforeID int64
+		wantID   int64 // 0 means (nil, nil)
+	}{
+		{
+			name:     "picks the newest question before the rated answer",
+			userName: "alice", convID: "conv-1", beforeID: a2, wantID: q2,
+		},
+		{
+			name:     "strictly-before excludes the boundary row itself",
+			userName: "alice", convID: "conv-1", beforeID: q2, wantID: q1,
+		},
+		{
+			name:     "no earlier question returns nil",
+			userName: "alice", convID: "conv-1", beforeID: q1, wantID: 0,
+		},
+		{
+			name:     "id at or below every row returns nil",
+			userName: "alice", convID: "conv-1", beforeID: 1, wantID: 0,
+		},
+		{
+			name:     "cross-user scope returns nil",
+			userName: "bob", convID: "conv-1", beforeID: a2, wantID: 0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := db.LatestUserMessageBefore(ctx, tc.userName, tc.convID, tc.beforeID)
+			if err != nil {
+				t.Fatalf("LatestUserMessageBefore: %v", err)
+			}
+			if tc.wantID == 0 {
+				if got != nil {
+					t.Errorf("message = %+v, want nil", got)
+				}
+				return
+			}
+			if got == nil || got.ID != tc.wantID {
+				t.Errorf("message = %+v, want id %d", got, tc.wantID)
+			}
+		})
+	}
+}
+
 func TestRecentAnswerFeedback_OrderAndLimit(t *testing.T) {
 	db := openFeedbackDB(t)
 	ctx := context.Background()
