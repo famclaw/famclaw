@@ -8,12 +8,11 @@
 // handlers take the owner with no other lock held, and SaveConfig takes T
 // inside that span. No path takes T before M, so no cycle is possible.
 //
-// TODO(#423 / plan §B, reported on card t_2b14f901): live change-event
-// watching (fsnotify-based reload dispatch, self-event reconciliation,
-// dirty-flag propagation) is NOT implemented. The ConfigWatcher below is
-// the in-process fan-out point SaveConfig uses after a confirmed commit;
-// no consumer registers a listener today, and the fake ReloadDispatcher
-// stub was removed in this round as dead code.
+// Config-file change events are handled out-of-process: the fsnotify-based
+// watcher in internal/reload (wired in cmd/famclaw/main.go) observes the
+// atomic rename SaveConfig performs and drives the hot-reload loop. An
+// in-process listener fan-out previously lived here but had no consumer
+// and was removed as dead code.
 package admin
 
 import (
@@ -33,14 +32,12 @@ import (
 type SharedConfigManager struct {
 	configPath string
 	mu         sync.Mutex
-	watcher    *ConfigWatcher
 }
 
 // NewSharedConfigManager creates a new shared config manager for the given config path
 func NewSharedConfigManager(configPath string) *SharedConfigManager {
 	return &SharedConfigManager{
 		configPath: configPath,
-		watcher:    NewConfigWatcher(configPath),
 	}
 }
 
@@ -140,10 +137,6 @@ func (scm *SharedConfigManager) SaveConfig(cfg interface{}, contentToken string)
 		return "", fmt.Errorf("generating content token: %w", err)
 	}
 
-	// Notify watchers of the change
-	// Synchronous (non-blocking) notify: channel-send-with-default is O(1); no goroutine leak on shutdown. (bot finding #2, ccb942d)
-	scm.watcher.NotifyChange(newToken)
-
 	return newToken, nil
 }
 
@@ -231,61 +224,4 @@ func (scm *SharedConfigManager) CurrentToken() (string, error) {
 		return "", fmt.Errorf("cannot generate current token: %w", err)
 	}
 	return token, nil
-}
-
-// ConfigWatcher handles configuration file watching and reload notification
-type ConfigWatcher struct {
-	configPath string
-	mu         sync.RWMutex
-	listeners  map[string]chan string
-	eventToken string
-}
-
-// NewConfigWatcher creates a new config watcher for the given path
-func NewConfigWatcher(configPath string) *ConfigWatcher {
-	return &ConfigWatcher{
-		configPath: configPath,
-		listeners:  make(map[string]chan string),
-	}
-}
-
-// RegisterListener registers a listener for config change events
-func (cw *ConfigWatcher) RegisterListener(id string, eventChan chan string) {
-	cw.mu.Lock()
-	defer cw.mu.Unlock()
-	cw.listeners[id] = eventChan
-}
-
-// UnregisterListener removes a listener
-func (cw *ConfigWatcher) UnregisterListener(id string) {
-	cw.mu.Lock()
-	defer cw.mu.Unlock()
-	delete(cw.listeners, id)
-}
-
-// NotifyChange notifies all listeners of a config change
-func (cw *ConfigWatcher) NotifyChange(token string) {
-	// The write lock: NotifyChange assigns cw.eventToken, and a read lock
-	// here would let two concurrent NotifyChange calls write eventToken
-	// simultaneously (review M1).
-	cw.mu.Lock()
-	defer cw.mu.Unlock()
-
-	// Store the event token for self-event suppression
-	cw.eventToken = token
-
-	for _, listener := range cw.listeners {
-		select {
-		case listener <- token:
-		default:
-			// Non-blocking send to avoid hanging
-		}
-	}
-}
-
-// SelfEventSuppression checks if the event is from our own change
-func (cw *ConfigWatcher) SelfEventSuppression(token string) bool {
-	cw.mu.RLock()
-	defer cw.mu.RUnlock()
-	return cw.eventToken == token
 }

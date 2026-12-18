@@ -4,11 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
-	"sync"
 	"testing"
 
 	"github.com/famclaw/famclaw/internal/config"
@@ -188,31 +186,6 @@ func TestSaveConfig_RenameFailureRemovesTempFile(t *testing.T) {
 	// Destination unchanged: still a directory.
 	if fi, statErr := os.Stat(destination); statErr != nil || !fi.IsDir() {
 		t.Fatalf("destination altered by failed save: %v", statErr)
-	}
-}
-
-// TestNotifyChange_UsesWriteLock pins review M1: NotifyChange assigns
-// cw.eventToken, so it must take the write lock — concurrent NotifyChange
-// calls must not race. Run with -race.
-func TestNotifyChange_UsesWriteLock(t *testing.T) {
-	cw := NewConfigWatcher(t.TempDir())
-	var wg sync.WaitGroup
-	for i := 0; i < 32; i++ {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			cw.NotifyChange(fmt.Sprintf("token-%d", i))
-		}(i)
-	}
-	wg.Wait()
-	// eventToken holds exactly one of the tokens (last writer wins),
-	// and SelfEventSuppression reads it without racing.
-	last := cw.eventToken
-	if last == "" {
-		t.Fatalf("eventToken empty after concurrent NotifyChange")
-	}
-	if !cw.SelfEventSuppression(last) {
-		t.Fatalf("SelfEventSuppression(%q) = false, want true", last)
 	}
 }
 
