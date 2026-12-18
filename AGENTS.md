@@ -46,7 +46,7 @@ The process starts with `cmd/famclaw/main.go`, which loads configuration from th
 | auth | Session-based authentication and PIN management | `AuthHandler`, `HandleLogin`, `HandleSession` | store, credstore |
 | middleware | HTTP middleware for session validation and auth | `WithSession`, `protect`, `conditionalProtect` | store |
 | mcpserver | Android device-control MCP server (stdio): policy-guarded ADB tools + emulator surface | `PolicyConfig`, `PolicyEngine`, `New`, `NewWithEmulatorManager` | emulator |
-| emulator | Android emulator lifecycle for the android-control MCP server: AVD create/delete, headless start/stop, snapshots, health, restart budget | `Manager`, `Profile`, `Runner`, `Launcher`, `LoadProfiles` | - |
+| emulator | Android emulator lifecycle for the android-control MCP server: headless start/stop of pre-provisioned AVDs + health probes | `Manager`, `Profile`, `Runner`, `Launcher`, `LoadProfiles` | - |
 
 ### Entry points
 

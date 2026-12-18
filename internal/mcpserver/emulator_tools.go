@@ -25,7 +25,7 @@ type EmulatorAPI interface {
 func emulatorToolDefs() []mcp.Tool {
 	return []mcp.Tool{
 		mcp.NewTool("emulator.list",
-			mcp.WithDescription("List configured emulator profiles with running state, console port, and restart budget."),
+			mcp.WithDescription("List configured emulator profiles with running state and console port."),
 		),
 		mcp.NewTool("emulator.start",
 			mcp.WithDescription("Start the named emulator profile (idempotent; waits for boot). Requires tools.emulator policy."),

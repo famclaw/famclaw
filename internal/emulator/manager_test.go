@@ -70,9 +70,6 @@ func TestNormalizeProfiles_Defaults(t *testing.T) {
 		t.Fatalf("NormalizeProfiles: %v", err)
 	}
 	p := profiles[0]
-	if p.API != DefaultAPI || p.Arch != DefaultArch || p.ImageSource != DefaultImageSource {
-		t.Errorf("image defaults not applied: %+v", p)
-	}
 	if p.RAMMB != DefaultRAMMB || p.Cores != DefaultCores || p.BootTimeout != DefaultBootTimeout {
 		t.Errorf("resource defaults not applied: %+v", p)
 	}
@@ -81,9 +78,6 @@ func TestNormalizeProfiles_Defaults(t *testing.T) {
 	}
 	if p.Serial() != "emulator-5554" {
 		t.Errorf("Serial() = %q", p.Serial())
-	}
-	if got, want := p.SystemImagePackage(), "system-images;android-34;google_apis;x86_64"; got != want {
-		t.Errorf("SystemImagePackage() = %q, want %q", got, want)
 	}
 }
 
@@ -176,8 +170,8 @@ func TestManagerList(t *testing.T) {
 	if len(states) != 1 {
 		t.Fatalf("got %d states, want 1", len(states))
 	}
-	if !states[0].Running || states[0].ConsolePort != 5554 || states[0].MaxRestarts != 0 {
-		t.Errorf("state = %+v, want running, port 5554, max_restarts 0 (disabled by default)", states[0])
+	if !states[0].Running || states[0].ConsolePort != 5554 {
+		t.Errorf("state = %+v, want running, port 5554", states[0])
 	}
 }
 
@@ -255,68 +249,6 @@ func TestManagerStop(t *testing.T) {
 	}
 }
 
-func TestManagerCreate_AndDelete(t *testing.T) {
-	r := &fakeRunner{fixtures: map[string]string{
-		"avdmanager list avd": "Available Android Virtual Devices:\n",
-		"avdmanager create avd -n pixel_api34 -k system-images;android-34;google_apis;x86_64 --device pixel_7": "",
-		"avdmanager delete avd -n pixel_api34": "",
-	}}
-	l := &fakeLauncher{}
-	m := newTestManager(t, r, l, Profile{Name: "dev", AVD: "pixel_api34", DeviceProfile: "pixel_7"})
-	if err := m.Create(context.Background(), "dev"); err != nil {
-		t.Fatalf("Create: %v", err)
-	}
-	if !r.called("avdmanager", "create", "avd", "-n", "pixel_api34", "-k", "system-images;android-34;google_apis;x86_64", "--device", "pixel_7") {
-		t.Errorf("create argv not matched; calls: %v", r.calls)
-	}
-	// Existing AVD: existence check re-runs, but no second create.
-	r.fixtures["avdmanager list avd"] = "Available Android Virtual Devices:\n    Name: pixel_api34\n"
-	if err := m.Create(context.Background(), "dev"); err != nil {
-		t.Fatalf("Create idempotent: %v", err)
-	}
-	creates := 0
-	for _, call := range r.calls {
-		if call[0] == "avdmanager" && call[1] == "create" {
-			creates++
-		}
-	}
-	if creates != 1 {
-		t.Errorf("avdmanager create ran %d times, want 1", creates)
-	}
-	if err := m.Delete(context.Background(), "dev"); err != nil {
-		t.Fatalf("Delete: %v", err)
-	}
-}
-
-func TestManagerSnapshots(t *testing.T) {
-	r := &fakeRunner{fixtures: map[string]string{
-		"adb devices": "List of devices attached\nemulator-5554\tdevice\n",
-		"adb -s emulator-5554 emu avd snapshot save clean": "",
-		"adb -s emulator-5554 emu avd snapshot load clean": "",
-		"adb -s emulator-5554 emu avd snapshot delete old": "",
-		"adb -s emulator-5554 emu avd snapshot list":       "clean\nold_snap\n",
-	}}
-	l := &fakeLauncher{}
-	m := newTestManager(t, r, l, Profile{Name: "dev", AVD: "a"})
-	ctx := context.Background()
-	if err := m.SnapshotSave(ctx, "dev", "clean"); err != nil {
-		t.Fatalf("SnapshotSave: %v", err)
-	}
-	if err := m.SnapshotLoad(ctx, "dev", "clean"); err != nil {
-		t.Fatalf("SnapshotLoad: %v", err)
-	}
-	if err := m.SnapshotDelete(ctx, "dev", "old"); err != nil {
-		t.Fatalf("SnapshotDelete: %v", err)
-	}
-	names, err := m.SnapshotList(ctx, "dev")
-	if err != nil {
-		t.Fatalf("SnapshotList: %v", err)
-	}
-	if len(names) != 2 || names[0] != "clean" || names[1] != "old_snap" {
-		t.Errorf("snapshots = %v", names)
-	}
-}
-
 func TestManagerHealth(t *testing.T) {
 	r := &fakeRunner{fixtures: map[string]string{
 		"adb devices": "List of devices attached\nemulator-5554\tdevice\n",
@@ -350,37 +282,7 @@ func TestManagerHealth_Down(t *testing.T) {
 	}
 }
 
-func TestManagerEnsureRunning_RestartBudget(t *testing.T) {
-	r := &fakeRunner{fixtures: map[string]string{
-		"adb devices": "List of devices attached\n",
-		"adb -s emulator-5554 shell getprop sys.boot_completed": "1\n",
-	}}
-	l := &fakeLauncher{}
-	m := newTestManager(t, r, l, Profile{Name: "dev", AVD: "a", MaxRestarts: 2})
-	ctx := context.Background()
-	if err := m.EnsureRunning(ctx, "dev"); err != nil {
-		t.Fatalf("first EnsureRunning: %v", err)
-	}
-	if err := m.EnsureRunning(ctx, "dev"); err != nil {
-		t.Fatalf("second EnsureRunning: %v", err)
-	}
-	if len(l.started) != 2 {
-		t.Fatalf("launched %d times, want 2", len(l.started))
-	}
-	err := m.EnsureRunning(ctx, "dev")
-	if !errors.Is(err, ErrBudgetExhausted) {
-		t.Fatalf("third EnsureRunning = %v, want ErrBudgetExhausted", err)
-	}
-	if len(l.started) != 2 {
-		t.Errorf("budget exhausted but launched again: %d", len(l.started))
-	}
-}
-
 func TestHelpers(t *testing.T) {
-	avds := parseAVDNames("Available Android Virtual Devices:\n    Name: pixel_api34\n  Device: Pixel 7\n    Name: tablet\n")
-	if len(avds) != 2 || avds[0] != "pixel_api34" || avds[1] != "tablet" {
-		t.Errorf("parseAVDNames = %v", avds)
-	}
 	if got := screenState("mScreenOn=false"); got != "off" {
 		t.Errorf("screenState off = %q", got)
 	}

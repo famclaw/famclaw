@@ -7,11 +7,12 @@ package emulator_test
 //
 //	FAMCLAW_EMULATOR_IT=1 go test -tags integration ./internal/emulator/ -run TestEmulatorIntegration -v -timeout 15m
 //
-// Requirements: ANDROID_HOME with emulator + avdmanager on PATH, a system
-// image installed (see Profile.SystemImagePackage), and KVM or equivalent
-// hardware acceleration. The test creates a throwaway AVD, starts it
-// headless, checks health, saves/loads a snapshot, restarts it, and deletes
-// the AVD again.
+// Requirements: ANDROID_HOME with emulator + adb on PATH, a system image
+// installed, and the AVD referenced by the profile already created
+// (e.g. `avdmanager create avd -n famclaw_it_avd -k <system-image-pkg>`).
+// The test starts the AVD headless, checks health, and stops it again.
+// AVD create/delete is operator-owned and intentionally not part of the
+// shipped MCP surface.
 
 import (
 	"context"
@@ -27,7 +28,7 @@ func TestEmulatorIntegration(t *testing.T) {
 	if os.Getenv("FAMCLAW_EMULATOR_IT") != "1" {
 		t.Skip("set FAMCLAW_EMULATOR_IT=1 to run emulator integration tests")
 	}
-	for _, bin := range []string{"emulator", "avdmanager", "adb"} {
+	for _, bin := range []string{"emulator", "adb"} {
 		if _, err := exec.LookPath(bin); err != nil {
 			t.Skipf("%s not on PATH: %v", bin, err)
 		}
@@ -48,12 +49,8 @@ func TestEmulatorIntegration(t *testing.T) {
 
 	t.Cleanup(func() {
 		_ = m.Stop(context.WithoutCancel(ctx), "it")
-		_ = m.Delete(context.WithoutCancel(ctx), "it")
 	})
 
-	if err := m.Create(ctx, "it"); err != nil {
-		t.Fatalf("Create: %v", err)
-	}
 	if err := m.Start(ctx, "it"); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -64,16 +61,10 @@ func TestEmulatorIntegration(t *testing.T) {
 	if !h.Running || !h.Booted {
 		t.Fatalf("health = %+v, want running+booted", h)
 	}
-	if err := m.SnapshotSave(ctx, "it", "it_snap"); err != nil {
-		t.Fatalf("SnapshotSave: %v", err)
-	}
 	if err := m.Stop(ctx, "it"); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
-	if err := m.Start(ctx, "it"); err != nil {
-		t.Fatalf("restart Start: %v", err)
-	}
-	if h, err := m.Health(ctx, "it"); err != nil || !h.Running {
-		t.Fatalf("after restart health = %+v err = %v", h, err)
+	if h, err := m.Health(ctx, "it"); err != nil || h.Running {
+		t.Fatalf("after stop health = %+v err = %v", h, err)
 	}
 }
