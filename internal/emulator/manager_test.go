@@ -47,6 +47,7 @@ func (f *fakeRunner) called(argv ...string) bool {
 type fakeLauncher struct {
 	started         [][]string
 	logs            []string
+	killed          []int
 	err             error
 	exitImmediately bool
 }
@@ -62,6 +63,11 @@ func (f *fakeLauncher) StartDetached(argv []string, logPath string) (int, <-chan
 		close(exited)
 	}
 	return 4242, exited, nil
+}
+
+func (f *fakeLauncher) Kill(pid int) error {
+	f.killed = append(f.killed, pid)
+	return nil
 }
 
 func newTestManager(t *testing.T, r Runner, l Launcher, profiles ...Profile) *Manager {
@@ -271,6 +277,9 @@ func TestManagerStart_BootTimeout(t *testing.T) {
 	if !strings.Contains(err.Error(), "dev.log") {
 		t.Errorf("Start err %q should surface the emulator log path", err)
 	}
+	if len(l.killed) != 1 || l.killed[0] != 4242 {
+		t.Errorf("killed = %v, want [4242] (post-spawn failure must not orphan the child)", l.killed)
+	}
 }
 
 func TestManagerStart_ChildExitsImmediately(t *testing.T) {
@@ -291,6 +300,37 @@ func TestManagerStart_ChildExitsImmediately(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Start blocked despite child exit; want immediate failure")
+	}
+	if len(l.killed) != 0 {
+		t.Errorf("killed = %v, want none (child already exited on its own)", l.killed)
+	}
+}
+
+func TestManagerStop_OfflineEmulatorIsKilled(t *testing.T) {
+	r := &fakeRunner{fixtures: map[string]string{
+		"adb devices":                   "List of devices attached\nemulator-5554\toffline\n",
+		"adb -s emulator-5554 emu kill": "",
+	}}
+	m := newTestManager(t, r, &fakeLauncher{}, Profile{Name: "dev", AVD: "a"})
+	if err := m.Stop(context.Background(), "dev"); err != nil {
+		t.Fatalf("Stop on offline emulator: %v", err)
+	}
+	if !r.called("adb", "-s", "emulator-5554", "emu", "kill") {
+		t.Error("emu kill not issued for offline emulator")
+	}
+}
+
+func TestManagerStart_OfflineEmulatorNotDoubleSpawned(t *testing.T) {
+	r := &fakeRunner{fixtures: map[string]string{
+		"adb devices": "List of devices attached\nemulator-5554\toffline\n",
+	}}
+	l := &fakeLauncher{}
+	m := newTestManager(t, r, l, Profile{Name: "dev", AVD: "a"})
+	if err := m.Start(context.Background(), "dev"); err != nil {
+		t.Fatalf("Start with offline emulator present: %v", err)
+	}
+	if len(l.started) != 0 {
+		t.Fatalf("launcher called %d times, want 0 (offline serial already present)", len(l.started))
 	}
 }
 
@@ -314,6 +354,8 @@ func (c countingLauncher) StartDetached(argv []string, logPath string) (int, <-c
 	time.Sleep(30 * time.Millisecond)
 	return c.inner.StartDetached(argv, logPath)
 }
+
+func (c countingLauncher) Kill(pid int) error { return c.inner.Kill(pid) }
 
 func TestManagerStart_SerializesConcurrentCalls(t *testing.T) {
 	r := &fakeRunner{fixtures: map[string]string{
@@ -356,6 +398,8 @@ func (b *blockingLauncher) StartDetached(_ []string, _ string) (int, <-chan stru
 	<-b.release
 	return 4242, make(chan struct{}), nil
 }
+
+func (b *blockingLauncher) Kill(int) error { return nil }
 
 func TestManagerStop_SerializesWithStart(t *testing.T) {
 	r := &fakeRunner{fixtures: map[string]string{

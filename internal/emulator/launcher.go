@@ -17,6 +17,9 @@ type Launcher interface {
 	// is closed when the child exits, so callers can fail fast instead of
 	// polling a process that is already dead.
 	StartDetached(argv []string, logPath string) (pid int, exited <-chan struct{}, err error)
+	// Kill terminates the detached child with the given PID. Manager uses
+	// it to avoid orphaning an emulator when a post-spawn step fails.
+	Kill(pid int) error
 }
 
 // execLauncher is the production Launcher.
@@ -95,17 +98,35 @@ func (l execLauncher) StartDetached(argv []string, logPath string) (int, <-chan 
 		_ = f.Close()
 		return 0, nil, fmt.Errorf("starting %s: %w", argv[0], err)
 	}
-	// The child holds its own dup of the fd after Start, so the parent's
-	// copy can be closed here; a close failure means the log file may
-	// stop receiving writes, so surface it instead of swallowing it.
-	if err := f.Close(); err != nil {
-		return 0, nil, fmt.Errorf("closing emulator log %q after start: %w", logPath, err)
-	}
+	// Set up reaping before anything else: once Start succeeded the child
+	// is running, so no later step may turn the call into a failure —
+	// an unreaped child would leak and the caller would see a process
+	// that is actually alive as a start error.
 	exited := make(chan struct{})
 	pid := cmd.Process.Pid
 	go func() {
 		_ = cmd.Wait()
 		close(exited)
 	}()
+	// The child holds its own dup of the fd after Start, so closing the
+	// parent's copy cannot affect its output; a close failure is
+	// therefore non-fatal and only merits a warning (logs go to stderr,
+	// stdout is reserved for MCP JSON-RPC).
+	if err := f.Close(); err != nil {
+		fmt.Fprintf(os.Stderr, "emulator: closing log %q after start: %v\n", logPath, err)
+	}
 	return pid, exited, nil
+}
+
+// Kill terminates the detached child with the given PID via FindProcess +
+// Kill, which works on every supported platform without shell interpolation.
+func (l execLauncher) Kill(pid int) error {
+	p, err := os.FindProcess(pid)
+	if err != nil {
+		return fmt.Errorf("finding emulator process %d: %w", pid, err)
+	}
+	if err := p.Kill(); err != nil {
+		return fmt.Errorf("killing emulator process %d: %w", pid, err)
+	}
+	return nil
 }

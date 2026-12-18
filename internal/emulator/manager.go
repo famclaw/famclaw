@@ -120,6 +120,9 @@ func (m *Manager) List(ctx context.Context) ([]ProfileState, error) {
 }
 
 // ListRunning returns the serials of emulators currently attached to adb.
+// A serial in "offline" state counts as present too: the emulator process
+// exists (booting or unreachable console), so Start must not double-spawn
+// and Stop must be able to kill it.
 func (m *Manager) ListRunning(ctx context.Context) ([]string, error) {
 	out, err := m.run(ctx, "adb", "devices")
 	if err != nil {
@@ -128,7 +131,8 @@ func (m *Manager) ListRunning(ctx context.Context) ([]string, error) {
 	var serials []string
 	for _, line := range strings.Split(string(out), "\n") {
 		fields := strings.Fields(line)
-		if len(fields) >= 2 && strings.HasPrefix(fields[0], "emulator-") && fields[1] == "device" {
+		if len(fields) >= 2 && strings.HasPrefix(fields[0], "emulator-") &&
+			(fields[1] == "device" || fields[1] == "offline") {
 			serials = append(serials, fields[0])
 		}
 	}
@@ -172,11 +176,21 @@ func (m *Manager) Start(ctx context.Context, name string) error {
 		argv = append(argv, "-wipe-data")
 	}
 	logPath := m.logPath(name)
-	_, exited, err := m.launcher.StartDetached(argv, logPath)
+	pid, exited, err := m.launcher.StartDetached(argv, logPath)
 	if err != nil {
 		return wrapErr("start emulator", err)
 	}
 	if err := m.waitBoot(ctx, p, exited, logPath); err != nil {
+		// Never leave the spawned child orphaned: it would hold the
+		// console port and RAM, defeat the idempotent already-running
+		// check on retry, and adb may never list it for Stop to clean up.
+		select {
+		case <-exited:
+		default:
+			if killErr := m.launcher.Kill(pid); killErr != nil {
+				return fmt.Errorf("%w (emulator cleanup: %v)", err, killErr)
+			}
+		}
 		return err
 	}
 	return nil
