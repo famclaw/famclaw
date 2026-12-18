@@ -119,7 +119,7 @@
       <div id="mem-err" class="err"></div>
       <div class="table-scroll">
         <table id="mem-table">
-          <thead><tr><th>Scope</th><th>Category</th><th>Label</th><th>Value</th><th>Updated</th><th></th></tr></thead>
+          <thead><tr><th>Scope</th><th>Category</th><th>Label</th><th>Value</th><th>Updated</th><th>Added by</th><th></th></tr></thead>
           <tbody></tbody>
         </table>
       </div>
@@ -260,6 +260,7 @@ async function refreshMemories() {
       valueCell.className = 'value';
       tr.appendChild(valueCell);
       tr.appendChild(cell(new Date(m.updated_at * 1000).toLocaleDateString()));
+      tr.appendChild(cell(''));
       const actionCell = document.createElement('td');
       actionCell.appendChild(makeActionButton('edit', 'edit', m.id, m.value));
       actionCell.appendChild(document.createTextNode(' '));
@@ -279,6 +280,7 @@ async function refreshMemories() {
       const valueCell = cell(f.value);
       valueCell.className = 'value';
       tr.appendChild(valueCell);
+      tr.appendChild(cell(f.updated_at ? new Date(f.updated_at * 1000).toLocaleDateString() : ''));
       tr.appendChild(cell(f.created_by));
       // Shared rows are managed in the Facts section; no row actions here.
       tr.appendChild(cell(''));

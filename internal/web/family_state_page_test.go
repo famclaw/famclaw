@@ -69,6 +69,7 @@ func TestFamilyStatePageDesignContract(t *testing.T) {
 		{"facts sec-head", `<div class="sec-head"><span class="sec-title">Facts</span></div>`},
 		{"memories sec-head", `<div class="sec-head"><span class="sec-title">My memories</span>`},
 		{"memories table id", `<table id="mem-table">`},
+		{"shared-row date guard", `f.updated_at ? new Date(f.updated_at * 1000)`},
 		{"back-link", `<a class="nav-btn" href="/">← Dashboard</a>`},
 	}
 	for _, tc := range cases {

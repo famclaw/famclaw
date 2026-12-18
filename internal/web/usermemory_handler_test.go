@@ -266,7 +266,8 @@ func TestUserMemories_Post_Share(t *testing.T) {
 		fullPath     string // when set, used verbatim instead of the seeded row's path
 		seedShared   bool   // pre-seed a shared fact that collides with the memory's label
 		sharedValue  string
-		seedValueLen int // when >0, seed the personal memory with this value length
+		seedValue    string // when set, seeded verbatim instead of longString(seedValueLen)
+		seedValueLen int    // when >0, seed the personal memory with this value length
 		user         string
 		wantStatus   int
 		wantSub      string
@@ -329,6 +330,22 @@ func TestUserMemories_Post_Share(t *testing.T) {
 		},
 		{name: "nonexistent memory is 404", method: http.MethodPost, fullPath: "/api/user-memories/9999/share", user: "dep", wantStatus: http.StatusNotFound, wantSub: "not found"},
 		{name: "overlong value refused", method: http.MethodPost, pathSuffix: "/share", user: "dep", seedValueLen: 600, wantStatus: http.StatusBadRequest, wantSub: "too long"},
+		{
+			name: "multibyte value at rune cap accepted", method: http.MethodPost, pathSuffix: "/share", user: "dep",
+			seedValue: strings.Repeat("é", 512), wantStatus: http.StatusOK,
+			check: func(t *testing.T, srv *Server, id int64, value string) {
+				facts, err := srv.familyState.ListFacts(context.Background(), familystate.FilterOpts{
+					Category: "shared_memories", Subject: "family",
+				})
+				if err != nil {
+					t.Fatalf("list facts: %v", err)
+				}
+				if len(facts) != 1 || facts[0].Value != value {
+					t.Errorf("shared fact = %+v, want single fact carrying the %d-rune value", facts, len([]rune(value)))
+				}
+			},
+		},
+		{name: "multibyte value over rune cap refused", method: http.MethodPost, pathSuffix: "/share", user: "dep", seedValue: strings.Repeat("é", 513), wantStatus: http.StatusBadRequest, wantSub: "too long", check: rowUntouched()},
 		{name: "wrong method is 405", method: http.MethodGet, pathSuffix: "", user: "dep", wantStatus: http.StatusMethodNotAllowed},
 	}
 	for _, tc := range cases {
@@ -336,11 +353,14 @@ func TestUserMemories_Post_Share(t *testing.T) {
 			srv, cleanup := newFamilyStateTestServer(t)
 			defer cleanup()
 
-			valueLen := tc.seedValueLen
-			if valueLen == 0 {
-				valueLen = 12
+			value := tc.seedValue
+			if value == "" {
+				valueLen := tc.seedValueLen
+				if valueLen == 0 {
+					valueLen = 12
+				}
+				value = longString(valueLen)
 			}
-			value := longString(valueLen)
 			id := seedMemory(t, srv, "dep", "preferences", "coffee", value)
 
 			if tc.seedShared {

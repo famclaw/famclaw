@@ -11,6 +11,75 @@ import (
 	"github.com/famclaw/famclaw/internal/store"
 )
 
+func TestValidMemoryValue_CountsRunesNotBytes(t *testing.T) {
+	cases := []struct {
+		name  string
+		value string
+		want  bool
+	}{
+		{"empty refused", "", false},
+		{"ascii at cap accepted", strings.Repeat("a", MaxValueChars), true},
+		{"ascii over cap refused", strings.Repeat("a", MaxValueChars+1), false},
+		{"multibyte at rune cap accepted", strings.Repeat("é", MaxValueChars), true},
+		{"multibyte over rune cap refused", strings.Repeat("é", MaxValueChars+1), false},
+		{"emoji at rune cap accepted", strings.Repeat("👍", MaxValueChars), true},
+		{"cjk well under cap accepted", strings.Repeat("家", 100), true},
+		{"tabs and newlines allowed", "line one\nline two\tfine", true},
+		{"control char refused", "bad\x00value", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ValidMemoryValue(tc.value); got != tc.want {
+				t.Errorf("ValidMemoryValue(%d runes, %d bytes) = %v, want %v",
+					len([]rune(tc.value)), len(tc.value), got, tc.want)
+			}
+		})
+	}
+}
+
+func TestHandleRemember_LengthLimits(t *testing.T) {
+	dbPath := "/tmp/usermemory_remember_len_test_" + time.Now().Format("20060102150405") + ".db"
+	defer os.Remove(dbPath)
+
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer db.Close()
+	s := NewStore(db)
+	ctx := context.Background()
+
+	cases := []struct {
+		name    string
+		label   string
+		value   string
+		wantOK  bool
+		wantSub string
+	}{
+		{name: "multibyte label at rune cap accepted", label: strings.Repeat("家", MaxLabelChars), value: "ok", wantOK: true},
+		{name: "multibyte label over rune cap refused", label: strings.Repeat("家", MaxLabelChars+1), value: "ok", wantSub: fmt.Sprintf("label too long (max %d chars)", MaxLabelChars)},
+		{name: "multibyte value at rune cap accepted", label: "coffee", value: strings.Repeat("é", MaxValueChars), wantOK: true},
+		{name: "multibyte value over rune cap refused", label: "coffee", value: strings.Repeat("é", MaxValueChars+1), wantSub: fmt.Sprintf("value too long (max %d chars)", MaxValueChars)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			msg, err := HandleRemember(ctx, s, "alice", "prefs", tc.label, tc.value)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if tc.wantOK {
+				if !strings.HasPrefix(msg, "ok — remembered") {
+					t.Fatalf("expected acceptance, got %q", msg)
+				}
+				return
+			}
+			if !strings.Contains(msg, tc.wantSub) {
+				t.Fatalf("expected %q in message, got %q", tc.wantSub, msg)
+			}
+		})
+	}
+}
+
 func TestHandleRemember_RejectsControlChars(t *testing.T) {
 	cases := []struct{ name, category, label, value string }{
 		{"null in label", "prefs", "co\x00ffee", "black"},

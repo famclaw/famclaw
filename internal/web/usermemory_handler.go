@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/famclaw/famclaw/internal/familystate"
 	"github.com/famclaw/famclaw/internal/usermemory"
@@ -272,7 +273,7 @@ func (s *Server) userMemoryShare(w http.ResponseWriter, r *http.Request, user st
 		jsonErr(w, err, http.StatusInternalServerError)
 		return
 	}
-	if len(m.Value) > maxSharedFactValueChars {
+	if utf8.RuneCountInString(m.Value) > maxSharedFactValueChars {
 		http.Error(w, "shared fact value too long (max 512 chars)", http.StatusBadRequest)
 		return
 	}

@@ -6,17 +6,18 @@ import (
 	"fmt"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/famclaw/famclaw/internal/agentcore"
 )
 
 // Tool names for the builtin user memory tools.
 const (
-	toolNameRemember         = "builtin__remember_user_memory"
-	toolNameRecall           = "builtin__recall_user_memory"
-	toolNameForget           = "builtin__forget_user_memory"
-	toolNameShare            = "builtin__share_user_memory"
-	toolNameListShared       = "builtin__list_shared_family_facts"
+	toolNameRemember   = "builtin__remember_user_memory"
+	toolNameRecall     = "builtin__recall_user_memory"
+	toolNameForget     = "builtin__forget_user_memory"
+	toolNameShare      = "builtin__share_user_memory"
+	toolNameListShared = "builtin__list_shared_family_facts"
 )
 
 // RememberDefinition returns the tool definition for remembering a user memory.
@@ -97,7 +98,7 @@ func ListSharedDefinition() agentcore.Tool {
 		Name:        toolNameListShared,
 		Description: "List all memories that have been promoted to shared scope with the family.",
 		InputSchema: map[string]any{
-			"type": "object",
+			"type":       "object",
 			"properties": map[string]any{},
 		},
 		Source: "builtin",
@@ -120,8 +121,13 @@ func hasDisallowedControlChar(s string, allowWhitespace bool) bool {
 	return false
 }
 
-// MaxValueChars is the maximum length of a memory value.
+// MaxValueChars is the maximum length of a memory value, in characters
+// (runes, not bytes).
 const MaxValueChars = 2048
+
+// MaxLabelChars is the maximum length of a memory label, in characters
+// (runes, not bytes).
+const MaxLabelChars = 64
 
 // ValidMemoryValue reports whether s is an acceptable memory value:
 // non-empty, within MaxValueChars, and free of disallowed control
@@ -129,7 +135,7 @@ const MaxValueChars = 2048
 // Shared with the web handlers so HTTP-surface validation cannot drift
 // from the chat-tool validation.
 func ValidMemoryValue(s string) bool {
-	if s == "" || len(s) > MaxValueChars {
+	if s == "" || utf8.RuneCountInString(s) > MaxValueChars {
 		return false
 	}
 	return !hasDisallowedControlChar(s, true)
@@ -140,11 +146,11 @@ func HandleRemember(ctx context.Context, store *Store, userName, category, label
 	if category == "" || label == "" || value == "" {
 		return "", fmt.Errorf("category, label, and value are all required")
 	}
-	if len(label) > 64 {
-		return "label too long (max 64 chars)", nil
+	if utf8.RuneCountInString(label) > MaxLabelChars {
+		return fmt.Sprintf("label too long (max %d chars)", MaxLabelChars), nil
 	}
-	if len(value) > 2048 {
-		return "value too long (max 2048 chars)", nil
+	if utf8.RuneCountInString(value) > MaxValueChars {
+		return fmt.Sprintf("value too long (max %d chars)", MaxValueChars), nil
 	}
 	if hasDisallowedControlChar(category, false) {
 		return "category must not contain control characters", nil
