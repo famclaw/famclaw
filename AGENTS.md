@@ -189,7 +189,7 @@ First-party skills (like `family-knowledge`) are maintained in `skills-repo/fami
 ## Reuse-First & No Dead Code
 
 - **Search before you create.** Before adding a new package, struct, helper, or constant, search `internal/` for an existing one and extend/reuse it (e.g. `internal/reload` for hot-reloadable components, `internal/config` for settings, `internal/llm` for the LLM client). Duplicated helpers/structs are a review blocker.
-- **No unwired code.** Every new `internal/` package and production type/function must be reachable from `./cmd/...` in the same PR that introduces it. CI enforces this: `LC_ALL=C comm -23` over `go list ./internal/...` vs the wired set (`go list -deps ./cmd/...` plus the test imports of those packages, so test-only helpers/fixtures count as wired) must be empty (`.github/workflows/ci.yml`).
+- **No unwired code.** Every new `internal/` package and production type/function must be reachable from `./cmd/...` in the same PR that introduces it. CI enforces this: `LC_ALL=C comm -23` over `go list ./internal/...` vs the wired set (`go list -deps ./cmd/...` plus the test imports of those packages under default and `integration` build tags, so test-only helpers/fixtures count as wired) must be empty (`.github/workflows/ci.yml`).
 - **Delete what you replace.** Code made redundant by your change is removed in the same PR. Never commit `*.bak`, `*.backup`, `*.old`, `*.orig`, or `*.tmp` files — CI fails on any tracked match (`git ls-files`).
 - **Hot reload goes through the registry.** When adding a reloadable subsystem, implement `reload.Reloader` and register it with `reload.Registry` (wired in `cmd/famclaw/main.go`) instead of inventing a separate config watcher.
 
