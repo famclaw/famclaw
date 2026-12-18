@@ -71,6 +71,28 @@ jobs:
       - name: Vet
         run: go vet ./...
 
+      - name: Reuse guard (no backup files, no unwired internal packages)
+        run: |
+          set -euo pipefail
+          bad=$(git ls-files | grep -E '\.(bak|backup|old|orig|tmp)$' || true)
+          if [ -n "$bad" ]; then
+            echo "FAIL: tracked backup/temp files must not be committed:"
+            echo "$bad"
+            exit 1
+          fi
+          # Every internal/ package must be reachable from ./cmd/... — an
+          # internal package that never appears in the cmd dependency graph
+          # is unwired dead code (see AGENTS.md "Reuse-First & No Dead Code").
+          CGO_ENABLED=0 go list -deps ./cmd/... | LC_ALL=C sort -u > "$RUNNER_TEMP/cmd-deps.txt"
+          CGO_ENABLED=0 go list ./internal/... | LC_ALL=C sort -u > "$RUNNER_TEMP/internal.txt"
+          unwired=$(LC_ALL=C comm -23 "$RUNNER_TEMP/internal.txt" "$RUNNER_TEMP/cmd-deps.txt")
+          if [ -n "$unwired" ]; then
+            echo "FAIL: internal packages unreachable from ./cmd/... (unwired dead code):"
+            echo "$unwired"
+            exit 1
+          fi
+          echo "Reuse guard passed: no backup files tracked; all internal packages reachable from ./cmd/..."
+
       - name: Shell scripts (shellcheck + install-rpi.sh atomic install)
         run: |
           sudo apt-get update
