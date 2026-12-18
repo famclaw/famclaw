@@ -1,3 +1,7 @@
+CREATE INDEX idx_answer_feedback_conv ON answer_feedback(conversation_id);
+
+CREATE INDEX idx_answer_feedback_user ON answer_feedback(user_name);
+
 CREATE INDEX idx_approvals_status ON approvals(status);
 
 CREATE INDEX idx_approvals_user ON approvals(user_name);
@@ -71,6 +75,19 @@ CREATE INDEX idx_user_memories_category ON user_memories(category);
 CREATE INDEX idx_user_memories_user ON user_memories(user_name);
 
 CREATE INDEX idx_web_sessions_expires_at ON web_sessions(expires_at);
+
+CREATE TABLE answer_feedback (
+			id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+			user_name           TEXT NOT NULL,
+			conversation_id     TEXT NOT NULL,
+			message_id          INTEGER NOT NULL UNIQUE,
+			rating              TEXT NOT NULL,  -- up | down
+			provenance_hit      INTEGER NOT NULL DEFAULT 0,
+			repeat_guard_hit    INTEGER NOT NULL DEFAULT 0,
+			receipt_outcome     TEXT NOT NULL DEFAULT '',  -- '' | confirmed | failed | unknown
+			tool_failures_since INTEGER NOT NULL DEFAULT 0,
+			created_at          DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+		);
 
 CREATE TABLE approvals (
 		id             TEXT PRIMARY KEY,

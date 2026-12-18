@@ -63,6 +63,15 @@ func NewService(tracer *Tracer, logs *LogRing, statesFn func() []ServerSnapshot,
 	return &Service{tracer: tracer, logs: logs, statesFn: statesFn, nowFn: nowFn}
 }
 
+// ToolFailuresSince delegates to the call tracer, nil-safe: 0 when no
+// service or tracer is wired. Used at answer-feedback capture time.
+func (s *Service) ToolFailuresSince(t0 time.Time) int {
+	if s == nil || s.tracer == nil {
+		return 0
+	}
+	return s.tracer.FailuresSince(t0)
+}
+
 // Report builds the snapshot. logLines and callLimit bound the log excerpt
 // and trace excerpt (<=0 selects the defaults: 20 log lines, 10 calls).
 func (s *Service) Report(logLines, callLimit int) Report {

@@ -75,6 +75,12 @@ header .mode-btn:hover{background:rgba(255,255,255,.3)}
 .msg.assistant .bubble.blocked{background:#fef2f2;border-color:#fca5a5;color:#991b1b}
 .msg.assistant .bubble.pending{background:#fffbeb;border-color:#fcd34d;color:#92400e}
 .msg .meta{font-size:11px;color:var(--c-muted);padding:0 4px}
+.msg-rating{display:flex;align-items:center;gap:6px;padding:0 4px}
+.msg-rating .rating-prompt{font-size:11px;color:var(--c-muted)}
+.rate-btn{background:none;border:1px solid var(--c-border);border-radius:99px;
+  padding:2px 8px;font-size:13px;cursor:pointer;line-height:1.4}
+.rate-btn:hover{background:var(--c-bg)}
+.rate-btn.selected{border-color:var(--c-primary);background:#eef2ff}
 
 .typing-indicator{display:flex;gap:4px;padding:14px;align-self:flex-start}
 .typing-indicator span{width:8px;height:8px;border-radius:50%;background:var(--c-muted);
@@ -847,8 +853,14 @@ function handleWSMessage(msg) {
       // saved-vs-delivered-vs-failed outcome arrives later as
       // 'approval_delivery' and is appended to this bubble.
       const bubble = addMessage('assistant', msg.payload.content, msg.payload.policy_action);
+      addRatingControls(bubble);
       if (msg.payload.policy_action === 'request_approval' && msg.payload.approval_id) {
         state.pendingApprovalBubbles.set(msg.payload.approval_id, bubble);
+      }
+      break;
+    case 'feedback_ack':
+      if (msg.payload && !msg.payload.ok) {
+        showToast(msg.payload.error || 'Could not record feedback');
       }
       break;
     case 'approval_delivery':
@@ -881,6 +893,7 @@ function sendMessage() {
   if (!text || !state.ws || state.ws.readyState !== WebSocket.OPEN) return;
 
   addMessage('user', text);
+  document.querySelectorAll('.msg-rating').forEach(n => n.remove());
   input.value = '';
   input.style.height = 'auto';
   document.getElementById('send-btn').disabled = true;
@@ -938,8 +951,35 @@ function appendToken(token) {
 }
 
 function finalizeStream(payload) {
+  if (state.streamingMsg) addRatingControls(state.streamingMsg);
   state.streamingMsg = null;
   document.getElementById('send-btn').disabled = false;
+}
+
+// Rating controls for an assistant answer: thumbs up/down are sent as WS
+// 'feedback' frames. The server rates the most recent assistant answer in
+// the conversation (scope enforced server-side), so controls are removed
+// when a new turn starts — a rating always applies to the latest answer.
+function addRatingControls(bubble) {
+  if (!bubble || !bubble.parentNode) return;
+  if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+  const bar = el('div', { class: 'msg-rating' });
+  const prompt = el('span', { class: 'rating-prompt' });
+  prompt.textContent = 'Was this helpful?';
+  bar.appendChild(prompt);
+  [['up', '👍', 'The answer was right'], ['down', '👎', 'The answer was wrong']].forEach(([rating, glyph, title]) => {
+    const btn = el('button', { class: 'rate-btn', type: 'button', title });
+    btn.textContent = glyph;
+    btn.onclick = () => {
+      if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+        state.ws.send(JSON.stringify({ type: 'feedback', payload: { rating } }));
+      }
+      bar.querySelectorAll('.rate-btn').forEach(b => b.classList.remove('selected'));
+      btn.classList.add('selected');
+    };
+    bar.appendChild(btn);
+  });
+  bubble.parentNode.appendChild(bar);
 }
 
 // ── Dashboard ─────────────────────────────────────────────────────────────────
