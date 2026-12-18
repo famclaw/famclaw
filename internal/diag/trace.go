@@ -173,8 +173,8 @@ func (t *Tracer) ServerStats() []ServerCallStats {
 
 // FailuresSince counts failed calls recorded at or after t0 within the
 // held window. Evicted records are not counted, so the result is a lower
-// bound — used by the feedback ledger to snapshot "tool failures around
-// this answer" at rating time.
+// bound — used by the feedback ledger to snapshot failures since the
+// START of the rated answer's turn at rating time.
 func (t *Tracer) FailuresSince(t0 time.Time) int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
