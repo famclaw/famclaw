@@ -49,12 +49,18 @@ func (l execLauncher) StartDetached(argv []string, logPath string) (int, error) 
 	if err != nil {
 		return 0, fmt.Errorf("opening emulator log %q: %w", logPath, err)
 	}
-	defer f.Close()
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Stdout = f
 	cmd.Stderr = f
 	if err := cmd.Start(); err != nil {
+		_ = f.Close()
 		return 0, fmt.Errorf("starting %s: %w", argv[0], err)
+	}
+	// The child holds its own dup of the fd after Start, so the parent's
+	// copy can be closed here; a close failure means the log file may
+	// stop receiving writes, so surface it instead of swallowing it.
+	if err := f.Close(); err != nil {
+		return 0, fmt.Errorf("closing emulator log %q after start: %w", logPath, err)
 	}
 	go func() { _ = cmd.Wait() }()
 	return cmd.Process.Pid, nil
