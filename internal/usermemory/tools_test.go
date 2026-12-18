@@ -37,6 +37,49 @@ func TestValidMemoryValue_CountsRunesNotBytes(t *testing.T) {
 	}
 }
 
+func TestHandleRemember_LengthLimits(t *testing.T) {
+	dbPath := "/tmp/usermemory_remember_len_test_" + time.Now().Format("20060102150405") + ".db"
+	defer os.Remove(dbPath)
+
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer db.Close()
+	s := NewStore(db)
+	ctx := context.Background()
+
+	cases := []struct {
+		name    string
+		label   string
+		value   string
+		wantOK  bool
+		wantSub string
+	}{
+		{name: "multibyte label at rune cap accepted", label: strings.Repeat("家", MaxLabelChars), value: "ok", wantOK: true},
+		{name: "multibyte label over rune cap refused", label: strings.Repeat("家", MaxLabelChars+1), value: "ok", wantSub: fmt.Sprintf("label too long (max %d chars)", MaxLabelChars)},
+		{name: "multibyte value at rune cap accepted", label: "coffee", value: strings.Repeat("é", MaxValueChars), wantOK: true},
+		{name: "multibyte value over rune cap refused", label: "coffee", value: strings.Repeat("é", MaxValueChars+1), wantSub: fmt.Sprintf("value too long (max %d chars)", MaxValueChars)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			msg, err := HandleRemember(ctx, s, "alice", "prefs", tc.label, tc.value)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if tc.wantOK {
+				if !strings.HasPrefix(msg, "ok — remembered") {
+					t.Fatalf("expected acceptance, got %q", msg)
+				}
+				return
+			}
+			if !strings.Contains(msg, tc.wantSub) {
+				t.Fatalf("expected %q in message, got %q", tc.wantSub, msg)
+			}
+		})
+	}
+}
+
 func TestHandleRemember_RejectsControlChars(t *testing.T) {
 	cases := []struct{ name, category, label, value string }{
 		{"null in label", "prefs", "co\x00ffee", "black"},
