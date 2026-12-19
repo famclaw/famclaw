@@ -87,11 +87,83 @@ func TestUngroundedIDs(t *testing.T) {
 	}
 }
 
+// TestUngroundedURLs pins the URL-grounding check: http(s) URLs cited in the
+// answer that appear NOWHERE in the grounded corpus (joined,
+// case-insensitive) are ungrounded. A URL the corpus already carries — a tool
+// result the model fetched, or a URL the user supplied — is grounded and never
+// reported. Email addresses are not URLs and never match.
+func TestUngroundedURLs(t *testing.T) {
+	cases := []struct {
+		name     string
+		answer   string
+		grounded []string
+		want     []string
+	}{
+		{
+			name:   "fabricated URL citation is ungrounded",
+			answer: "The full report is at https://family.example.com/report/2026.",
+			want:   []string{"https://family.example.com/report/2026"},
+		},
+		{
+			name:     "URL carried by the corpus is grounded",
+			answer:   "The report at https://example.com/report says registrations are open.",
+			grounded: []string{"summarize https://example.com/report for me"},
+			want:     nil,
+		},
+		{
+			name:     "grounding is case-insensitive",
+			answer:   "See HTTPS://EXAMPLE.COM/Report for details.",
+			grounded: []string{"see https://example.com/report"},
+			want:     nil,
+		},
+		{
+			name:   "trailing sentence punctuation is trimmed",
+			answer: "You can read it at https://example.com.",
+			want:   []string{"https://example.com"},
+		},
+		{
+			name:   "markdown link URL terminates at the closing paren",
+			answer: "Docs: [guide](https://example.com/guide) cover this.",
+			want:   []string{"https://example.com/guide"},
+		},
+		{
+			name:   "duplicate citations are deduplicated",
+			answer: "https://example.com/a and https://example.com/a again",
+			want:   []string{"https://example.com/a"},
+		},
+		{
+			name:   "email addresses are not URLs",
+			answer: "Reach me at owner@example.com anytime.",
+			want:   nil,
+		},
+		{
+			name:   "plain prose has no URLs",
+			answer: "The capital of France is Paris and 2+2 equals 4.",
+			want:   nil,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := UngroundedURLs(tc.answer, tc.grounded)
+			if len(got) != len(tc.want) {
+				t.Fatalf("UngroundedURLs(%q) = %v, want %v", tc.answer, got, tc.want)
+			}
+			for i := range got {
+				if got[i] != tc.want[i] {
+					t.Fatalf("UngroundedURLs(%q) = %v, want %v", tc.answer, got, tc.want)
+				}
+			}
+		})
+	}
+}
+
 // TestHasUngroundedClaim pins the combined guard predicate used by the
 // outbound provenance gate: an answer that asserts a concrete ungrounded ID,
-// OR claims a completed external mutation the turn's receipts do not back,
-// is ungrounded. Normal conversational, knowledge, and coding answers must
-// never fire (zero-false-positive requirement).
+// a cited ungrounded URL, claims a completed external mutation the turn's
+// receipts do not back, or confirms a tool/MCP-inventory state or task
+// creation the corpus does not carry, is ungrounded. Normal conversational,
+// knowledge, and coding answers must never fire (zero-false-positive
+// requirement).
 func TestHasUngroundedClaim(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -309,6 +381,73 @@ func TestHasUngroundedClaim(t *testing.T) {
 		{
 			name:   "year-prefixed word does not fire",
 			answer: "The 2026schedule lists all events.",
+			want:   false,
+		},
+		{
+			name:   "fabricated URL citation is ungrounded",
+			answer: "The full report is at https://family.example.com/report/2026.",
+			want:   true,
+		},
+		{
+			name:     "URL carried by the corpus is grounded",
+			answer:   "The report at https://example.com/report says registrations are open.",
+			grounded: []string{"summarize https://example.com/report for me"},
+			want:     false,
+		},
+		{
+			name:   "URL inside an inline code span is exempt",
+			answer: "Use `https://example.com/api` as the base URL in your config.",
+			want:   false,
+		},
+		{
+			name:   "URL inside a fenced code block is exempt",
+			answer: "Set it like this:\n```yaml\nbase_url: https://example.com/api\n```",
+			want:   false,
+		},
+		{
+			name:   "MCP-disconnected claim with zero tools is ungrounded",
+			answer: "No MCP servers are connected, so the lookup could not run.",
+			want:   true,
+		},
+		{
+			name:     "MCP-inventory claim carried in the corpus is grounded",
+			answer:   "As noted, no MCP servers are connected.",
+			grounded: []string{"status: no mcp servers are connected"},
+			want:     false,
+		},
+		{
+			name:   "mcp_list-empty claim with zero tools is ungrounded",
+			answer: "mcp_list returned empty, so nothing was found.",
+			want:   true,
+		},
+		{
+			name:   "task-created confirmation with fabricated UUID is ungrounded",
+			answer: "Task Created: 550e8400-e29b-41d4-a716-446655440000 is ready.",
+			want:   true,
+		},
+		{
+			name:   "task-created-successfully confirmation is ungrounded",
+			answer: "Task created successfully.",
+			want:   true,
+		},
+		{
+			name:   "first-person task-creation claim is ungrounded",
+			answer: "I created the task for you.",
+			want:   true,
+		},
+		{
+			name:   "in-reply task list is not an external claim",
+			answer: "I created a task list for your trip: pack water and sunscreen.",
+			want:   false,
+		},
+		{
+			name:   "task-creation question is not a claim",
+			answer: "Have I created the task yet?",
+			want:   false,
+		},
+		{
+			name:   "MCP-inventory question is not a claim",
+			answer: "Are there no MCP servers connected? Let me check.",
 			want:   false,
 		},
 	}

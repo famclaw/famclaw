@@ -59,6 +59,51 @@ func TestExecute_InventedToolNarrationGated(t *testing.T) {
 	}
 }
 
+// TestExecute_ZeroToolCallFabricationGated pins the subagent side of the
+// zero-tool-call fabrication gap: a subagent that called NO tool yet cites a
+// fabricated URL and confirms a task creation must not deliver them as fact —
+// the honest provenance note is prepended. The ledger alone cannot catch this:
+// with no recorded attempt its Note returns "", so the structural claim check
+// in receipt.HasUngroundedClaim is the enforcement.
+func TestExecute_ZeroToolCallFabricationGated(t *testing.T) {
+	content := "Done! The full report is at https://family.example.com/report/2026 and I created the task for you."
+	server := httptest.NewServer(mockOpenAIResponse(content, nil))
+	defer server.Close()
+
+	cfg := Config{Prompt: "summarize the family report", LLMProfile: "test-local", MaxTurns: 5}
+	deps := ExecutorDeps{Config: testConfig(server.URL), MaxTokens: 100}
+
+	out, err := Execute(context.Background(), cfg, deps)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	want := receipt.UnverifiedResultNote + "\n\n" + content
+	if out != want {
+		t.Errorf("output = %q, want %q", out, want)
+	}
+}
+
+// TestExecute_PromptURLGroundsCitation pins the corpus half of the check: a
+// tool-less subagent citing a URL the task prompt itself supplied is grounded
+// and must pass through verbatim — the gate fires on ungrounded citations,
+// not on citations.
+func TestExecute_PromptURLGroundsCitation(t *testing.T) {
+	content := "The report at https://example.com/report says registrations are open."
+	server := httptest.NewServer(mockOpenAIResponse(content, nil))
+	defer server.Close()
+
+	cfg := Config{Prompt: "summarize https://example.com/report for me", LLMProfile: "test-local", MaxTurns: 5}
+	deps := ExecutorDeps{Config: testConfig(server.URL), MaxTokens: 100}
+
+	out, err := Execute(context.Background(), cfg, deps)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if out != content {
+		t.Errorf("output = %q, want %q (a prompt-grounded URL must not trigger the gate)", out, content)
+	}
+}
+
 // TestExecute_SucceededToolNarrationUngated is the positive control: a
 // subagent whose tool completed with a real tool_ok stops with a
 // result-bearing answer that must pass through without the disclosure.

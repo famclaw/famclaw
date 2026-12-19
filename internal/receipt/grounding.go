@@ -11,9 +11,10 @@ import (
 // tool_ok?" but is receipt-only: a turn that called NO tool at all has no
 // attempt, so Note returns "" and a fabricated confirmation would pass
 // unflagged. The detectors below add the structural half of the rule: a turn
-// whose answer asserts concrete external identifiers or completed external
-// mutations that appear nowhere in the grounded corpus (the user's prompt and
-// the conversation history) is ungrounded, regardless of language or tool
+// whose answer asserts concrete external identifiers, completed external
+// mutations, cited URLs, tool/MCP-inventory states, or task-creation
+// completions that appear nowhere in the grounded corpus (the user's prompt
+// and the conversation history) is ungrounded, regardless of language or tool
 // names. They are deliberately conservative — ordinary conversational,
 // knowledge, and coding answers must never fire.
 
@@ -100,6 +101,31 @@ var (
 	// payment?", "Am I paid?") or a leading "if" clause marks a question or
 	// hypothetical, not an assertion.
 	interrogativeAuxRe = regexp.MustCompile(`(?i)(?:^|\s)(?:have|has|had|do|does|did|will|would|shall|should|can|could|am|is|are|was|were|might|must|if)\s*$`)
+	// urlRe matches http(s) URLs cited in prose (schemes are case-
+	// insensitive; containment lowercases both sides). The character class
+	// excludes whitespace, quotes, angle brackets, markdown/link delimiters,
+	// and sentence punctuation, so a cited URL terminates at the surrounding
+	// syntax (a markdown link's ")" or a sentence's "." ends the match);
+	// trimURLTail removes any trailing punctuation the match still carries.
+	// Email addresses never match — a URL requires the scheme.
+	urlRe = regexp.MustCompile("(?i)https?://[^\\s<>\"'`)\\]},;]+")
+	// toolStateClaimRe matches assertions about tool/MCP availability or
+	// inventory state ("no MCP servers are connected", "MCP servers are
+	// disconnected", "mcp_list returned empty") — claims about tool results
+	// the turn never made. Like the mutation detectors, they fire only when
+	// the grounded corpus does not carry the claim, and question forms are
+	// exempt (ungroundedMutationAt).
+	toolStateClaimRe = regexp.MustCompile(`(?i)\b(?:no|zero)\s+mcp\s+servers?\b|\bmcp\s+servers?\s+(?:are|is)\s+(?:disconnected|not\s+connected|offline)\b|\bmcp[\s_-]?(?:list|tools)\s+(?:returned|gave|showed)\s+(?:empty|no\s+results?|nothing|zero)\b`)
+	// taskConfirmRe matches completion confirmations of a task/todo creation
+	// ("Task Created: <id>", "task created successfully", "I created the
+	// task") — the fabrication signature of an agent confirming work its
+	// tools never did. The first-person form skips in-reply content nouns
+	// ("I created a task list") via inReplyContentNounRe.
+	taskConfirmRe = regexp.MustCompile(`(?i)\b(?:task|todo)\s+(?:created|started|scheduled)\s*(?::|successfully\b)|\bi(?:'ve| have| just)?\s+(?:created|started|scheduled)\s+(?:the|a|an|your|my)\s*(?:task|todo|reminder)\b`)
+	// inReplyContentNounRe matches the content nouns that turn a first-person
+	// creation match into in-reply content ("I created a task list for your
+	// trip" describes what follows in the answer, not an external mutation).
+	inReplyContentNounRe = regexp.MustCompile(`(?i)^\s+(?:list|summary|checklist|plan|schedule|notes|outline|guide|set)\b`)
 )
 
 // UngroundedIDs returns the candidate identifier tokens in answer that appear
@@ -196,24 +222,63 @@ func hasHexLetter(tok string) bool {
 	return false
 }
 
-// HasUngroundedClaim reports whether answer asserts a concrete external action
-// or identifier with no grounding: either an identifier token absent from the
-// grounded corpus, or a first-person completed-mutation claim that the corpus
-// does not already carry. Code carriers are stripped before analysis — fenced
-// spans, inline single-backtick spans, and indented (4-space) code-block lines
-// THAT CARRY CODE SYNTAX (codeSignalRe), plus quoted code strings (no
+// UngroundedURLs returns the http(s) URLs cited in answer that appear nowhere
+// in the grounded corpus (joined, case-insensitive). A URL is grounded when the
+// corpus already carries it — a tool result the model actually fetched, or a
+// URL the user supplied — so a citation can never launder a URL the turn never
+// obtained. Results are deduplicated and sorted for stable comparison.
+func UngroundedURLs(answer string, grounded []string) []string {
+	return ungroundedURLsIn(answer, strings.ToLower(strings.Join(grounded, "\n")))
+}
+
+// ungroundedURLsIn is UngroundedURLs over an already-lowercased joined corpus,
+// so HasUngroundedClaim does not re-join the corpus per detector.
+func ungroundedURLsIn(answer, corpus string) []string {
+	seen := make(map[string]bool)
+	var out []string
+	for _, m := range urlRe.FindAllString(answer, -1) {
+		u := trimURLTail(m)
+		if u == "" {
+			continue
+		}
+		k := strings.ToLower(u)
+		if seen[k] || strings.Contains(corpus, k) {
+			continue
+		}
+		seen[k] = true
+		out = append(out, u)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// trimURLTail removes trailing sentence punctuation a URL match can carry when
+// it ends a sentence ("see https://example.com."). Mid-URL punctuation (paths,
+// query strings, ports) is preserved: only the tail is trimmed.
+func trimURLTail(u string) string {
+	return strings.TrimRight(u, ".,;:!?")
+}
+
+// HasUngroundedClaim reports whether answer asserts a concrete external action,
+// identifier, URL, or tool-state/task completion with no grounding: an
+// identifier token absent from the grounded corpus, a first-person
+// completed-mutation claim the corpus does not already carry, a cited URL the
+// corpus does not carry, or a tool/MCP-inventory or task-creation confirmation
+// the corpus does not carry. Code carriers are stripped before analysis —
+// fenced spans, inline single-backtick spans, and indented (4-space) code-block
+// lines THAT CARRY CODE SYNTAX (codeSignalRe), plus quoted code strings (no
 // whitespace inside the quotes) within remaining indented lines: coding
 // answers legitimately contain code in their reply, but the exemption is
 // scoped to the code carriers only, so fabricated prose OUTSIDE them is still
 // caught (a whole-answer exemption would be a trivial bypass) — including
 // indented markdown prose such as list items, blockquotes, quoted text,
 // hashtags, and email addresses, which are analyzed as prose.
-// The mutation check skips question forms ("Have I deleted anything?"), claims
-// whose object points at in-reply content ("the helper below"), artifact-capable
-// claims whose object does not look like a concrete external entity ("I have
-// added error handling to the function", "I've created a summary"), and claims
-// the grounded corpus already carries in full (verb + object window, not just
-// a shared verb phrase).
+// The claim checks skip question forms ("Have I deleted anything?"), claims
+// whose object points at in-reply content ("the helper below", "I created a
+// task list"), artifact-capable claims whose object does not look like a
+// concrete external entity ("I have added error handling to the function",
+// "I've created a summary"), and claims the grounded corpus already carries in
+// full (verb + object window, not just a shared verb phrase).
 func HasUngroundedClaim(answer string, grounded []string) bool {
 	if strings.TrimSpace(answer) == "" {
 		return false
@@ -232,7 +297,35 @@ func HasUngroundedClaim(answer string, grounded []string) bool {
 	if mutationClaimUngrounded(prose, corpus) {
 		return true
 	}
+	if stateClaimUngrounded(prose, corpus) {
+		return true
+	}
+	if len(ungroundedURLsIn(prose, corpus)) > 0 {
+		return true
+	}
 	return len(UngroundedIDs(prose, grounded)) > 0
+}
+
+// stateClaimUngrounded reports whether answer asserts a tool/MCP inventory
+// state ("no MCP servers are connected") or a task-creation completion ("Task
+// Created: <id>", "I created the task") that the lowercased corpus does not
+// carry. Question forms and in-reply content objects are exempt, exactly as
+// for mutation claims: ungroundedMutationAt applies the same guards.
+func stateClaimUngrounded(answer, corpus string) bool {
+	for _, loc := range toolStateClaimRe.FindAllStringIndex(answer, -1) {
+		if ungroundedMutationAt(answer, corpus, loc) {
+			return true
+		}
+	}
+	for _, loc := range taskConfirmRe.FindAllStringIndex(answer, -1) {
+		if inReplyContentNounRe.MatchString(answer[loc[1]:]) {
+			continue
+		}
+		if ungroundedMutationAt(answer, corpus, loc) {
+			return true
+		}
+	}
+	return false
 }
 
 // mutationClaimUngrounded reports whether answer contains a first-person
