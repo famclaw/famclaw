@@ -30,8 +30,9 @@ import (
 // ToolName is the name of the send_file tool.
 const ToolName = "builtin__send_file"
 
-// MaxFileBytes caps outbound files at Discord's default upload limit for
-// bots (25 MiB) — the only gateway with a FileSender today.
+// MaxFileBytes caps outbound files at the smaller of the gateway bot upload
+// limits (Discord bots: 25 MiB; Telegram bots: 50 MB), so every FileSender
+// gateway accepts what the tool delivers.
 const MaxFileBytes = 25 * 1024 * 1024
 
 // SendTimeout bounds a single delivery so a slow gateway cannot stall the

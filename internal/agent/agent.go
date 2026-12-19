@@ -209,7 +209,7 @@ type AgentDeps struct {
 	BrowserPool        *browser.Pool                 // backs builtin__browser_*; nil disables browser tools
 	MsgContext         gateway.MsgContext            // gateway-specific context for outbound tools (reminders, etc.)
 	SenderRegistry     map[string]gateway.Sender     // map of gateway name (e.g., "telegram", "discord") to Sender implementation
-	FileSenderRegistry map[string]gateway.FileSender // map of gateway name to FileSender (file delivery; Discord today)
+	FileSenderRegistry map[string]gateway.FileSender // map of gateway name to FileSender (file delivery; Telegram and Discord today)
 	Transcriber        Transcriber                   // transcribes audio attachments into text; nil disables voice transcription
 	ConfigPath         string                        // on-disk path to config.yaml for mcp_add persistence
 
