@@ -145,4 +145,3 @@ func TestResolveUserRoleSharedSchema(t *testing.T) {
 		})
 	}
 }
-

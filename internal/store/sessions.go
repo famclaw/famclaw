@@ -89,7 +89,7 @@ func (s *SessionStore) Create(ctx context.Context, principal, ip, ua string) (st
 // side-effect-free.
 func (s *SessionStore) Get(ctx context.Context, sessionID string) (*Session, error) {
 	var (
-		id, userName                     string
+		id, userName                   string
 		createdAt, expiresAt, lastSeen int64
 		ip, userAgent                  string
 	)

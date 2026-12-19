@@ -339,7 +339,7 @@ type JoinHandler struct {
 	getChildPINCiphertext    func(context.Context, string) ([]byte, error)
 	saveChildPINCiphertext   func(context.Context, string, []byte) error
 	deleteChildPINCiphertext func(context.Context, string) error
-	resolveChildPrincipal      func(context.Context, string) (string, error)
+	resolveChildPrincipal    func(context.Context, string) (string, error)
 	limiter                  *loginLimiter
 	minLatency               time.Duration
 }

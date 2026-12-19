@@ -25,11 +25,11 @@ const testMachineID = "test-machine-id-deterministic"
 // expects. The caller picks the PIN ciphertext (via setPIN) and the resolved
 // session principal (config name); both default to a working "1234"/"parent" pair.
 type authTestDeps struct {
-	sessions *store.SessionStore
-	vault    *credstore.Vault
-	rawDB    *sql.DB
-	storeDB  *store.DB
-	pinErr   error
+	sessions  *store.SessionStore
+	vault     *credstore.Vault
+	rawDB     *sql.DB
+	storeDB   *store.DB
+	pinErr    error
 	pinCT     []byte
 	principal string
 	userErr   error
@@ -62,10 +62,10 @@ func newAuthTestDeps(t *testing.T) (*authTestDeps, func()) {
 	}
 
 	deps := &authTestDeps{
-		sessions: store.NewSessionStore(raw),
-		vault:    vault,
-		rawDB:    raw,
-		storeDB:  storeDB,
+		sessions:  store.NewSessionStore(raw),
+		vault:     vault,
+		rawDB:     raw,
+		storeDB:   storeDB,
 		principal: "parent",
 	}
 
@@ -186,22 +186,22 @@ func TestHandleLogin(t *testing.T) {
 	const wantErrorBody = `{"error":"invalid credentials"}`
 
 	tests := []struct {
-		name        string
+		name          string
 		setupPIN      string // empty means "no PIN configured" (pinErr = ErrNoRows)
 		principal     string // resolved session principal; "" leaves the default ("parent")
 		requestPIN    string
 		wantStatus    int
 		wantPrincipal string // "" means: don't decode body for user_name
-		wantBody    string // exact-match body for failure responses; "" skips
-		checkCookie bool   // verify cookie attributes on success
+		wantBody      string // exact-match body for failure responses; "" skips
+		checkCookie   bool   // verify cookie attributes on success
 	}{
 		{
-			name:        "Success",
-			setupPIN:    "1234",
-			requestPIN:  "1234",
+			name:          "Success",
+			setupPIN:      "1234",
+			requestPIN:    "1234",
 			wantStatus:    http.StatusOK,
 			wantPrincipal: "parent",
-			checkCookie: true,
+			checkCookie:   true,
 		},
 		{
 			name:       "WrongPIN",
@@ -381,15 +381,15 @@ func TestHandleSession(t *testing.T) {
 		principal        string // resolved session principal when login=true; "" keeps default
 		wantLoggedIn     bool
 		wantPrincipal    string // expected user_name in /session body when wantLoggedIn=true
-		wantClearCookie  bool  // verify /logout returned a clearing cookie
-		wantLogoutStatus int   // expected /logout status when logout=true
+		wantClearCookie  bool   // verify /logout returned a clearing cookie
+		wantLogoutStatus int    // expected /logout status when logout=true
 	}{
 		{
 			name:         "NoCookie",
 			wantLoggedIn: false,
 		},
 		{
-			name:         "ValidCookie",
+			name:          "ValidCookie",
 			login:         true,
 			principal:     "user42",
 			wantLoggedIn:  true,
