@@ -20,6 +20,7 @@ import (
 	"log"
 	"os"
 
+	"github.com/famclaw/famclaw/internal/emulator"
 	"github.com/famclaw/famclaw/internal/mcpserver"
 	mcpgo_server "github.com/mark3labs/mcp-go/server"
 )
@@ -43,7 +44,25 @@ func main() {
 		log.Fatalf("loading android-control policy: %v", err)
 	}
 
-	srv := mcpserver.New(policy, version)
+	// Emulator surface is opt-in: registered only when tools.emulator is
+	// enabled AND an emulator config file is provided.
+	var srv *mcpgo_server.MCPServer
+	emuPath := os.Getenv("ANDROID_CONTROL_EMULATORS")
+	if policy.Tools != nil && policy.Tools["emulator"] && emuPath != "" {
+		profiles, err := emulator.LoadProfiles(emuPath)
+		if err != nil {
+			log.Fatalf("loading emulator config: %v", err)
+		}
+		mgr, err := emulator.NewManager(profiles, emulator.NewRealRunner(), emulator.NewRealLauncher(""))
+		if err != nil {
+			log.Fatalf("building emulator manager: %v", err)
+		}
+		srv = mcpserver.NewWithEmulatorManager(policy, version,
+			mcpserver.NewRealADBExecutor(policy.DeviceAlias, policy.DeviceSerial), mgr)
+		log.Printf("android-control: emulator management enabled (%d profiles, config=%q)", len(profiles), emuPath)
+	} else {
+		srv = mcpserver.New(policy, version)
+	}
 	log.Printf("android-control: server ready (policy=%q device=%s shell_enabled=%v apps=%d)",
 		orDash(policyPath), policy.DeviceAlias, policy.Tools != nil && policy.Tools["shell"], len(policy.Apps))
 
