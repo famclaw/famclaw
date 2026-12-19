@@ -144,6 +144,13 @@ func TestSendFile(t *testing.T) {
 			wantNoHTTP: true,
 		},
 		{
+			name:       "chat_id with trailing junk rejected without HTTP",
+			dest:       gateway.OutboundDestination{ExternalID: "42abc"},
+			file:       gateway.OutboundFile{Name: "dino.png", Data: fileBytes},
+			wantErr:    "invalid telegram chat_id",
+			wantNoHTTP: true,
+		},
+		{
 			name:       "empty filename rejected without HTTP",
 			dest:       gateway.OutboundDestination{ExternalID: "42"},
 			file:       gateway.OutboundFile{Name: "", Data: fileBytes},

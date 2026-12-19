@@ -463,7 +463,7 @@ func (b *Bot) SendFile(ctx context.Context, dest gateway.OutboundDestination, fi
 	if chatID == "" {
 		chatID = dest.ExternalID
 	}
-	if _, err := fmt.Sscanf(chatID, "%d", new(int64)); err != nil {
+	if _, err := strconv.ParseInt(chatID, 10, 64); err != nil {
 		return fmt.Errorf("invalid telegram chat_id %q: %w", chatID, err)
 	}
 	if n := utf8.RuneCountInString(caption); n > maxTelegramCaptionChars {
