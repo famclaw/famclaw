@@ -132,6 +132,30 @@ func TestUngroundedURLs(t *testing.T) {
 			want:   []string{"https://example.com/a"},
 		},
 		{
+			name:     "trailing-slash variant is grounded",
+			answer:   "The report lives at https://example.com/report/ .",
+			grounded: []string{"The report lives at https://example.com/report"},
+			want:     nil,
+		},
+		{
+			name:     "fragment variant is grounded",
+			answer:   "See https://example.com/report#top for the summary.",
+			grounded: []string{"See https://example.com/report for details."},
+			want:     nil,
+		},
+		{
+			name:     "comma in the query string is grounded despite urlRe truncation",
+			answer:   "Filter by https://example.com/report?ids=1,2,3 in the UI.",
+			grounded: []string{"Filter by https://example.com/report?ids=1,2,3 in the UI."},
+			want:     nil,
+		},
+		{
+			name:     "fabricated path still fires despite base normalization",
+			answer:   "The data is at https://example.com/b.",
+			grounded: []string{"The data is at https://example.com/a."},
+			want:     []string{"https://example.com/b"},
+		},
+		{
 			name:   "email addresses are not URLs",
 			answer: "Reach me at owner@example.com anytime.",
 			want:   nil,
@@ -405,12 +429,15 @@ func TestHasUngroundedClaim(t *testing.T) {
 			want:   false,
 		},
 		{
-			name:   "MCP-disconnected claim with zero tools is ungrounded",
-			answer: "No MCP servers are connected, so the lookup could not run.",
-			want:   true,
+			// Availability statements are knowledge from the agent's own
+			// system prompt/tool list; the corpus cannot ground them, so
+			// they must never be flagged (false-positive guard).
+			name:   "availability statement is legitimate knowledge",
+			answer: "No MCP servers are connected, so I can't check your calendar.",
+			want:   false,
 		},
 		{
-			name:     "MCP-inventory claim carried in the corpus is grounded",
+			name:     "MCP-inventory statement carried in the corpus is grounded",
 			answer:   "As noted, no MCP servers are connected.",
 			grounded: []string{"status: no mcp servers are connected"},
 			want:     false,

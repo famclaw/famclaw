@@ -109,13 +109,20 @@ var (
 	// trimURLTail removes any trailing punctuation the match still carries.
 	// Email addresses never match — a URL requires the scheme.
 	urlRe = regexp.MustCompile("(?i)https?://[^\\s<>\"'`)\\]},;]+")
-	// toolStateClaimRe matches assertions about tool/MCP availability or
-	// inventory state ("no MCP servers are connected", "MCP servers are
-	// disconnected", "mcp_list returned empty") — claims about tool results
-	// the turn never made. Like the mutation detectors, they fire only when
-	// the grounded corpus does not carry the claim, and question forms are
-	// exempt (ungroundedMutationAt).
-	toolStateClaimRe = regexp.MustCompile(`(?i)\b(?:no|zero)\s+mcp\s+servers?\b|\bmcp\s+servers?\s+(?:are|is)\s+(?:disconnected|not\s+connected|offline)\b|\bmcp[\s_-]?(?:list|tools)\s+(?:returned|gave|showed)\s+(?:empty|no\s+results?|nothing|zero)\b`)
+	// toolStateClaimRe matches assertions that a tool call RETURNED a
+	// result ("mcp_list returned empty", "mcp_tools gave nothing") — the
+	// fabrication signature of a zero-attempt turn claiming a call that never
+	// happened. An actually-executed call produces a receipt (AnySuccess),
+	// which exempts the turn from the fabrication gate, so this pattern can
+	// never fire on an honest tool result. Bare availability statements
+	// ("no MCP servers are connected") are deliberately NOT matched: an
+	// agent's tool inventory is knowledge from its own system prompt/tool
+	// list, and the grounded corpus (user prompt + history) cannot distinguish
+	// a truthful availability statement from a fabricated one — matching them
+	// would flag accurate answers. Like the mutation detectors, claims fire
+	// only when the grounded corpus does not carry them, and question forms
+	// are exempt (ungroundedMutationAt).
+	toolStateClaimRe = regexp.MustCompile(`(?i)\bmcp[\s_-]?(?:list|tools)\s+(?:returned|gave|showed)\s+(?:empty|no\s+results?|nothing|zero)\b`)
 	// taskConfirmRe matches completion confirmations of a task/todo creation
 	// ("Task Created: <id>", "task created successfully", "I created the
 	// task") — the fabrication signature of an agent confirming work its
@@ -232,7 +239,10 @@ func UngroundedURLs(answer string, grounded []string) []string {
 }
 
 // ungroundedURLsIn is UngroundedURLs over an already-lowercased joined corpus,
-// so HasUngroundedClaim does not re-join the corpus per detector.
+// so HasUngroundedClaim does not re-join the corpus per detector. Grounding
+// compares the cited URL's normalized base (see urlBase) against the corpus,
+// so a citation that differs from the corpus copy only in fragment, query, or
+// trailing slash still counts as grounded.
 func ungroundedURLsIn(answer, corpus string) []string {
 	seen := make(map[string]bool)
 	var out []string
@@ -241,7 +251,7 @@ func ungroundedURLsIn(answer, corpus string) []string {
 		if u == "" {
 			continue
 		}
-		k := strings.ToLower(u)
+		k := urlBase(u)
 		if seen[k] || strings.Contains(corpus, k) {
 			continue
 		}
@@ -250,6 +260,20 @@ func ungroundedURLsIn(answer, corpus string) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// urlBase returns the lowercased grounding key of a URL: scheme+host+path with
+// the query, fragment, and trailing slashes removed. Exact-string containment
+// would mark a legitimate citation ungrounded whenever the corpus copy differs
+// in any of those parts ("…/report" vs "…/report/", "…/report#top", or a
+// query string urlRe truncated at a comma); the base comparison grounds all
+// such variants while a citation whose host+path the corpus never carried
+// still fires.
+func urlBase(u string) string {
+	if i := strings.IndexAny(u, "?#"); i >= 0 {
+		u = u[:i]
+	}
+	return strings.ToLower(strings.TrimRight(u, "/"))
 }
 
 // trimURLTail removes trailing sentence punctuation a URL match can carry when
