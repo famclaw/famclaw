@@ -92,6 +92,7 @@ type fakeLauncher struct {
 	killed          []int
 	err             error
 	exitImmediately bool
+	logDir          string
 }
 
 func (f *fakeLauncher) StartDetached(argv []string, logPath string) (int, <-chan struct{}, error) {
@@ -111,6 +112,8 @@ func (f *fakeLauncher) Kill(pid int) error {
 	f.killed = append(f.killed, pid)
 	return nil
 }
+
+func (f *fakeLauncher) LogDir() string { return f.logDir }
 
 func newTestManager(t *testing.T, r Runner, l Launcher, profiles ...Profile) *Manager {
 	t.Helper()
@@ -396,6 +399,8 @@ func (c countingLauncher) StartDetached(argv []string, logPath string) (int, <-c
 
 func (c countingLauncher) Kill(pid int) error { return c.inner.Kill(pid) }
 
+func (c countingLauncher) LogDir() string { return c.inner.LogDir() }
+
 func TestManagerStart_SerializesConcurrentCalls(t *testing.T) {
 	r := &fakeRunner{fixtures: map[string]string{
 		"adb devices": "List of devices attached\n",
@@ -440,6 +445,8 @@ func (b *blockingLauncher) StartDetached(_ []string, _ string) (int, <-chan stru
 
 func (b *blockingLauncher) Kill(int) error { return nil }
 
+func (b *blockingLauncher) LogDir() string { return "" }
+
 func TestManagerStop_SerializesWithStart(t *testing.T) {
 	r := &fakeRunner{fixtures: map[string]string{
 		"adb devices": "List of devices attached\n",
@@ -481,7 +488,7 @@ func TestManagerLogPath_PerUserDir(t *testing.T) {
 		t.Skipf("no user cache dir: %v", err)
 	}
 	r := &fakeRunner{}
-	l := &fakeLauncher{}
+	l := NewRealLauncher("")
 	m := newTestManager(t, r, l, Profile{Name: "dev", AVD: "a"})
 	got := m.logPath("dev")
 	wantPrefix := filepath.Join(cache, "famclaw-emulators") + string(os.PathSeparator)
@@ -490,6 +497,17 @@ func TestManagerLogPath_PerUserDir(t *testing.T) {
 	}
 	if !strings.HasSuffix(got, "dev.log") {
 		t.Errorf("logPath = %q, want suffix dev.log", got)
+	}
+}
+
+func TestManagerLogPath_ConfiguredDirHonored(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "custom-logs")
+	l := NewRealLauncher(dir)
+	r := &fakeRunner{}
+	m := newTestManager(t, r, l, Profile{Name: "dev", AVD: "a"})
+	got := m.logPath("dev")
+	if want := filepath.Join(dir, "dev.log"); got != want {
+		t.Errorf("logPath = %q, want %q (caller-supplied logDir must not be bypassed)", got, want)
 	}
 }
 

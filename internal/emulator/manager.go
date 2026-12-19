@@ -322,10 +322,11 @@ func (m *Manager) run(ctx context.Context, argv ...string) ([]byte, error) {
 }
 
 // logPath is where the launcher writes this profile's emulator output. It
-// uses the same per-user location the launcher hardens by default, never a
-// shared /tmp path.
+// resolves against the launcher's configured log dir (default: the per-user
+// cache location the launcher hardens), never a hardcoded path that would
+// bypass a caller-supplied logDir.
 func (m *Manager) logPath(name string) string {
-	return filepath.Join(defaultLogDir(), name+".log")
+	return filepath.Join(m.launcher.LogDir(), name+".log")
 }
 
 // screenState maps dumpsys power output to on/off/unknown.

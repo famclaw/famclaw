@@ -20,6 +20,10 @@ type Launcher interface {
 	// Kill terminates the detached child with the given PID. Manager uses
 	// it to avoid orphaning an emulator when a post-spawn step fails.
 	Kill(pid int) error
+	// LogDir is the directory this launcher writes emulator logs under.
+	// Manager resolves each profile's log path against it, so a custom
+	// logDir passed to NewRealLauncher is honored instead of bypassed.
+	LogDir() string
 }
 
 // execLauncher is the production Launcher.
@@ -50,6 +54,9 @@ func NewRealLauncher(logDir string) Launcher {
 	}
 	return execLauncher{logDir: logDir}
 }
+
+// LogDir returns the directory this launcher writes emulator logs under.
+func (l execLauncher) LogDir() string { return l.logDir }
 
 // ensurePrivateDir creates dir if missing and fails closed when an existing
 // dir (possibly pre-planted by another local user) is group/other
