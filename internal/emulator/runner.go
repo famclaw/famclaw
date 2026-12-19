@@ -34,11 +34,12 @@ func (execRunner) Run(ctx context.Context, argv ...string) ([]byte, error) {
 	if err != nil {
 		var ee *exec.ExitError
 		if errors.As(err, &ee) {
-			stderr := strings.TrimSpace(string(ee.Stderr))
-			if stderr == "" {
-				stderr = err.Error()
+			if stderr := strings.TrimSpace(string(ee.Stderr)); stderr != "" {
+				// Wrap so the original *exec.ExitError stays matchable
+				// via errors.As/errors.Is while surfacing the command's
+				// own first stderr line to the user.
+				return out, fmt.Errorf("%s: %w", firstLine(stderr), err)
 			}
-			return out, errors.New(firstLine(stderr))
 		}
 		return out, err
 	}
