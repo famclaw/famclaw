@@ -156,6 +156,26 @@ func TestUngroundedURLs(t *testing.T) {
 			want:     []string{"https://example.com/b"},
 		},
 		{
+			name:   "canonical docs URLs are knowledge, not retrieval claims",
+			answer: "The Go docs are at https://go.dev/doc/ and the sort package at https://pkg.go.dev/sort.",
+			want:   nil,
+		},
+		{
+			name:   "wikipedia subdomains are exempt",
+			answer: "See https://en.wikipedia.org/wiki/Main_Page for background.",
+			want:   nil,
+		},
+		{
+			name:   "lookalike host is not exempt",
+			answer: "The report is at https://go.dev.evil.com/report.",
+			want:   []string{"https://go.dev.evil.com/report"},
+		},
+		{
+			name:   "fabricated URL fires alongside an exempt docs URL",
+			answer: "Docs: https://go.dev/doc/ but the report is at https://family.example.com/r.",
+			want:   []string{"https://family.example.com/r"},
+		},
+		{
 			name:   "email addresses are not URLs",
 			answer: "Reach me at owner@example.com anytime.",
 			want:   nil,
@@ -426,6 +446,11 @@ func TestHasUngroundedClaim(t *testing.T) {
 		{
 			name:   "URL inside a fenced code block is exempt",
 			answer: "Set it like this:\n```yaml\nbase_url: https://example.com/api\n```",
+			want:   false,
+		},
+		{
+			name:   "knowledge answer citing canonical docs URLs passes",
+			answer: "You can find the documentation at https://developer.mozilla.org/en-US/docs/Web/HTTP.",
 			want:   false,
 		},
 		{

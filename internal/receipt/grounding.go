@@ -233,7 +233,9 @@ func hasHexLetter(tok string) bool {
 // in the grounded corpus (joined, case-insensitive). A URL is grounded when the
 // corpus already carries it — a tool result the model actually fetched, or a
 // URL the user supplied — so a citation can never launder a URL the turn never
-// obtained. Results are deduplicated and sorted for stable comparison.
+// obtained. Citations to canonical documentation hosts (wellKnownDocsHosts)
+// are exempt: they are knowledge, not retrieval claims. Results are
+// deduplicated and sorted for stable comparison.
 func UngroundedURLs(answer string, grounded []string) []string {
 	return ungroundedURLsIn(answer, strings.ToLower(strings.Join(grounded, "\n")))
 }
@@ -242,13 +244,15 @@ func UngroundedURLs(answer string, grounded []string) []string {
 // so HasUngroundedClaim does not re-join the corpus per detector. Grounding
 // compares the cited URL's normalized base (see urlBase) against the corpus,
 // so a citation that differs from the corpus copy only in fragment, query, or
-// trailing slash still counts as grounded.
+// trailing slash still counts as grounded. Citations to canonical documentation
+// hosts (see wellKnownDocsHosts) are exempt: they are knowledge the model
+// legitimately holds, not retrieval claims the corpus could ever carry.
 func ungroundedURLsIn(answer, corpus string) []string {
 	seen := make(map[string]bool)
 	var out []string
 	for _, m := range urlRe.FindAllString(answer, -1) {
 		u := trimURLTail(m)
-		if u == "" {
+		if u == "" || isWellKnownDocsHost(u) {
 			continue
 		}
 		k := urlBase(u)
@@ -260,6 +264,57 @@ func ungroundedURLsIn(answer, corpus string) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// wellKnownDocsHosts lists canonical public documentation hosts whose URLs a
+// model legitimately knows from training. A citation to one of these hosts is
+// knowledge, not a retrieval claim: the grounded corpus (user prompt +
+// history) can never carry it, so requiring containment would flag perfectly
+// correct knowledge answers ("the Go docs are at https://go.dev/doc/"),
+// contradicting the zero-false-positive invariant. The list is deliberately
+// small and limited to stable, world-famous documentation hosts; a fabricated
+// URL on any other host still fires.
+var wellKnownDocsHosts = map[string]bool{
+	"go.dev":                true,
+	"pkg.go.dev":            true,
+	"developer.mozilla.org": true,
+	"docs.python.org":       true,
+	"wikipedia.org":         true,
+	"docs.rs":               true,
+}
+
+// isWellKnownDocsHost reports whether u cites one of the canonical
+// documentation hosts — exact match or subdomain ("en.wikipedia.org") — with
+// userinfo, port, and path/query/fragment ignored. The host is matched as a
+// whole label sequence, so lookalikes like "go.dev.evil.com" do NOT match.
+func isWellKnownDocsHost(u string) bool {
+	i := strings.Index(u, "://")
+	if i < 0 {
+		return false
+	}
+	host := u[i+3:]
+	if j := strings.IndexAny(host, "/?#"); j >= 0 {
+		host = host[:j]
+	}
+	if k := strings.LastIndex(host, "@"); k >= 0 {
+		host = host[k+1:]
+	}
+	if strings.HasPrefix(host, "[") {
+		return false // IPv6 literal — never a docs host
+	}
+	if l := strings.LastIndex(host, ":"); l >= 0 {
+		host = host[:l] // strip port
+	}
+	host = strings.ToLower(host)
+	if wellKnownDocsHosts[host] {
+		return true
+	}
+	for root := range wellKnownDocsHosts {
+		if strings.HasSuffix(host, "."+root) {
+			return true
+		}
+	}
+	return false
 }
 
 // urlBase returns the lowercased grounding key of a URL: scheme+host+path with
@@ -287,8 +342,9 @@ func trimURLTail(u string) string {
 // identifier, URL, or tool-state/task completion with no grounding: an
 // identifier token absent from the grounded corpus, a first-person
 // completed-mutation claim the corpus does not already carry, a cited URL the
-// corpus does not carry, or a tool/MCP-inventory or task-creation confirmation
-// the corpus does not carry. Code carriers are stripped before analysis —
+// corpus does not carry (canonical documentation hosts are exempt — see
+// wellKnownDocsHosts), or a tool-call-result or task-creation confirmation the
+// corpus does not carry. Code carriers are stripped before analysis —
 // fenced spans, inline single-backtick spans, and indented (4-space) code-block
 // lines THAT CARRY CODE SYNTAX (codeSignalRe), plus quoted code strings (no
 // whitespace inside the quotes) within remaining indented lines: coding
@@ -330,11 +386,13 @@ func HasUngroundedClaim(answer string, grounded []string) bool {
 	return len(UngroundedIDs(prose, grounded)) > 0
 }
 
-// stateClaimUngrounded reports whether answer asserts a tool/MCP inventory
-// state ("no MCP servers are connected") or a task-creation completion ("Task
-// Created: <id>", "I created the task") that the lowercased corpus does not
-// carry. Question forms and in-reply content objects are exempt, exactly as
-// for mutation claims: ungroundedMutationAt applies the same guards.
+// stateClaimUngrounded reports whether answer asserts a tool-call result
+// ("mcp_list returned empty") or a task-creation completion ("Task Created:
+// <id>", "I created the task") that the lowercased corpus does not carry.
+// Bare availability statements ("no MCP servers are connected") are
+// deliberately NOT matched — see toolStateClaimRe's comment for why.
+// Question forms and in-reply content objects are exempt, exactly as for
+// mutation claims: ungroundedMutationAt applies the same guards.
 func stateClaimUngrounded(answer, corpus string) bool {
 	for _, loc := range toolStateClaimRe.FindAllStringIndex(answer, -1) {
 		if ungroundedMutationAt(answer, corpus, loc) {
