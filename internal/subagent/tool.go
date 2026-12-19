@@ -20,7 +20,10 @@ func SpawnAgentTool() agentcore.Tool {
 			"can't ask follow-up questions). Also NOT for a task you can complete " +
 			"with a tool you are already offered this session — call that tool " +
 			"directly instead: a subagent only sees the tools you explicitly pass " +
-			"it, and by default none. Example call: " +
+			"it, and by default none. Never delegate an external action (creating " +
+			"a task, event, or message) to a subagent that was not given the tool " +
+			"for it — do it yourself this turn or pass the specific tool. " +
+			"Example call: " +
 			"spawn_agent({prompt: \"find three top-rated beaches near St " +
 			"Petersburg FL using current visitor reviews\", tools: [\"web_fetch\"]}). " +
 			"Leave tools empty to default to [web_fetch]. Subagents cannot spawn " +

@@ -62,6 +62,7 @@ func TestSpawnAgentTool_DescriptionSteersDirectCall(t *testing.T) {
 		"tool you are already offered",
 		"call that tool directly",
 		"by default none",
+		"Never delegate an external action",
 	} {
 		if !strings.Contains(desc, want) {
 			t.Errorf("spawn_agent description missing steering %q in:\n%s", want, desc)

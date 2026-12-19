@@ -139,10 +139,17 @@ func filterTools(infos []mcp.ToolInfo, allow, deny []string) ([]llm.ToolDef, map
 	return tools, allowed, readOnly
 }
 
-// buildSystemPrompt assembles the subagent's system prompt.
+// buildSystemPrompt assembles the subagent's system prompt. The honesty line
+// is the prompt-side counterpart of the outbound provenance gate: it tells the
+// model that results must come from its own tool calls, so a fabrication is
+// less likely in the first place. The gate (below) remains the enforcement —
+// prompt steering alone is never the guarantee.
 func buildSystemPrompt(prompt string) string {
 	return "You are a focused task agent. Complete the following task and return your result.\n" +
 		"Be concise. Do not ask clarifying questions. Use available tools if they help.\n" +
+		"Report only results your own tool calls actually returned. Never invent URLs, " +
+		"IDs, task confirmations, or tool availability; if the task needs a tool you were " +
+		"not given, say so plainly instead of describing results you did not obtain.\n" +
 		"Task: " + prompt
 }
 
@@ -207,6 +214,11 @@ func Execute(ctx context.Context, cfg Config, deps ExecutorDeps) (string, error)
 	// semantics — so the rule is identical to the parent's and
 	// language-neutral.
 	led := receipt.NewClaimLedger()
+	// The grounded corpus for the zero-tool-call fabrication check below:
+	// the task prompt is everything a tool-less subagent legitimately knows.
+	// Tool receipts need no entry here — a receipt only exists alongside a
+	// recorded attempt, and that case is governed by the ledger note.
+	grounded := []string{cfg.Prompt}
 	for i := 0; i < maxTurns; i++ {
 		var msg *llm.Message
 		var err error
@@ -225,11 +237,22 @@ func Execute(ctx context.Context, cfg Config, deps ExecutorDeps) (string, error)
 		// Outbound provenance gate (DEP-145 b): if the subagent requested at
 		// least one tool but none completed with a real tool_ok, its
 		// result-bearing final answer is unverified and is flagged with the
-		// same language-neutral disclosure the parent tool loop uses. A
-		// purely conversational subagent (no tool attempted) is untouched.
+		// same language-neutral disclosure the parent tool loop uses.
+		//
+		// Zero-tool-call fabrication check: the ledger only inspects recorded
+		// attempts, so a subagent that called NO tool could still deliver
+		// fabricated URLs, identifiers, tool-state claims, or task
+		// confirmations unflagged. Mirror the parent's guard: when no tool
+		// was attempted, an assertion the grounded corpus does not carry is
+		// disclosed with the same note instead of delivered as fact. An
+		// evidenced answer (AnySuccess) is governed by the receipt gate and
+		// must not receive a disclosure that would itself be false.
 		if len(msg.ToolCalls) == 0 {
 			if note := led.Note(true, strings.TrimSpace(msg.Content) != ""); note != "" {
 				return note + "\n\n" + msg.Content, nil
+			}
+			if !led.AnyAttempt() && receipt.HasUngroundedClaim(msg.Content, grounded) {
+				return receipt.UnverifiedResultNote + "\n\n" + msg.Content, nil
 			}
 			return msg.Content, nil
 		}

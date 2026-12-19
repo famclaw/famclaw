@@ -482,6 +482,7 @@ func TestCapabilitiesComponent_SpawnAgentSteersDirectCall(t *testing.T) {
 		"tool you are already offered",
 		"call that tool directly",
 		"only sees the tools you explicitly pass",
+		"Never delegate an external action",
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("spawn_agent hint missing steering %q in:\n%s", want, text)
