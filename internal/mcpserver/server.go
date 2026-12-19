@@ -17,9 +17,18 @@ func New(policy *PolicyConfig, version string) *server.MCPServer {
 	return NewWithExecutor(policy, version, adb)
 }
 
+// NewWithEmulatorManager is NewWithExecutor plus a wired emulator lifecycle
+// manager. The emulator.* tools are only registered when policy.Tools
+// enables "emulator" (default off, same convention as shell).
+func NewWithEmulatorManager(policy *PolicyConfig, version string, adb *ADBExecutor, emu EmulatorAPI) *server.MCPServer {
+	return NewWithExecutor(policy, version, adb, emu)
+}
+
 // NewWithExecutor builds the server with an injected executor so tests can
-// back it with a fake adb runner (design §6.1 fake-adb seam).
-func NewWithExecutor(policy *PolicyConfig, version string, adb *ADBExecutor) *server.MCPServer {
+// back it with a fake adb runner (design §6.1 fake-adb seam). The optional
+// emu argument wires the emulator lifecycle manager for the emulator.* tool
+// surface (registered only when policy enables it).
+func NewWithExecutor(policy *PolicyConfig, version string, adb *ADBExecutor, emu ...EmulatorAPI) *server.MCPServer {
 	srv := server.NewMCPServer("android-control", version,
 		server.WithInstructions(
 			"Control an Android device via ADB. "+
@@ -28,17 +37,25 @@ func NewWithExecutor(policy *PolicyConfig, version string, adb *ADBExecutor) *se
 				"If the screen shows a login, sign-up, 2FA, or paywall, stop and report it.",
 		),
 	)
-
-	addTools(srv, policy, adb)
+	addTools(srv, policy, adb, firstOrNil(emu))
 	return srv
+}
+
+func firstOrNil(emu []EmulatorAPI) EmulatorAPI {
+	if len(emu) == 0 {
+		return nil
+	}
+	return emu[0]
 }
 
 // addTools registers all v1 tool handlers on the server.
 // Every tool routes through dispatch — the single entry point where the
 // policy engine guards each call (allowlists, screen-state gating, rate
 // limit, credential guard, no-leak) before adb execution.
-func addTools(srv *server.MCPServer, policy *PolicyConfig, adb *ADBExecutor) {
+// emu is the optional emulator lifecycle manager (nil disables emulator.*).
+func addTools(srv *server.MCPServer, policy *PolicyConfig, adb *ADBExecutor, emu EmulatorAPI) {
 	pe := NewPolicyEngine(policy, adb)
+	pe.SetEmulatorManager(emu)
 	h := func(name string) server.ToolHandlerFunc {
 		return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			return dispatch(ctx, pe, name, req.GetArguments())
@@ -100,6 +117,13 @@ func addTools(srv *server.MCPServer, policy *PolicyConfig, adb *ADBExecutor) {
 			mcp.WithString("cmd", mcp.Required(), mcp.Description("Shell command to execute on device")),
 		), h("shell"))
 	}
+
+	// emulator.* — gated behind policy.Tools["emulator"] (default: off).
+	if policy.Tools != nil && policy.Tools["emulator"] {
+		for _, tool := range emulatorToolDefs() {
+			srv.AddTool(tool, h(tool.GetName()))
+		}
+	}
 }
 
 // dispatch routes a tool call to its handler. Read tools (device.status,
@@ -138,6 +162,21 @@ func dispatch(ctx context.Context, pe *PolicyEngine, tool string, args map[strin
 		res, err = handleOpenApp(ctx, adb, args)
 	case "shell":
 		res, err = handleShell(ctx, adb, args)
+	case "emulator.list":
+		if pe.EmulatorManager() == nil {
+			return emulatorSoftError(tool), nil
+		}
+		res, err = handleEmulatorList(ctx, pe.EmulatorManager())
+	case "emulator.start":
+		if pe.EmulatorManager() == nil {
+			return emulatorSoftError(tool), nil
+		}
+		res, err = handleEmulatorStart(ctx, pe.EmulatorManager(), args)
+	case "emulator.stop":
+		if pe.EmulatorManager() == nil {
+			return emulatorSoftError(tool), nil
+		}
+		res, err = handleEmulatorStop(ctx, pe.EmulatorManager(), args)
 	default:
 		return mcp.NewToolResultText(
 			fmt.Sprintf("[android-control] %s: unknown tool.", tool),

@@ -14,6 +14,7 @@ import (
 type PolicyEngine struct {
 	cfg *PolicyConfig
 	adb *ADBExecutor
+	emu EmulatorAPI
 	rl  *rateLimiter
 }
 
@@ -22,6 +23,13 @@ type PolicyEngine struct {
 func NewPolicyEngine(cfg *PolicyConfig, adb *ADBExecutor) *PolicyEngine {
 	return &PolicyEngine{cfg: cfg, adb: adb, rl: newRateLimiter()}
 }
+
+// SetEmulatorManager wires the emulator lifecycle manager used by the
+// emulator.* tools. Optional: when nil, those tools reply with a soft error.
+func (pe *PolicyEngine) SetEmulatorManager(emu EmulatorAPI) { pe.emu = emu }
+
+// EmulatorManager returns the wired emulator manager, or nil.
+func (pe *PolicyEngine) EmulatorManager() EmulatorAPI { return pe.emu }
 
 // ADB returns the underlying executor so dispatch can pass it to handlers.
 func (pe *PolicyEngine) ADB() *ADBExecutor { return pe.adb }
