@@ -149,6 +149,11 @@ func TestNormalizeProfiles_Validation(t *testing.T) {
 		wantErr  string
 	}{
 		{"missing name", []Profile{{AVD: "a"}}, "name is required"},
+		{"name with path traversal", []Profile{{Name: "../../tmp/x", AVD: "a"}}, "must not contain path separators"},
+		{"name with slash", []Profile{{Name: "a/b", AVD: "a"}}, "must not contain path separators"},
+		{"name with backslash", []Profile{{Name: `a\b`, AVD: "a"}}, "must not contain path separators"},
+		{"name with dotdot", []Profile{{Name: "dev..1", AVD: "a"}}, "must not contain path separators"},
+		{"safe name with dots", []Profile{{Name: "emul.dev-1", AVD: "a"}}, ""},
 		{"missing avd", []Profile{{Name: "dev"}}, "avd is required"},
 		{"duplicate name", []Profile{{Name: "dev", AVD: "a"}, {Name: "dev", AVD: "b"}}, "duplicate emulator name"},
 		{"duplicate avd", []Profile{{Name: "a", AVD: "shared"}, {Name: "b", AVD: "shared"}}, "duplicate avd"},

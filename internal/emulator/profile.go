@@ -85,6 +85,9 @@ func NormalizeProfiles(profiles []Profile) error {
 		if p.Name == "" {
 			return fmt.Errorf("emulators[%d]: name is required", i)
 		}
+		if strings.ContainsAny(p.Name, `/\`) || strings.Contains(p.Name, "..") {
+			return fmt.Errorf("emulator name %q must not contain path separators or \"..\" (it becomes the log file name)", p.Name)
+		}
 		if seenName[p.Name] {
 			return fmt.Errorf("duplicate emulator name %q", p.Name)
 		}
