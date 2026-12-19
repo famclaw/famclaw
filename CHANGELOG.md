@@ -4,6 +4,30 @@ All notable changes to FamClaw are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/).
 ## Unreleased
 
+## v0.18.0 — 2026-12-18
+
+### Added
+- **Telegram file delivery (#506).** `builtin__send_file` now works from Telegram conversations: the Telegram bot implements the existing `gateway.FileSender` contract via `sendDocument` (group or DM routing, locally enforced 1024-character caption cap, stale-destination fast path on 404/"chat not found", token-redacted transport errors), so file delivery no longer fails with "file delivery is not available on this gateway yet".
+- **Skills hot-reload and directory watch (#505).** Skills config changes and hand-placed skill folders now take effect at runtime without a restart: the skill registry reloads its config atomically (an unreadable new root is rejected before the swap), a new non-recursive directory watcher covers the skills root and first-level subdirectories, and debounced events trigger a security rescan of stale/missing scan reports.
+- **Personal memories management in the web UI (#497).** A session-gated `/api/user-memories` API and "My memories" section on the family-state page let members list, edit, and delete their personal memories and parents promote one to a shared family fact (move semantics, collision-safe, parent-only). Every query is scoped to the session identity; missing or other-user rows return 404 with no existence leak.
+- **Per-answer quality feedback ledger (#500).** Thumbs up/down ratings in the web chat ride the existing authenticated WebSocket as a privacy-scoped feedback frame; ratings correlate at rating time with receipt outcomes, provenance disclosures, repeat-guard events, and MCP tool failures, and aggregate quality metrics appear on the parent diagnostics dashboard. Ratings can never attach across users.
+- **Capability status endpoint and diagnostics card (#496).** `GET /api/capabilities` (any valid session) reports configured-vs-not booleans and counts for LLM, vision, transcription, web search, browser, reminders, Telegram, Discord, and MCP server health — fixed literals only, no endpoints, tokens, or error text — plus a compact "Capabilities" card on the diagnostics page.
+- **Tested household-data backup and restore tool (#494).** `scripts/backup-restore.sh` with a 49-assertion test suite: WAL-safe online SQLite snapshot that fails closed unless `PRAGMA integrity_check` is `ok`, a `SHA256SUMS` manifest that is verified before any restore, `.pre-restore` safety copies, atomic same-directory swap, and POSIX/BSD-safe flags on both Linux and macOS. Documented in `docs/BACKUP.md`.
+- **Held-out age-tier safety eval (#495).** A 35-case deterministic offline corpus of realistic prompts scores the embedded decision policy across age tiers (`under_8`, `age_8_12`, `age_13_17`, unknown-age fallback, adult parent), backing the age-aware safety claims with reproducible evidence instead of unit-test fixtures alone.
+
+### Fixed
+- **Reminder delivery outcomes are explicit and self-describing (#493).** A missing gateway sender is now a transient, budget-consuming condition that terminalizes with an explicit `no_sender` reason — recording the content in the undelivered store exactly once and notifying via an alternate reachable gateway — instead of the misleading `retries_exhausted`; creation confirmations carry the resolved fire instant plus an explicit IANA timezone so users can verify the exact wall-clock time.
+- **Memory value limits count characters, not bytes (#499).** Follow-up to #497: value caps (advertised as "2048 chars" / "512 chars") now count runes everywhere, so multibyte values (accented text, CJK, emoji) are no longer rejected well before the advertised limit; the memories table also gained a dedicated **Added by** column and shared rows now show a real date under "Updated".
+
+### Changed
+- **Docs corrected against verified behavior (#495).** Stale or false claims about the safety eval and related docs were rewritten to match what the code and tests actually guarantee.
+- **Proactive agent loop architecture documented (#492).** Design of record for the background proactive loop (calendar-MCP watch, weather pre-check, reminder delivery through the existing hardened pipeline, conflict detection) — documentation only, no runtime change.
+
+### Cleanup & Guardrails
+- **Dead-code removal.** Dropped unused internal packages (`task`, `toolreg`, `wasmskill`, ~2,100 LOC), a duplicate in-process config watcher that shadowed the canonical reload path, an unwired skill updater, unreachable LLM helpers, and all tracked `*.backup`/`*.bak` files (#501, #502, #503).
+- **CI guards for reuse-first and no-dead-code (#504).** CI now fails on tracked backup files and on `internal/` packages unreachable from `./cmd/...`, preventing duplicated helpers and unwired code from re-landing; the rule is documented in `AGENTS.md`.
+- **Receipt-scope regression tests (#498).** Loop-level tests pin that read-only MCP tool calls are never receipt-suppressed (re-reads always execute) and that confirmed mutation receipts are conversation-scoped end to end.
+
 ## v0.17.0 — 2026-12-15
 
 ### Added

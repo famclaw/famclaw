@@ -299,9 +299,9 @@ func TestConcurrentSameServerSerializes(t *testing.T) {
 	t.Cleanup(pool.StopAll)
 
 	type probeResult struct {
-		index  int
-		text   string
-		err    error
+		index int
+		text  string
+		err   error
 	}
 	results := make(chan probeResult, N)
 

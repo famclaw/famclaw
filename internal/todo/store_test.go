@@ -19,52 +19,52 @@ func newTestStore(t *testing.T) (*Store, func()) {
 
 func TestStoreAddTodo(t *testing.T) {
 	tests := []struct {
-		name      string
-		userName  string
-		text      string
-		wantErr   bool
-		wantUser  string
-		wantText  string
+		name     string
+		userName string
+		text     string
+		wantErr  bool
+		wantUser string
+		wantText string
 	}{
 		{
-			name:       "simple add",
-			userName:   "alice",
-			text:       "buy milk",
-			wantErr:    false,
-			wantUser:   "alice",
-			wantText:   "buy milk",
+			name:     "simple add",
+			userName: "alice",
+			text:     "buy milk",
+			wantErr:  false,
+			wantUser: "alice",
+			wantText: "buy milk",
 		},
 		{
-			name:       "unicode text",
-			userName:   "bob",
-			text:       "buy café au lait ☕",
-			wantErr:    false,
-			wantUser:   "bob",
-			wantText:   "buy café au lait ☕",
+			name:     "unicode text",
+			userName: "bob",
+			text:     "buy café au lait ☕",
+			wantErr:  false,
+			wantUser: "bob",
+			wantText: "buy café au lait ☕",
 		},
 		{
-			name:       "special characters",
-			userName:   "carol",
-			text:       "check `code` with 'quotes' and \"double quotes\" -- dashes",
-			wantErr:    false,
-			wantUser:   "carol",
-			wantText:   "check `code` with 'quotes' and \"double quotes\" -- dashes",
+			name:     "special characters",
+			userName: "carol",
+			text:     "check `code` with 'quotes' and \"double quotes\" -- dashes",
+			wantErr:  false,
+			wantUser: "carol",
+			wantText: "check `code` with 'quotes' and \"double quotes\" -- dashes",
 		},
 		{
-			name:       "long text",
-			userName:   "dave",
-			text:       "a very long todo item that exceeds typical lengths and includes multiple sentences. It has one. Two. Three. Four. Five.",
-			wantErr:    false,
-			wantUser:   "dave",
-			wantText:   "a very long todo item that exceeds typical lengths and includes multiple sentences. It has one. Two. Three. Four. Five.",
+			name:     "long text",
+			userName: "dave",
+			text:     "a very long todo item that exceeds typical lengths and includes multiple sentences. It has one. Two. Three. Four. Five.",
+			wantErr:  false,
+			wantUser: "dave",
+			wantText: "a very long todo item that exceeds typical lengths and includes multiple sentences. It has one. Two. Three. Four. Five.",
 		},
 		{
-			name:       "user with unicode",
-			userName:   "üser",
-			text:       "task",
-			wantErr:    false,
-			wantUser:   "üser",
-			wantText:   "task",
+			name:     "user with unicode",
+			userName: "üser",
+			text:     "task",
+			wantErr:  false,
+			wantUser: "üser",
+			wantText: "task",
 		},
 	}
 
@@ -105,11 +105,11 @@ func TestStoreAddTodo(t *testing.T) {
 
 func TestStoreListTodos(t *testing.T) {
 	tests := []struct {
-		name         string
-		userName     string
-		completed    *bool
-		wantCount    int
-		wantAllComp  *bool // nil means don't check
+		name        string
+		userName    string
+		completed   *bool
+		wantCount   int
+		wantAllComp *bool // nil means don't check
 	}{
 		{
 			name:      "list all for user with no todos",
@@ -184,10 +184,10 @@ func TestStoreCompleteTodo(t *testing.T) {
 		errContains string
 	}{
 		{
-			name:       "complete existing todo",
-			userName:   "alice",
-			setupUser:  "alice",
-			wantErr:    false,
+			name:      "complete existing todo",
+			userName:  "alice",
+			setupUser: "alice",
+			wantErr:   false,
 		},
 		{
 			name:        "complete non-existent todo",
@@ -243,24 +243,24 @@ func TestStoreCompleteTodo(t *testing.T) {
 
 func TestStoreUncompleteTodo(t *testing.T) {
 	tests := []struct {
-		name       string
-		userName   string
-		wantErr    bool
+		name     string
+		userName string
+		wantErr  bool
 	}{
 		{
-			name:    "uncomplete completed todo",
+			name:     "uncomplete completed todo",
 			userName: "alice",
-			wantErr: false,
+			wantErr:  false,
 		},
 		{
-			name:    "uncomplete non-existent todo",
+			name:     "uncomplete non-existent todo",
 			userName: "alice",
-			wantErr: true,
+			wantErr:  true,
 		},
 		{
-			name:    "uncomplete another user's todo",
+			name:     "uncomplete another user's todo",
 			userName: "bob",
-			wantErr: true,
+			wantErr:  true,
 		},
 	}
 
@@ -305,24 +305,24 @@ func TestStoreUncompleteTodo(t *testing.T) {
 
 func TestStoreRemoveTodo(t *testing.T) {
 	tests := []struct {
-		name       string
-		userName   string
-		wantErr    bool
+		name     string
+		userName string
+		wantErr  bool
 	}{
 		{
-			name:    "remove existing todo",
+			name:     "remove existing todo",
 			userName: "alice",
-			wantErr: false,
+			wantErr:  false,
 		},
 		{
-			name:    "remove non-existent todo",
+			name:     "remove non-existent todo",
 			userName: "alice",
-			wantErr: true,
+			wantErr:  true,
 		},
 		{
-			name:    "remove another user's todo",
+			name:     "remove another user's todo",
 			userName: "bob",
-			wantErr: true,
+			wantErr:  true,
 		},
 	}
 

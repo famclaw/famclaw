@@ -30,14 +30,14 @@ func TestEffectiveRoleAge_SchemaAndCap(t *testing.T) {
 	ctx := context.Background()
 
 	cases := []struct {
-		name           string
-		user           string
-		overrideRole   string // seeded raw row; empty = no row
-		overrideAge    string
-		cfgRole        string
-		cfgAge         string
-		wantRole       string
-		wantAge        string
+		name         string
+		user         string
+		overrideRole string // seeded raw row; empty = no row
+		overrideAge  string
+		cfgRole      string
+		cfgAge       string
+		wantRole     string
+		wantAge      string
 	}{
 		{"no override keeps config", "emma", "", "", "child", "age_8_12", "child", "age_8_12"},
 		{"no override keeps parent config", "parent", "", "", "parent", "", "parent", ""},
