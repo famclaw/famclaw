@@ -86,7 +86,11 @@ func (f *serialRunner) Run(_ context.Context, argv ...string) ([]byte, error) {
 }
 
 // fakeLauncher records StartDetached invocations instead of spawning.
+// Recorded fields are guarded by mu: the Start-under-test goroutine
+// appends while test goroutines poll (e.g. the cancellation test waits
+// for the first spawn before cancelling).
 type fakeLauncher struct {
+	mu              sync.Mutex
 	started         [][]string
 	logs            []string
 	killed          []int
@@ -96,8 +100,10 @@ type fakeLauncher struct {
 }
 
 func (f *fakeLauncher) StartDetached(argv []string, logPath string) (int, <-chan struct{}, error) {
+	f.mu.Lock()
 	f.started = append(f.started, argv)
 	f.logs = append(f.logs, logPath)
+	f.mu.Unlock()
 	if f.err != nil {
 		return 0, nil, f.err
 	}
@@ -109,11 +115,37 @@ func (f *fakeLauncher) StartDetached(argv []string, logPath string) (int, <-chan
 }
 
 func (f *fakeLauncher) Kill(pid int) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.killed = append(f.killed, pid)
 	return nil
 }
 
 func (f *fakeLauncher) LogDir() string { return f.logDir }
+
+// startedArgv returns a copy of the recorded spawn argv, safe for
+// concurrent readers.
+func (f *fakeLauncher) startedArgv() [][]string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([][]string(nil), f.started...)
+}
+
+// logPaths returns a copy of the recorded log paths, safe for concurrent
+// readers.
+func (f *fakeLauncher) logPaths() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.logs...)
+}
+
+// killedPIDs returns a copy of the recorded killed PIDs, safe for
+// concurrent readers.
+func (f *fakeLauncher) killedPIDs() []int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]int(nil), f.killed...)
+}
 
 func newTestManager(t *testing.T, r Runner, l Launcher, profiles ...Profile) *Manager {
 	t.Helper()
@@ -281,10 +313,11 @@ func TestManagerStart_BuildsArgvAndWaitsForBoot(t *testing.T) {
 	if err := m.Start(context.Background(), "dev"); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	if len(l.started) != 1 {
-		t.Fatalf("launcher called %d times, want 1", len(l.started))
+	started := l.startedArgv()
+	if len(started) != 1 {
+		t.Fatalf("launcher called %d times, want 1", len(started))
 	}
-	got := strings.Join(l.started[0], " ")
+	got := strings.Join(started[0], " ")
 	for _, want := range []string{
 		"emulator", "-avd pixel_api34", "-port 5554",
 		"-no-window", "-no-audio", "-no-boot-anim",
@@ -294,8 +327,9 @@ func TestManagerStart_BuildsArgvAndWaitsForBoot(t *testing.T) {
 			t.Errorf("start argv %q missing %q", got, want)
 		}
 	}
-	if !strings.HasSuffix(l.logs[0], "dev.log") {
-		t.Errorf("log path = %q", l.logs[0])
+	logs := l.logPaths()
+	if !strings.HasSuffix(logs[0], "dev.log") {
+		t.Errorf("log path = %q", logs[0])
 	}
 }
 
@@ -308,8 +342,8 @@ func TestManagerStart_AlreadyRunningIsNoop(t *testing.T) {
 	if err := m.Start(context.Background(), "dev"); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	if len(l.started) != 0 {
-		t.Fatalf("launcher called %d times, want 0", len(l.started))
+	if n := len(l.startedArgv()); n != 0 {
+		t.Fatalf("launcher called %d times, want 0", n)
 	}
 }
 
@@ -327,8 +361,8 @@ func TestManagerStart_BootTimeout(t *testing.T) {
 	if !strings.Contains(err.Error(), "dev.log") {
 		t.Errorf("Start err %q should surface the emulator log path", err)
 	}
-	if len(l.killed) != 1 || l.killed[0] != 4242 {
-		t.Errorf("killed = %v, want [4242] (post-spawn failure must not orphan the child)", l.killed)
+	if killed := l.killedPIDs(); len(killed) != 1 || killed[0] != 4242 {
+		t.Errorf("killed = %v, want [4242] (post-spawn failure must not orphan the child)", killed)
 	}
 }
 
@@ -351,8 +385,8 @@ func TestManagerStart_ChildExitsImmediately(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Start blocked despite child exit; want immediate failure")
 	}
-	if len(l.killed) != 0 {
-		t.Errorf("killed = %v, want none (child already exited on its own)", l.killed)
+	if killed := l.killedPIDs(); len(killed) != 0 {
+		t.Errorf("killed = %v, want none (child already exited on its own)", killed)
 	}
 }
 
@@ -376,8 +410,8 @@ func TestManagerStart_OfflineEmulatorNotDoubleSpawned(t *testing.T) {
 	if err := m.Start(context.Background(), "dev"); err != nil {
 		t.Fatalf("Start with offline emulator present: %v", err)
 	}
-	if len(l.started) != 0 {
-		t.Fatalf("launcher called %d times, want 0 (offline serial already present)", len(l.started))
+	if n := len(l.startedArgv()); n != 0 {
+		t.Fatalf("launcher called %d times, want 0 (offline serial already present)", n)
 	}
 }
 
@@ -564,7 +598,7 @@ func TestManagerStart_CancellationKeepsChildRunning(t *testing.T) {
 	// Wait until Start is inside waitBoot, then cancel the caller's ctx.
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		if len(l.started) > 0 {
+		if len(l.startedArgv()) > 0 {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -578,8 +612,8 @@ func TestManagerStart_CancellationKeepsChildRunning(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Start did not return after cancellation")
 	}
-	if len(l.killed) != 0 {
-		t.Errorf("killed = %v, want none (cancellation is not a launch failure; child must keep booting)", l.killed)
+	if killed := l.killedPIDs(); len(killed) != 0 {
+		t.Errorf("killed = %v, want none (cancellation is not a launch failure; child must keep booting)", killed)
 	}
 }
 
