@@ -4,6 +4,15 @@ All notable changes to FamClaw are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/).
 ## Unreleased
 
+## v0.18.1 — 2026-12-19
+
+### Added
+- **Opt-in emulator lifecycle surface for the android-control MCP server (#507).** Three new tools — `emulator.list`, `emulator.start`, and `emulator.stop` — manage pre-provisioned Android emulator profiles headlessly (idempotent start with a `sys.boot_completed` boot wait, console-port allocation, `adb emu kill` stop). Off by default: tools register only when `tools.emulator: true` is set in the policy file AND a readable emulator-profile config path is provided; otherwise the server starts unchanged. All host commands use explicit argv (no shell interpolation), emulator serials are deterministic and non-identifying, and no test ever spawns a real emulator. Design + config schema: `docs/EMULATOR-DESIGN.md`.
+- **Dedicated subagent LLM profile routing (#510).** New optional `llm.subagent_profile` config field (mirroring `llm.vision_profile`): `spawn_agent` calls that omit an explicit profile now route to the configured subagent profile's endpoint instead of `llm.default`. An explicit `profile` argument always wins, the legacy default path is unchanged when the field is unset, and an endpoint-resolution failure names the misconfigured profile (including falling back to `llm.subagent_profile` as the source to check when the call omitted one). Config sample, README, and docs updated.
+
+### Fixed
+- **Zero-tool-call fabrication guard for subagent output (#509).** Closes the gap where an async subagent that called NO tool could deliver fabricated content unflagged. The outbound provenance guard gained structural claim detectors: URL grounding (http(s) URLs cited in the answer that appear nowhere in the grounded corpus), tool/MCP-inventory state claims ("no MCP servers are connected"), and task-creation confirmations ("Task Created: …"). A subagent's final answer on a zero-attempt turn is now checked against the grounded corpus before delivery and disclosed with the same language-neutral provenance note the parent tool loop uses, instead of being delivered as fact; evidenced answers remain governed by the receipt gate, so no false disclosure is ever prepended. `spawn_agent` steering text now advises never delegating an external action (task, event, or message creation) to a subagent that was not given the tool for it.
+
 ## v0.18.0 — 2026-12-18
 
 ### Added
