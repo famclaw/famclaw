@@ -414,6 +414,14 @@ type LLMConfig struct {
 	// model reads the image. When empty, the per-user endpoint is used
 	// for both (handy when the main model is itself vision-capable).
 	VisionProfile string `yaml:"vision_profile,omitempty"`
+	// SubagentProfile names an LLM profile to use when a spawn_agent call
+	// omits its explicit profile argument (via SubagentEndpointFor). When
+	// set, subagents route to this profile (e.g. a large or cloud model
+	// for deep research) instead of the per-user/default endpoint. When
+	// empty, subagents use the normal default endpoint unless the caller
+	// passes an explicit profile. An explicit profile argument on the
+	// spawn_agent call always wins over this setting.
+	SubagentProfile string `yaml:"subagent_profile,omitempty"`
 	// Common settings
 	SystemPrompt      string  `yaml:"system_prompt"`
 	MaxContextTokens  int     `yaml:"max_context_tokens"`
@@ -1257,6 +1265,17 @@ func (c *Config) VisionEndpointFor(user *UserConfig) LLMEndpoint {
 		return c.LLMEndpointForProfile(c.LLM.VisionProfile)
 	}
 	return c.LLMEndpointFor(user)
+}
+
+// SubagentEndpointFor resolves the LLM endpoint for a subagent. An explicit
+// profileName (from a spawn_agent call) always wins. When profileName is
+// empty and a subagent_profile is configured, that profile is used; otherwise
+// the normal default endpoint is returned (via LLMEndpointFor(nil)).
+func (c *Config) SubagentEndpointFor(profileName string) LLMEndpoint {
+	if profileName == "" && c.LLM.SubagentProfile != "" {
+		return c.LLMEndpointForProfile(c.LLM.SubagentProfile)
+	}
+	return c.LLMEndpointForProfile(profileName)
 }
 
 // LLMEndpointForProfile resolves an LLM endpoint by profile name directly.

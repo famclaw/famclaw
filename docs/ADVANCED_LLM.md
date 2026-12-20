@@ -45,6 +45,16 @@ When a user sends an image through a supported gateway, FamClaw encodes it and i
 as part of the message sent to the LLM. The feature requires a vision-capable LLM model
 to function.
 
+## Dedicated subagent profile
+
+Subagents spawned via the `spawn_agent` tool normally run on the default LLM
+endpoint. Set `llm.subagent_profile` to a named profile (e.g. a larger or
+hosted model) to route subagents that omit an explicit `profile` argument to
+that model instead — useful for deep-research tasks that benefit from a stronger
+model. An explicit `profile` argument on the call always wins over
+`subagent_profile`; when `subagent_profile` is empty, behavior is unchanged
+(subagents use the default endpoint).
+
 ## Recommended path for most users
 
 The default Ollama path remains the recommended privacy-first choice. It keeps all

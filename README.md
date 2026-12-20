@@ -81,6 +81,12 @@ llm:
   # the configured LLM endpoint, which may be remote — they stay on-device
   # only when that endpoint is local.
   vision_profile: ""
+
+  # When a spawn_agent call omits its profile argument, subagents run on
+  # this profile instead of the normal default endpoint (e.g. route deep
+  # research to a larger model). An explicit profile on the call always
+  # wins; leave empty to keep subagents on the default endpoint.
+  subagent_profile: ""
 ```
 
 **Profile labels:** the optional `label` on each profile is a display-only name
@@ -246,7 +252,7 @@ The parent LLM can delegate sub-tasks to a different LLM profile via a built-in 
   "name": "builtin__spawn_agent",
   "arguments": {
     "prompt": "Summarize the key risks in the attached log",
-    "profile": "qwen3-local",          // optional: omit to use the default profile
+    "profile": "qwen3-local",          // optional: omit to use llm.subagent_profile (if set), else the default profile
     "timeout_seconds": 120,             // default 300, capped at 1800
     "tools": ["fs.read", "web.search"], // allowlist; omit for NO MCP tools (default-deny)
     "deny_tools": ["fs.write"]          // subtracted from the allowlist
