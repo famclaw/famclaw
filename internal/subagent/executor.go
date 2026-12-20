@@ -164,7 +164,17 @@ func buildSystemPrompt(prompt string) string {
 func Execute(ctx context.Context, cfg Config, deps ExecutorDeps) (string, error) {
 	ep := deps.Config.SubagentEndpointFor(cfg.LLMProfile)
 	if ep.BaseURL == "" || ep.Model == "" {
-		return "", fmt.Errorf("LLM profile %q not found or incomplete", cfg.LLMProfile)
+		// Name the profile that actually failed to resolve: when the call
+		// omitted it, the configured llm.subagent_profile is the source an
+		// operator needs to check (an empty name here would be cryptic).
+		name := cfg.LLMProfile
+		if name == "" {
+			name = deps.Config.LLM.SubagentProfile
+		}
+		if name == "" {
+			return "", fmt.Errorf("LLM endpoint not configured: no profile resolved for subagent (check llm.base_url, llm.default, llm.subagent_profile)")
+		}
+		return "", fmt.Errorf("LLM profile %q not found or incomplete", name)
 	}
 
 	client := llm.NewClient(ep.BaseURL, ep.Model, ep.APIKey).WithTimeout(ep.Timeout).WithReasoningCache(deps.ReasoningCache)

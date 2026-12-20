@@ -3,6 +3,7 @@ package subagent
 import (
 	"context"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/famclaw/famclaw/internal/config"
@@ -76,6 +77,56 @@ func TestExecute_ProfileRouting(t *testing.T) {
 			}
 			if out != tt.wantOutputSuffix {
 				t.Errorf("output = %q, want %q (wrong endpoint reached)", out, tt.wantOutputSuffix)
+			}
+		})
+	}
+}
+
+// TestExecute_ProfileErrorMessages covers the error path when no LLM endpoint
+// resolves: the error must name the profile source an operator needs to fix —
+// the configured llm.subagent_profile when the call omitted one — instead of
+// an empty string, and explain the missing configuration when nothing is set.
+func TestExecute_ProfileErrorMessages(t *testing.T) {
+	tests := []struct {
+		name            string
+		subagentProfile string
+		callProfile     string
+		wantErr         string
+	}{
+		{
+			name:            "unknown explicit profile is named",
+			subagentProfile: "sub-agent",
+			callProfile:     "typo-profile",
+			wantErr:         `LLM profile "typo-profile" not found or incomplete`,
+		},
+		{
+			name:            "unknown configured subagent_profile is named instead of empty string",
+			subagentProfile: "typo-subagent",
+			callProfile:     "",
+			wantErr:         `LLM profile "typo-subagent" not found or incomplete`,
+		},
+		{
+			name:            "no profile configured explains the missing endpoint",
+			subagentProfile: "",
+			callProfile:     "",
+			wantErr:         "no profile resolved for subagent",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := Config{Prompt: "say hello", LLMProfile: tt.callProfile, MaxTurns: 5}
+			deps := ExecutorDeps{
+				Config: &config.Config{
+					LLM: config.LLMConfig{SubagentProfile: tt.subagentProfile},
+				},
+				MaxTokens: 100,
+			}
+			_, err := Execute(context.Background(), cfg, deps)
+			if err == nil {
+				t.Fatalf("Execute succeeded, want error containing %q", tt.wantErr)
+			}
+			if !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("error = %q, want it to contain %q", err.Error(), tt.wantErr)
 			}
 		})
 	}
