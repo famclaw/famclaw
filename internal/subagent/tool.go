@@ -39,7 +39,7 @@ func SpawnAgentTool() agentcore.Tool {
 				},
 				"profile": map[string]any{
 					"type":        "string",
-					"description": "LLM profile name to use (e.g., 'qwen3-local'). If empty, uses the default profile.",
+					"description": "LLM profile name to use (e.g., 'qwen3-local'). An explicit profile always wins. If empty, the configured subagent profile (llm.subagent_profile) is used when set; otherwise the default profile is used.",
 				},
 				"max_turns": map[string]any{
 					"type":        "integer",

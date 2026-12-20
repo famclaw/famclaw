@@ -40,6 +40,12 @@ llm:
   # may be remote — they stay on-device only when that endpoint is local.
   # vision_profile: "vision"
 
+  # Subagent model profile — used when a spawn_agent call omits its
+  # explicit profile argument (e.g. route deep-research subagents to a
+  # larger or cloud model). An explicit profile on the call always wins;
+  # leave empty to run subagents on the normal default endpoint.
+  # subagent_profile: "cloud"
+
   # Named LLM endpoints — override per-user model selection.
   # Each profile may carry a `label` — a display-only name shown in the
   # web UI. Keep it accurate to what the profile actually routes to

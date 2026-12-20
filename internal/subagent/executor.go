@@ -156,8 +156,13 @@ func buildSystemPrompt(prompt string) string {
 // Execute runs a subagent conversation and returns the final output.
 // It creates an LLM client for the specified profile, builds a system
 // prompt, runs a tool loop, and returns the result.
+//
+// Profile resolution (see Config.SubagentEndpointFor): an explicit
+// cfg.LLMProfile always wins; when it is empty, the configured
+// llm.subagent_profile is used if set; otherwise the subagent falls back
+// to the default endpoint exactly as before.
 func Execute(ctx context.Context, cfg Config, deps ExecutorDeps) (string, error) {
-	ep := deps.Config.LLMEndpointForProfile(cfg.LLMProfile)
+	ep := deps.Config.SubagentEndpointFor(cfg.LLMProfile)
 	if ep.BaseURL == "" || ep.Model == "" {
 		return "", fmt.Errorf("LLM profile %q not found or incomplete", cfg.LLMProfile)
 	}

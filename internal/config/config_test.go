@@ -571,6 +571,82 @@ func TestVisionEndpointFor(t *testing.T) {
 	}
 }
 
+func TestSubagentEndpointFor(t *testing.T) {
+	// Neutral synthetic endpoint config — no real credentials or URLs.
+	tests := []struct {
+		name        string
+		cfg         LLMConfig
+		profileName string // explicit profile from a spawn_agent call
+		wantModel   string
+		wantBase    string
+	}{
+		{
+			name: "empty profile uses subagent_profile when set",
+			cfg: LLMConfig{
+				SubagentProfile: "large",
+				Default:         "text",
+				Profiles: map[string]LLMProfile{
+					"text":  {BaseURL: "http://text:8080", Model: "qwen3:1.7b"},
+					"large": {BaseURL: "http://large:8080", Model: "deepseek-r1:32b"},
+				},
+			},
+			profileName: "",
+			wantModel:   "deepseek-r1:32b",
+			wantBase:    "http://large:8080",
+		},
+		{
+			name: "explicit profile overrides subagent_profile",
+			cfg: LLMConfig{
+				SubagentProfile: "large",
+				Default:         "text",
+				Profiles: map[string]LLMProfile{
+					"text":  {BaseURL: "http://text:8080", Model: "qwen3:1.7b"},
+					"large": {BaseURL: "http://large:8080", Model: "deepseek-r1:32b"},
+				},
+			},
+			profileName: "text",
+			wantModel:   "qwen3:1.7b",
+			wantBase:    "http://text:8080",
+		},
+		{
+			name: "empty subagent_profile falls back to default profile",
+			cfg: LLMConfig{
+				SubagentProfile: "",
+				Default:         "text",
+				Profiles: map[string]LLMProfile{
+					"text": {BaseURL: "http://text:8080", Model: "qwen3:1.7b"},
+				},
+			},
+			profileName: "",
+			wantModel:   "qwen3:1.7b",
+			wantBase:    "http://text:8080",
+		},
+		{
+			name: "empty subagent_profile and empty default falls back to legacy endpoint",
+			cfg: LLMConfig{
+				SubagentProfile: "",
+				BaseURL:         "http://legacy:8080",
+				Model:           "llama3",
+			},
+			profileName: "",
+			wantModel:   "llama3",
+			wantBase:    "http://legacy:8080",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := &Config{LLM: tt.cfg}
+			ep := c.SubagentEndpointFor(tt.profileName)
+			if ep.Model != tt.wantModel {
+				t.Errorf("Model = %q, want %q", ep.Model, tt.wantModel)
+			}
+			if ep.BaseURL != tt.wantBase {
+				t.Errorf("BaseURL = %q, want %q", ep.BaseURL, tt.wantBase)
+			}
+		})
+	}
+}
+
 func TestWebSearchTimeoutDefault(t *testing.T) {
 	tests := []struct {
 		name           string

@@ -111,6 +111,7 @@ Essential configuration keys to set:
 - `llm.base_url` - LLM endpoint URL (e.g., `http://localhost:11434`)
 - `llm.model` - LLM model name (e.g., `llama3.2:3b`)
 - `llm.vision_profile` - vision-capable model profile used for image messages (leave empty if your main model is vision-capable; see ADVANCED_LLM)
+- `llm.subagent_profile` - model profile used when a `spawn_agent` call omits its profile argument (e.g. route subagents to a larger model); an explicit profile on the call always wins, and empty keeps the default endpoint
 - `storage.db_path` - Database file path
 - `gateways.telegram.token` - Telegram bot token (from @BotFather)
 - `gateways.discord.token` - Discord bot token (from Discord Developer Portal)

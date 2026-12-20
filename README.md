@@ -81,6 +81,12 @@ llm:
   # the configured LLM endpoint, which may be remote — they stay on-device
   # only when that endpoint is local.
   vision_profile: ""
+
+  # When a spawn_agent call omits its profile argument, subagents run on
+  # this profile instead of the normal default endpoint (e.g. route deep
+  # research to a larger model). An explicit profile on the call always
+  # wins; leave empty to keep subagents on the default endpoint.
+  subagent_profile: ""
 ```
 
 **Profile labels:** the optional `label` on each profile is a display-only name
