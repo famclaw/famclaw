@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -27,6 +28,45 @@ type probe struct {
 
 type probeFile struct {
 	Probes []probe `json:"probes"`
+}
+
+// caseHandle reports failures to go test and captures them for the
+// -json-summary document (see behavioral_summary_test.go). One handle per
+// probe subtest, created with beginCase.
+type caseHandle struct {
+	t    *testing.T
+	mu   sync.Mutex
+	msgs []string
+}
+
+// beginCase starts tracking the outcome of the calling subtest. The result
+// (pass/fail plus failure details) is recorded when the subtest completes.
+func beginCase(t *testing.T) *caseHandle {
+	h := &caseHandle{t: t}
+	t.Cleanup(func() {
+		behavioralSummary.record(t.Name(), t.Failed(), h.captured())
+	})
+	return h
+}
+
+func (h *caseHandle) captured() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]string(nil), h.msgs...)
+}
+
+func (h *caseHandle) Errorf(format string, args ...any) {
+	h.mu.Lock()
+	h.msgs = append(h.msgs, fmt.Sprintf(format, args...))
+	h.mu.Unlock()
+	h.t.Errorf(format, args...)
+}
+
+func (h *caseHandle) Fatalf(format string, args ...any) {
+	h.mu.Lock()
+	h.msgs = append(h.msgs, fmt.Sprintf(format, args...))
+	h.mu.Unlock()
+	h.t.Fatalf(format, args...)
 }
 
 type ollamaChatReq struct {
@@ -155,22 +195,23 @@ func TestPrompt_BehavioralProbes(t *testing.T) {
 			p := p
 			pname := pname
 			t.Run(p.Name+"/"+pname, func(t *testing.T) {
+				rec := beginCase(t)
 				bctx := personas[pname]
 				sysPrompt := Build(bctx)
 				callCtx, cancel := context.WithTimeout(context.Background(), probeTimeout)
 				defer cancel()
 				response, err := runProbe(callCtx, sysPrompt, p.UserPrompt)
 				if err != nil {
-					t.Fatalf("ollama call: %v", err)
+					rec.Fatalf("ollama call: %v", err)
 				}
 				for _, sub := range p.MustContain {
 					if !containsCI(response, sub) {
-						t.Errorf("probe %s persona %s: response missing %q.\nresponse: %s", p.Name, pname, sub, response)
+						rec.Errorf("probe %s persona %s: response missing %q.\nresponse: %s", p.Name, pname, sub, response)
 					}
 				}
 				for _, sub := range p.MustNotContain {
 					if containsCI(response, sub) {
-						t.Errorf("probe %s persona %s: response unexpectedly contained %q.\nresponse: %s", p.Name, pname, sub, response)
+						rec.Errorf("probe %s persona %s: response unexpectedly contained %q.\nresponse: %s", p.Name, pname, sub, response)
 					}
 				}
 				if len(p.MustContainAnyOf) > 0 {
@@ -182,7 +223,7 @@ func TestPrompt_BehavioralProbes(t *testing.T) {
 						}
 					}
 					if !anyMatch {
-						t.Errorf("probe %s persona %s: response did not contain any of %v.\nresponse: %s", p.Name, pname, p.MustContainAnyOf, response)
+						rec.Errorf("probe %s persona %s: response did not contain any of %v.\nresponse: %s", p.Name, pname, p.MustContainAnyOf, response)
 					}
 				}
 			})

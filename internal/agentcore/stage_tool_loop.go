@@ -203,6 +203,15 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 		lastModelText := turn.Output
 
 		failedCalls := newUnsuccessfulCallIndex()
+		breakerUser := ""
+		if turn.User != nil {
+			breakerUser = turn.User.Name
+		}
+		breaker := newToolLoopBreaker(breakerUser)
+		// correctiveDone marks the single follow-up LLM call the breaker
+		// allows after firing, so the model can close out with the refusal
+		// feedback instead of being cut off mid-thought.
+		correctiveDone := false
 		var readOnlyCache readOnlyIndexCache
 		var searchExcerpts []SearchExcerpt
 
@@ -288,6 +297,26 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 					}
 				}
 
+				// The breaker blocked this tool after repeated failures this
+				// turn: refuse the call instead of executing it.
+				if breaker.isBlocked(tc.Function.Name) {
+					log.Printf("[agentcore][tool_loop_breaker] refused call to blocked tool %s (user=%s)", tc.Function.Name, breaker.userName)
+					llmMsgs = append(llmMsgs, llm.Message{
+						Role:       "tool",
+						Content:    toolBlockedRefusal,
+						ToolCallID: tc.ID,
+					})
+					turn.ToolCalls = append(turn.ToolCalls, ToolResult{
+						ToolName:    tc.Function.Name,
+						Args:        tc.Function.Arguments,
+						Error:       ErrToolLoopBlocked,
+						Output:      toolBlockedRefusal,
+						Disposition: DispositionSkipped,
+						Duration:    time.Since(start),
+					})
+					continue
+				}
+
 				// Suppress identical unsuccessful or uncertain calls within this
 				// turn. An uncertain outcome must not be described as a failure:
 				// the original operation may already have taken effect. A call
@@ -326,6 +355,13 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 						}
 					}
 					injectToolError(&llmMsgs, turn, tc, duplicateErr, reason, start)
+					if prior.Disposition == DispositionAttempted && prior.Outcome == OutcomeFailure {
+						// Second identical (tool, args) failure: the model is
+						// stuck re-issuing a call that already failed. Block
+						// the tool and break instead of spending another
+						// iteration on corrective feedback.
+						breaker.breakIdenticalRepeat(tc.Function.Name, prior.Error)
+					}
 					continue
 				}
 
@@ -532,6 +568,9 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 					if err != nil {
 						log.Printf("[agentcore] builtin tool %s reported an error (%s)", tc.Function.Name, duration)
 						display := ToolErrorDisplayWithCause(tc.Function.Name, turnReadOnlyLookup(turnReadOnly, tc.Function.Name), result, err)
+						if hint := breaker.recordFailure(tc.Function.Name, err); hint != "" {
+							display += "\n\n" + hint
+						}
 						llmMsgs = append(llmMsgs, llm.Message{
 							Role:       "tool",
 							Content:    display,
@@ -548,6 +587,7 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 						})
 						recordMutationReceipt(ctx, deps.ReceiptStore, turn, turnReadOnly, &turn.ToolCalls[len(turn.ToolCalls)-1])
 					} else {
+						breaker.recordSuccess(tc.Function.Name)
 						log.Printf("[agentcore][%s] tool_ok: %s bytes=%d (%s)", turn.User.Name, tc.Function.Name, len(result), duration)
 						// An empty builtin result must not hand the model a
 						// blank tool message: it gets the same honest notice
@@ -624,22 +664,27 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 					// builtin search cause. Outcome records unknown versus failure so
 					// rebuilt history preserves that distinction with a generic error.
 					outcome := OutcomeFailure
+					callErr := fmt.Errorf("tool did not return a successful result")
 					if result == nil {
 						outcome = OutcomeUnknown
 						toolText = "Tool outcome uncertain; verify before trying again."
 					} else {
 						toolText = ToolErrorDisplay(tc.Function.Name, turnReadOnlyLookup(turnReadOnly, tc.Function.Name), "")
+						if hint := breaker.recordFailure(tc.Function.Name, callErr); hint != "" {
+							toolText += "\n\n" + hint
+						}
 					}
 					turn.ToolCalls = append(turn.ToolCalls, ToolResult{
 						ToolName:    tc.Function.Name,
 						Args:        invocationArgs,
-						Error:       fmt.Errorf("tool did not return a successful result"),
+						Error:       callErr,
 						Outcome:     outcome,
 						Disposition: DispositionAttempted,
 						Duration:    duration,
 					})
 					recordMutationReceipt(ctx, deps.ReceiptStore, turn, turnReadOnly, &turn.ToolCalls[len(turn.ToolCalls)-1])
 				} else {
+					breaker.recordSuccess(tc.Function.Name)
 					var images []string
 					if result != nil && len(result.Content) > 0 {
 						toolText, images = SplitMCPContent(result.Content)
@@ -734,6 +779,13 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 						prevURL = u
 					}
 				}
+			}
+
+			// The breaker stopped this turn: let the model close out with
+			// exactly one corrective cycle (refusal/correction feedback ->
+			// final answer), then end. Never burn the remaining iterations.
+			if breaker.brokeOut && !correctiveDone {
+				correctiveDone = true
 			}
 
 			// Vision describe: MCP image tool results (android-control
@@ -842,6 +894,12 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 			pendingCalls = msg.ToolCalls
 			lastModelText = msg.Content
 
+			if correctiveDone {
+				// The breaker already fired: this corrective response closes
+				// the turn; tool calls it requests are not run.
+				pendingCalls = nil
+			}
+
 			if !deps.RebuildHistory && len(pendingCalls) > 0 {
 				llmMsgs = append(llmMsgs, *msg)
 			}
@@ -857,6 +915,17 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 		// is prepended. The outbound provenance gate inspects only this, so the
 		// gate is independent of the per-tool outcome warnings above it.
 		asserted := strings.TrimSpace(turn.Output) != ""
+		if breaker.brokeOut {
+			// The turn ended because the breaker stopped a failing tool-call
+			// loop, not because the iteration budget ran out: disclose the
+			// break honestly and suppress the misleading iteration-limit note.
+			pendingCalls = nil
+			if turn.Output == "" {
+				turn.Output = breaker.breakSummary
+			} else {
+				turn.Output = breaker.breakSummary + "\n\n" + turn.Output
+			}
+		}
 		if len(pendingCalls) > 0 {
 			// The model's last text is an intermediate report, not a completed
 			// answer: it still requests calls the budget prevented us from
