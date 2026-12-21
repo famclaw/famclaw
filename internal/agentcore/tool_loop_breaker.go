@@ -61,10 +61,14 @@ func newToolLoopBreaker(userName string) *toolLoopBreaker {
 	}
 }
 
-// recordSuccess clears the consecutive-failure run: a successful call is
-// progress and resets the oscillation detector.
-func (b *toolLoopBreaker) recordSuccess() {
+// recordSuccess records one successful execution of name: the
+// consecutive-failure run resets (a success is progress and disables
+// oscillation detection until the run grows again) and name's own failure
+// counter clears, so demonstrated recovery restarts the hint/break budget
+// for that tool. Counters of other tools are untouched.
+func (b *toolLoopBreaker) recordSuccess(name string) {
 	b.failureRun = b.failureRun[:0]
+	delete(b.failures, name)
 }
 
 // recordFailure records one execution failure of name and returns the

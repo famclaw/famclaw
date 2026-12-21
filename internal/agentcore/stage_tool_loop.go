@@ -310,6 +310,7 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 						ToolName:    tc.Function.Name,
 						Args:        tc.Function.Arguments,
 						Error:       ErrToolLoopBlocked,
+						Output:      toolBlockedRefusal,
 						Disposition: DispositionSkipped,
 						Duration:    time.Since(start),
 					})
@@ -586,7 +587,7 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 						})
 						recordMutationReceipt(ctx, deps.ReceiptStore, turn, turnReadOnly, &turn.ToolCalls[len(turn.ToolCalls)-1])
 					} else {
-						breaker.recordSuccess()
+						breaker.recordSuccess(tc.Function.Name)
 						log.Printf("[agentcore][%s] tool_ok: %s bytes=%d (%s)", turn.User.Name, tc.Function.Name, len(result), duration)
 						// An empty builtin result must not hand the model a
 						// blank tool message: it gets the same honest notice
@@ -683,7 +684,7 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 					})
 					recordMutationReceipt(ctx, deps.ReceiptStore, turn, turnReadOnly, &turn.ToolCalls[len(turn.ToolCalls)-1])
 				} else {
-					breaker.recordSuccess()
+					breaker.recordSuccess(tc.Function.Name)
 					var images []string
 					if result != nil && len(result.Content) > 0 {
 						toolText, images = SplitMCPContent(result.Content)

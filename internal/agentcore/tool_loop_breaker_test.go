@@ -45,6 +45,7 @@ func TestToolLoopBreaker(t *testing.T) {
 		wantOutputNot    []string
 		wantFailures     int
 		wantSkipErrs     []error
+		wantSkipOutputs  []string
 	}{
 		{
 			name:  "identical repeat blocks the tool and breaks",
@@ -70,6 +71,9 @@ func TestToolLoopBreaker(t *testing.T) {
 			wantOutputHas:    []string{"Stopped calling", "identical call already failed"},
 			wantFailures:     1,
 			wantSkipErrs:     []error{ErrToolAlreadyFailed, ErrToolLoopBlocked},
+			// The dedup skip carries no Output; the breaker refusal records
+			// the refusal text so the ToolResult is self-describing.
+			wantSkipOutputs: []string{"", toolBlockedRefusal},
 		},
 		{
 			name:    "hint on second failure, break on third",
@@ -174,6 +178,32 @@ func TestToolLoopBreaker(t *testing.T) {
 			wantOutputNot:    []string{"Stopped calling", "failed twice this turn"},
 			wantFailures:     1,
 		},
+		{
+			name:    "flaky tool recovers after a success",
+			tools:   []string{"builtin__search"},
+			initial: []llm.ToolCall{callTool("c1", "builtin__search", map[string]any{"query": "q1"})},
+			responses: []llm.Message{
+				{Role: "assistant", Content: "r1", ToolCalls: []llm.ToolCall{callTool("c2", "builtin__search", map[string]any{"query": "q2"})}},
+				{Role: "assistant", Content: "r2", ToolCalls: []llm.ToolCall{callTool("c3", "builtin__search", map[string]any{"query": "q3"})}},
+				{Role: "assistant", Content: "r3", ToolCalls: []llm.ToolCall{callTool("c4", "builtin__search", map[string]any{"query": "q4"})}},
+				{Role: "assistant", Content: "done"},
+			},
+			handler: func(_ int, _ string, args map[string]any) (string, error) {
+				if args["query"] == "q3" {
+					return "ok", nil
+				}
+				return "", errors.New(searchFail)
+			},
+			// q1 and q2 fail (the second carries the hint); the q3 success
+			// resets the counter, so the later q4 failure counts as the
+			// first again: no break, the turn completes normally.
+			wantHandlerCalls: 4,
+			wantLLMCalls:     4,
+			transcriptChecks: []transcriptCheck{{callIdx: 1, substr: loopBreakerHint}},
+			wantOutputHas:    []string{"done"},
+			wantOutputNot:    []string{"Stopped calling"},
+			wantFailures:     3,
+		},
 	}
 
 	for _, tc := range cases {
@@ -236,12 +266,14 @@ func TestToolLoopBreaker(t *testing.T) {
 			}
 			var fails int
 			var skipErrs []error
+			var skipOutputs []string
 			for _, tr := range turn.ToolCalls {
 				if tr.Outcome == OutcomeFailure && tr.Disposition == DispositionAttempted {
 					fails++
 				}
 				if tr.Disposition == DispositionSkipped && tr.Error != nil {
 					skipErrs = append(skipErrs, tr.Error)
+					skipOutputs = append(skipOutputs, tr.Output)
 				}
 			}
 			if fails != tc.wantFailures {
@@ -253,6 +285,14 @@ func TestToolLoopBreaker(t *testing.T) {
 			for i, want := range tc.wantSkipErrs {
 				if !errors.Is(skipErrs[i], want) {
 					t.Errorf("skipped result %d = %v, want %v", i, skipErrs[i], want)
+				}
+			}
+			for i, want := range tc.wantSkipOutputs {
+				if want == "" {
+					continue
+				}
+				if skipOutputs[i] != want {
+					t.Errorf("skipped result %d Output = %q, want %q", i, skipOutputs[i], want)
 				}
 			}
 		})
@@ -290,18 +330,28 @@ func TestToolLoopBreakerOscillationPeriod(t *testing.T) {
 }
 
 // TestToolLoopBreakerRecordSuccessResetsRun verifies a successful call clears
-// the consecutive-failure run so the oscillation detector starts over.
+// the consecutive-failure run so the oscillation detector starts over, and
+// clears the successful tool's own failure counter while leaving other
+// tools' counters untouched.
 func TestToolLoopBreakerRecordSuccessResetsRun(t *testing.T) {
 	b := newToolLoopBreaker("tester")
+	b.failures["A"] = 2
+	b.failures["B"] = 1
 	b.failureRun = []string{"A", "B", "A", "B"}
 	if b.oscillationPeriod() != 2 {
 		t.Fatalf("expected cycle detection before reset, got %d", b.oscillationPeriod())
 	}
-	b.recordSuccess()
+	b.recordSuccess("A")
 	if len(b.failureRun) != 0 {
 		t.Errorf("failure run = %v, want empty after success", b.failureRun)
 	}
 	if b.oscillationPeriod() != 0 {
 		t.Errorf("oscillationPeriod() = %d after reset, want 0", b.oscillationPeriod())
+	}
+	if _, ok := b.failures["A"]; ok {
+		t.Errorf("failures[A] still present after a successful call; want counter cleared")
+	}
+	if b.failures["B"] != 1 {
+		t.Errorf("failures[B] = %d, want 1 (other tools' counters untouched)", b.failures["B"])
 	}
 }
