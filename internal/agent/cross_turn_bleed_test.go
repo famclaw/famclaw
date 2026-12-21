@@ -138,7 +138,7 @@ func TestCrossTurnFallbackNoStaleState(t *testing.T) {
 	// Turn N-1: web_search succeeds, empty final text -> own-snippets fallback,
 	// persisted to history.
 	m.mode = bleedModeSearchFallback
-	resp1, err := a.Chat(context.Background(), "Find fixture information", nil)
+	resp1, err := a.Chat(t.Context(), "Find fixture information", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,9 +151,12 @@ func TestCrossTurnFallbackNoStaleState(t *testing.T) {
 	// turn's fallback reply.
 	m.mode = bleedModeFailLimit
 	m.calls = 0
-	resp2, err := a.Chat(context.Background(), "What is the weather like?", nil)
+	resp2, err := a.Chat(t.Context(), "What is the weather like?", nil)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if resp2.PolicyAction != "allow" {
+		t.Fatalf("turn N policy action: %q", resp2.PolicyAction)
 	}
 	if strings.Contains(resp2.Content, "fixture snippet") || strings.Contains(resp2.Content, "Search snippets") {
 		t.Fatalf("prior-turn search snippets bled into turn N reply: %q", resp2.Content)
@@ -166,9 +169,12 @@ func TestCrossTurnFallbackNoStaleState(t *testing.T) {
 	// sits in history and MUST NOT be replayed.
 	m.mode = bleedModePlain
 	m.calls = 0
-	resp3, err := a.Chat(context.Background(), "ok thanks", nil)
+	resp3, err := a.Chat(t.Context(), "ok thanks", nil)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if resp3.PolicyAction != "allow" {
+		t.Fatalf("turn N+1 policy action: %q", resp3.PolicyAction)
 	}
 	if strings.Contains(resp3.Content, "reported a failure") || strings.Contains(resp3.Content, "fixture snippet") {
 		t.Fatalf("turn N state replayed into plain turn N+1: %q", resp3.Content)
@@ -194,7 +200,7 @@ func TestCrossTurnCurrentTurnSnippetsStillWork(t *testing.T) {
 		{Name: "builtin__web_search", Source: "builtin", ReadOnly: true, InputSchema: map[string]any{"type": "object"}},
 	}
 	a := newBleedAgent(t, m, cfg, db, tools)
-	resp, err := a.Chat(context.Background(), "Find fixture information", nil)
+	resp, err := a.Chat(t.Context(), "Find fixture information", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
