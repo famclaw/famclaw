@@ -1,0 +1,167 @@
+package agentcore
+
+import (
+	"errors"
+	"fmt"
+	"log"
+
+	"github.com/famclaw/famclaw/internal/diag"
+)
+
+// ErrToolLoopBlocked marks a call the tool-loop breaker refused: the tool
+// failed enough times this turn that further calls to it are refused for the
+// rest of the turn.
+var ErrToolLoopBlocked = errors.New("tool refused after repeated failures this turn")
+
+const (
+	// toolFailHintThreshold is the execution-failure count at which a tool
+	// gets one corrective hint appended to its tool result.
+	toolFailHintThreshold = 2
+	// toolFailBreakThreshold is the execution-failure count at which a tool
+	// is blocked for the rest of the turn and the loop breaks.
+	toolFailBreakThreshold = 3
+	// oscillationMinRun is the minimum consecutive-failure run length (no
+	// success in between) before the breaker checks for a repeating cycle.
+	oscillationMinRun = 4
+)
+
+// loopBreakerHint is appended to a tool result when the same tool has already
+// failed toolFailHintThreshold times this turn. Fixed text only: raw error
+// strings never reach the model this way.
+const loopBreakerHint = "This tool has failed twice this turn; fix the specific invalid or missing argument or stop calling this tool and report the error you received."
+
+// toolBlockedRefusal is the tool-result content for a call refused because
+// the breaker already blocked that tool.
+const toolBlockedRefusal = "Error: this tool was refused for the rest of the turn after repeated failed calls. Do not call it again; report the error you received."
+
+// toolLoopBreaker is a per-turn, deterministic guard against failed
+// tool-call loops. It counts execution failures per tool, appends one
+// corrective hint at the hint threshold, blocks the tool and breaks the
+// iteration loop at the break threshold or when the failure run starts
+// alternating between tools, and escalates an identical repeat of a failed
+// call (the dedup short-circuit) straight to a break. Only execution
+// failures count: denials, pending approvals, skips, and uncertain outcomes
+// are not failures and never trip the breaker. Telemetry goes to the
+// structured logs (which the diag log ring captures); raw error text is
+// redacted before it is logged.
+type toolLoopBreaker struct {
+	userName     string
+	failures     map[string]int
+	failureRun   []string
+	blocked      map[string]bool
+	brokeOut     bool
+	breakSummary string
+}
+
+func newToolLoopBreaker(userName string) *toolLoopBreaker {
+	return &toolLoopBreaker{
+		userName: userName,
+		failures: make(map[string]int),
+		blocked:  make(map[string]bool),
+	}
+}
+
+// recordSuccess records one successful execution of name: the
+// consecutive-failure run resets (a success is progress and disables
+// oscillation detection until the run grows again) and name's own failure
+// counter clears, so demonstrated recovery restarts the hint/break budget
+// for that tool. Counters of other tools are untouched.
+func (b *toolLoopBreaker) recordSuccess(name string) {
+	b.failureRun = b.failureRun[:0]
+	delete(b.failures, name)
+}
+
+// recordFailure records one execution failure of name and returns the
+// corrective hint to append to the tool result ("" when no hint applies).
+// At the break threshold — or when the consecutive run starts alternating —
+// it blocks the tool, sets brokeOut, and composes the honest break summary.
+func (b *toolLoopBreaker) recordFailure(name string, err error) string {
+	b.failures[name]++
+	fails := b.failures[name]
+	b.failureRun = append(b.failureRun, name)
+	log.Printf("[agentcore][tool_loop_breaker] failure: tool=%s user=%s count=%d error_class=%s",
+		name, b.userName, fails, diag.Classify(err))
+
+	var hint string
+	if fails == toolFailHintThreshold {
+		hint = loopBreakerHint
+	}
+	switch {
+	case fails >= toolFailBreakThreshold:
+		b.breakTool(name, fails, err)
+	case b.oscillationPeriod() > 0:
+		b.breakOscillation()
+	}
+	return hint
+}
+
+// breakIdenticalRepeat escalates the dedup short-circuit: the model
+// re-emitted a call that already failed this turn with identical arguments.
+// That is the strongest stuck signal, so the tool is blocked and the loop
+// breaks instead of spending another iteration on corrective feedback.
+func (b *toolLoopBreaker) breakIdenticalRepeat(name string, err error) {
+	if b.brokeOut {
+		return
+	}
+	b.blocked[name] = true
+	b.brokeOut = true
+	b.breakSummary = fmt.Sprintf("Stopped calling %q: an identical call already failed earlier this turn; further calls to it were refused and no further tool calls were run.", name)
+	log.Printf("[agentcore][tool_loop_breaker] break: identical repeat tool=%s user=%s error_class=%s",
+		name, b.userName, diag.Classify(err))
+}
+
+// breakTool blocks name after toolFailBreakThreshold execution failures.
+func (b *toolLoopBreaker) breakTool(name string, fails int, err error) {
+	if b.brokeOut {
+		return
+	}
+	b.blocked[name] = true
+	b.brokeOut = true
+	b.breakSummary = fmt.Sprintf("Stopped calling %q after %d failed attempts this turn; further calls to it were refused and no further tool calls were run.", name, fails)
+	log.Printf("[agentcore][tool_loop_breaker] break: threshold tool=%s user=%s failures=%d",
+		name, b.userName, fails)
+}
+
+// breakOscillation blocks the tools in the detected repeating cycle.
+func (b *toolLoopBreaker) breakOscillation() {
+	if b.brokeOut {
+		return
+	}
+	m := b.oscillationPeriod()
+	cycle := append([]string(nil), b.failureRun[len(b.failureRun)-m:]...)
+	for _, name := range cycle {
+		b.blocked[name] = true
+	}
+	b.brokeOut = true
+	b.breakSummary = fmt.Sprintf("Stopped after %s kept alternating between failures with no progress this turn; further calls were refused and no further tool calls were run.", formatToolNames(cycle))
+	log.Printf("[agentcore][tool_loop_breaker] break: oscillation among %s user=%s run=%d",
+		formatToolNames(cycle), b.userName, len(b.failureRun))
+}
+
+// isBlocked reports whether the breaker already blocked name this turn.
+func (b *toolLoopBreaker) isBlocked(name string) bool { return b.blocked[name] }
+
+// oscillationPeriod returns the length of the repeating tool cycle at the end
+// of the consecutive-failure run (period >= 2, run at least
+// oscillationMinRun long), or 0 when the run shows no cycle. A,B,A,B -> 2;
+// A,B,C,A,B,C -> 3; any success resets the run and disables detection until
+// the run grows again.
+func (b *toolLoopBreaker) oscillationPeriod() int {
+	n := len(b.failureRun)
+	if n < oscillationMinRun {
+		return 0
+	}
+	for m := 2; m <= n/2; m++ {
+		match := true
+		for i := 0; i < m; i++ {
+			if b.failureRun[n-2*m+i] != b.failureRun[n-m+i] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return m
+		}
+	}
+	return 0
+}

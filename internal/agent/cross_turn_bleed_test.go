@@ -28,8 +28,9 @@ const (
 	// snippets (this response is persisted to conversation history).
 	bleedModeSearchFallback bleedMode = iota
 	// bleedModeFailLimit: every call requests builtin__web_fetch with a
-	// non-allowlisted URL, so the call fails and the tool loop exhausts its
-	// iteration budget without ever producing final text.
+	// non-allowlisted URL, so every call fails; the loop terminates either at
+	// its iteration budget or early via the tool-loop breaker (identical
+	// repeat of a failed call), never producing final text.
 	bleedModeFailLimit
 	// bleedModeCapSearch: every call requests builtin__web_search (which
 	// succeeds), so the loop exhausts its budget with current-turn snippets
@@ -115,9 +116,11 @@ func newSearchFixtureServer(t *testing.T) *httptest.Server {
 //
 //  1. Turn N-1 runs web_search and its fallback reply (search snippets) is
 //     persisted to history.
-//  2. Turn N asks an unrelated question, calls a failing non-search tool and
-//     exhausts the iteration budget: its reply MUST NOT contain turn N-1's
-//     snippets, even though they sit in the conversation history.
+//  2. Turn N asks an unrelated question and calls a failing non-search tool
+//     until the turn terminates — either the iteration budget is exhausted
+//     or the tool-loop breaker breaks early on the repeated identical
+//     failure: its reply MUST NOT contain turn N-1's snippets, even though
+//     they sit in the conversation history.
 //  3. Turn N+1 is a plain conversational follow-up with zero tool calls: its
 //     reply MUST NOT replay turn N's tool-failure banner.
 func TestCrossTurnFallbackNoStaleState(t *testing.T) {
@@ -146,7 +149,7 @@ func TestCrossTurnFallbackNoStaleState(t *testing.T) {
 		t.Fatalf("turn N-1 did not produce persisted snippets: %q (%q)", resp1.Content, resp1.PolicyAction)
 	}
 
-	// Turn N: unrelated question, failing non-search tool, iteration limit.
+	// Turn N: unrelated question, failing non-search tool, loop termination.
 	// The prior turn's snippets are in history and MUST NOT leak into this
 	// turn's fallback reply.
 	m.mode = bleedModeFailLimit
@@ -161,8 +164,13 @@ func TestCrossTurnFallbackNoStaleState(t *testing.T) {
 	if strings.Contains(resp2.Content, "fixture snippet") || strings.Contains(resp2.Content, "Search snippets") {
 		t.Fatalf("prior-turn search snippets bled into turn N reply: %q", resp2.Content)
 	}
-	if !strings.Contains(resp2.Content, "Tool iteration limit reached") {
-		t.Fatalf("turn N missing iteration-limit disclosure: %q", resp2.Content)
+	// The terminal disclosure is honest either way: the iteration-limit note
+	// when the budget ran out, or the breaker's break summary when it
+	// terminated the loop early (remaining iterations were never spent, so
+	// an iteration-limit note would be inaccurate).
+	if !strings.Contains(resp2.Content, "Tool iteration limit reached") &&
+		!strings.Contains(resp2.Content, "Stopped calling") {
+		t.Fatalf("turn N missing terminal failure disclosure: %q", resp2.Content)
 	}
 
 	// Turn N+1: plain follow-up, zero tool calls. Turn N's failure banner
