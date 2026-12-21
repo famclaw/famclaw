@@ -74,12 +74,7 @@ jobs:
       - name: Reuse guard (no backup files, no unwired internal packages)
         run: |
           set -euo pipefail
-          bad=$(git ls-files | grep -E '\.(bak|backup|old|orig|tmp)$' || true)
-          if [ -n "$bad" ]; then
-            echo "FAIL: tracked backup/temp files must not be committed:"
-            echo "$bad"
-            exit 1
-          fi
+          git ls-files | .github/scripts/check-backup-files.sh
           # Every internal/ package must be reachable from ./cmd/... — an
           # internal package that never appears in the cmd dependency graph
           # is unwired dead code (see AGENTS.md "Reuse-First & No Dead Code").
@@ -123,10 +118,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends shellcheck
-          shellcheck -x scripts/install-rpi.sh scripts/test-install-rpi.sh scripts/install-macos-dev.sh scripts/update.sh scripts/test-update-sh.sh .github/scripts/check-private-details.sh .github/scripts/test-check-private-details.sh
+          shellcheck -x scripts/install-rpi.sh scripts/test-install-rpi.sh scripts/install-macos-dev.sh scripts/update.sh scripts/test-update-sh.sh .github/scripts/check-private-details.sh .github/scripts/test-check-private-details.sh .github/scripts/check-backup-files.sh .github/scripts/test-backup-files.sh
           ./scripts/test-install-rpi.sh
           ./scripts/test-update-sh.sh
           .github/scripts/test-check-private-details.sh
+          .github/scripts/test-backup-files.sh
 
       - name: SD image builder regression tests
         run: python3 .github/scripts/test-build-image.py
