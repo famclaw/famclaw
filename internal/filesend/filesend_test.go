@@ -330,7 +330,7 @@ func TestHandle(t *testing.T) {
 			if tc.name == "audit failure does not fail a successful delivery" {
 				db.auditErr = errors.New("db is down")
 			}
-			got, err := Handle(context.Background(), db, senders, "dep", "discord", tc.deliveryGw, tc.dest, tc.sandboxRoot, tc.path, tc.caption)
+			got, err := Handle(context.Background(), db, senders, "dep", "discord", tc.deliveryGw, tc.dest, tc.sandboxRoot, nil, tc.path, tc.caption)
 			if tc.wantErr != "" {
 				if err == nil {
 					t.Fatalf("Handle = %q, want error containing %q", got, tc.wantErr)
@@ -378,12 +378,138 @@ func TestHandle(t *testing.T) {
 func TestHandleEmptySandboxRoot(t *testing.T) {
 	senders := map[string]gateway.FileSender{"discord": &fakeSender{}}
 	_, err := Handle(context.Background(), nil, senders, "dep", "discord", "discord",
-		gateway.OutboundDestination{ExternalID: "u"}, "", "report.md", "")
+		gateway.OutboundDestination{ExternalID: "u"}, "", nil, "report.md", "")
 	if err == nil {
 		t.Fatal("Handle with empty sandbox root must fail")
 	}
 	if !strings.Contains(err.Error(), "sandbox root not configured") {
 		t.Errorf("error = %q, want sandbox root not configured", err)
+	}
+}
+
+// TestHandleExtraReadDirs pins the fail-closed containment contract for
+// filesend.extra_read_dirs: send_file alone may read absolute paths from
+// configured read-only roots, everything else stays sandbox-confined.
+func TestHandleExtraReadDirs(t *testing.T) {
+	senders := map[string]gateway.FileSender{"discord": &fakeSender{}}
+	sender := senders["discord"].(*fakeSender)
+	db := &fakeDB{}
+
+	// Sandbox fixture: the relative path in the first case resolves here.
+	sandboxRoot, _ := newSandbox(t, "report.md", "hello report")
+
+	// Extra read-only outbox fixture: a generated image plus a symlink that
+	// escapes the root (points at a directory outside both roots).
+	extraRoot := t.TempDir()
+	if err := os.WriteFile(filepath.Join(extraRoot, "gen.png"), []byte("image-bytes"), 0o600); err != nil {
+		t.Fatalf("write gen.png: %v", err)
+	}
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("top secret"), 0o600); err != nil {
+		t.Fatalf("write secret: %v", err)
+	}
+	link := filepath.Join(extraRoot, "sneaky")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Skipf("symlink not supported: %v", err)
+	}
+
+	// Oversized fixture inside an extra root: the MaxFileBytes cap must
+	// apply to extra-dir deliveries exactly as it does to sandbox files.
+	oversizedRoot := t.TempDir()
+	if err := os.WriteFile(filepath.Join(oversizedRoot, "big.bin"), make([]byte, MaxFileBytes+1), 0o600); err != nil {
+		t.Fatalf("write oversized: %v", err)
+	}
+
+	dest := gateway.OutboundDestination{ExternalID: "user-9"}
+
+	tests := []struct {
+		name          string
+		extraReadDirs []string
+		path          string
+		wantErr       string
+		wantCalls     int
+		wantName      string
+		wantData      string
+	}{
+		{
+			name:          "sandbox hit still wins with extra dirs configured",
+			extraReadDirs: []string{extraRoot},
+			path:          "report.md",
+			wantCalls:     1,
+			wantName:      "report.md",
+			wantData:      "hello report",
+		},
+		{
+			name:          "absolute path inside extra_read_dirs is delivered",
+			extraReadDirs: []string{extraRoot},
+			path:          filepath.Join(extraRoot, "gen.png"),
+			wantCalls:     1,
+			wantName:      "gen.png",
+			wantData:      "image-bytes",
+		},
+		{
+			name:          "symlink escape out of extra_read_dirs rejected",
+			extraReadDirs: []string{extraRoot},
+			path:          filepath.Join(extraRoot, "sneaky", "secret.txt"),
+			wantErr:       "resolving send_file path",
+			wantCalls:     0,
+		},
+		{
+			name:          "relative path against extra_read_dirs rejected",
+			extraReadDirs: []string{extraRoot},
+			path:          "gen.png",
+			wantErr:       "resolving send_file path",
+			wantCalls:     0,
+		},
+		{
+			name:          "unset extra_read_dirs rejects absolute outside path",
+			extraReadDirs: nil,
+			path:          filepath.Join(extraRoot, "gen.png"),
+			wantErr:       "resolving send_file path",
+			wantCalls:     0,
+		},
+		{
+			name:          "oversized file in extra root rejected",
+			extraReadDirs: []string{oversizedRoot},
+			path:          filepath.Join(oversizedRoot, "big.bin"),
+			wantErr:       "above the",
+			wantCalls:     0,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			sender.calls = 0
+			sender.err = nil
+			db.args = nil
+			db.auditErr = nil
+			got, err := Handle(context.Background(), db, senders, "dep", "discord", "discord", dest, sandboxRoot, tc.extraReadDirs, tc.path, "")
+			if tc.wantErr != "" {
+				if err == nil {
+					t.Fatalf("Handle = %q, want error containing %q", got, tc.wantErr)
+				}
+				if !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("Handle error = %q, want containing %q", err, tc.wantErr)
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("Handle error: %v", err)
+				}
+				if !strings.Contains(got, tc.wantName) {
+					t.Errorf("Handle confirmation = %q, want to mention %q", got, tc.wantName)
+				}
+			}
+			if sender.calls != tc.wantCalls {
+				t.Errorf("sender calls = %d, want %d", sender.calls, tc.wantCalls)
+			}
+			if tc.wantCalls == 1 {
+				if sender.file.Name != tc.wantName {
+					t.Errorf("file name = %q, want %q", sender.file.Name, tc.wantName)
+				}
+				if string(sender.file.Data) != tc.wantData {
+					t.Errorf("file data = %q, want %q", sender.file.Data, tc.wantData)
+				}
+			}
+		})
 	}
 }
 

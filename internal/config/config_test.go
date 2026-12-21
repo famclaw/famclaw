@@ -414,6 +414,54 @@ func TestValidate_SandboxRootErrors(t *testing.T) {
 	}
 }
 
+// TestValidate_FileSendExtraReadDirs pins the fail-fast rules for
+// filesend.extra_read_dirs: every configured entry must be a non-empty
+// absolute path; unset preserves the sandbox-only behavior.
+func TestValidate_FileSendExtraReadDirs(t *testing.T) {
+	// Config carries sync state — always construct a fresh instance, never
+	// value-copy one (go vet copylocks).
+	newBase := func() *Config {
+		return &Config{
+			Server:   ServerConfig{Host: "127.0.0.1", Port: 8080},
+			LLM:      LLMConfig{MaxContextTokens: 4096, MaxResponseTokens: 512, Temperature: 0.7, TimeoutSeconds: 300},
+			Approval: ApprovalConfig{ExpiryHours: 24},
+			Skills:   SkillsConfig{Dir: "./skills"},
+			Storage:  StorageConfig{DBPath: "./data/famclaw.db"},
+		}
+	}
+	tests := []struct {
+		name        string
+		extraDirs   []string
+		wantErr     bool
+		errContains string
+	}{
+		{name: "unset preserves sandbox-only behavior", extraDirs: nil},
+		{name: "absolute path accepted", extraDirs: []string{t.TempDir()}},
+		{name: "empty entry rejected", extraDirs: []string{""}, wantErr: true, errContains: "non-empty absolute path"},
+		{name: "whitespace-only entry rejected", extraDirs: []string{"   "}, wantErr: true, errContains: "non-empty absolute path"},
+		{name: "relative entry rejected", extraDirs: []string{"outbox"}, wantErr: true, errContains: "must be an absolute path"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newBase()
+			c.FileSend = FileSendConfig{ExtraReadDirs: tt.extraDirs}
+			err := c.Validate()
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("Validate() = nil, want error containing %q", tt.errContains)
+				}
+				if !strings.Contains(err.Error(), tt.errContains) {
+					t.Errorf("error %q does not contain %q", err.Error(), tt.errContains)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}
+
 func TestLLMTimeoutDefaultAndEndpoint(t *testing.T) {
 	tests := []struct {
 		name           string
