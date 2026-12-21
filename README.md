@@ -23,9 +23,9 @@ Family member sends message
       → OPA policy evaluates: allow / block / request approval
         → if allow: forwards to your LLM endpoint
           → streams response back
-- [Agent Setup Guide](./docs/AGENT_SETUP.md) — Complete setup instructions for AI coding agents
-
 ```
+
+[Agent Setup Guide](./docs/AGENT_SETUP.md) — complete setup instructions for AI coding agents.
 
 FamClaw itself uses ~20MB RAM. The LLM runs elsewhere — on a Mac Mini on your LAN, a cloud API, or any OpenAI-compatible server.
 
@@ -187,7 +187,7 @@ make build
 
 Each family member's gateway account maps to their profile. Emma's Telegram account → Emma's age policy. Parent's Discord account → parent access.
 
-**File delivery.** When the assistant produces a file in the conversation workspace (e.g. via `file_write`), it can attach and send it back into the same conversation through the `send_file` built-in tool — on Discord and Telegram (the group channel, group chat, or DM the user is in). Files are confined to the conversation sandbox, capped at 25 MiB, and every delivery is audit-logged. Which roles may call the tool is decided by OPA `tool_policy`; on gateways without file support yet, the tool returns an honest "not available" error instead of silently dropping the request.
+**File delivery.** When the assistant produces a file in the conversation workspace (e.g. via `file_write`), it can attach and send it back into the same conversation through the `send_file` built-in tool — on Discord and Telegram (the group channel, group chat, or DM the user is in). Files are confined to the conversation sandbox, capped at 25 MiB, and every delivery is audit-logged. Optionally, `filesend.extra_read_dirs` lists read-only directories (e.g. an outbox where local MCP tools drop generated images) that `send_file` alone may deliver from — unset by default, behavior unchanged; see [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md). Which roles may call the tool is decided by OPA `tool_policy`; on gateways without file support yet, the tool returns an honest "not available" error instead of silently dropping the request.
 
 **File intake.** Files sent to the bot on Discord (e.g. a `.md` document) are downloaded into the same per-conversation sandbox, so the assistant can read them with its `file_*` tools right away. Accepted types include images (5 MiB cap), audio (transcribed), and text documents — `.txt`, `.md`, `.html`, `.csv`, `.json`, `.pdf`, `.zip` — each MIME/extension-checked, with documents capped at 25 MiB.
 
@@ -213,7 +213,7 @@ Default age groups: `under_8`, `age_8_12`, `age_13_17`, `parent`.
 
 FamClaw uses the [AgentSkills](https://docs.openclaw.ai/tools/skills) spec — the same `SKILL.md` format used by OpenClaw, PicoClaw, and NanoBot. Skills from [famclaw/skills](https://github.com/famclaw/skills) work in all four runtimes. [HoneyBadger](https://github.com/famclaw/honeybadger) scans every skill before installation.
 
-Skills are installed from the parent dashboard (Skills tab) via `/api/skills/install`, or manually by placing the `SKILL.md` in the skills directory. The `famclaw skill` CLI is not yet implemented.
+Skills are installed from the parent dashboard (Skills tab) via `/api/skills/install`, from a terminal with `famclaw skill install <path-or-url>` (the CLI also supports `list`, `remove`, `enable`, `disable`, and `pin`), or manually by placing the `SKILL.md` in the skills directory. Skill config changes and hand-placed skill folders take effect at runtime without a restart: the skill registry hot-reloads atomically and a directory watcher triggers a debounced security rescan (see *Configuration hot-reload* in `docs/AGENT_SETUP.md`).
 
 MCP tool servers (stdio, HTTP, or SSE) can be added and removed from the parent dashboard (MCP Servers panel) via `/api/mcp/add` and `/api/mcp/remove`, or manually in `config.yaml` under `skills.mcp_servers`. The panel lets you specify a name, transport, and transport-specific fields (command and args for stdio, URL for HTTP/SSE), with client-side validation before the server is saved. Configured servers are registered with the MCP tool pool on the next startup. The running pool is reloaded in place on config change (see *Configuration hot-reload* in `docs/AGENT_SETUP.md`).
 
@@ -238,7 +238,7 @@ See [`skills/family-knowledge/SKILL.md`](skills/family-knowledge/SKILL.md) for f
 #### `image-understanding` — image analysis and description
 A first-party skill that enables FamClaw to understand and analyze images provided by users. When a user shares an image (or references one), FamClaw can describe what's in it, read text contained within the image, and answer questions about the visual content.
 
-See [`skills/image-understanding/SKILL.md`](skills/image-understanding/SKILL.md) for full documentation.
+See [`skills-repo/image-understanding/SKILL.md`](skills-repo/image-understanding/SKILL.md) for full documentation.
 
 ---
 
@@ -335,24 +335,13 @@ tools:
     timeout_seconds: 30        # default 30 — raises the old 10s default for self-hosted SearXNG fanning out to multiple upstreams
 ```
 
-**Providers — the operator options.** The web-retrieval plan defines five operator options (A–E); A and B are implemented now, C/D are the same shape and arrive later, and E is not a search provider at all:
+**Providers.** `searxng` (default) queries your self-hosted SearXNG instance — private, $0, best-effort (upstream engines can bot-block and shrink the result pool). `tavily` is a hosted search API (`FAMCLAW_WEB_SEARCH_API_KEY` env var, 1,000 free credits/month) — note it sends your query text to the vendor. Exa/Brave adapters are planned; an unknown `provider` value is a config error, never a silent fallback.
 
-- **Option A — SearXNG (default, private, $0).** A self-hosted JSON relay; keep it as the default. One honest caveat: SearXNG fans out to upstream engines, and engines that bot-block relay traffic (429/CAPTCHA) shrink its pool — a live audit of a typical home instance in October 2026 found 5 of 7 engines blocked (brave 429, DuckDuckGo CAPTCHA, Mojeek/Mwmbl/Qwant access-denied), with only Bing, Wikipedia, and Wiby surviving. A correctly configured SearXNG is therefore a **best-effort private floor** (100% on-LAN, zero vendors), not a reliability guarantee — results can be sparse depending on your instance.
-- **Option B — Tavily (hosted, `provider: tavily`).** A hosted search API — one signup, no card, 1,000 free credits/month, and the same key later covers hosted extraction (option E). No `endpoint` and no allowlist entry: the request goes to a fixed vendor endpoint constant (`api.tavily.com/search`), which is deliberately *not* an `url_allowlist` host — that gate covers user-supplied `web_fetch` targets, and adding the vendor host there would conflate the two. **Data-flow disclosure:** enabling a hosted provider sends the user's query text to that provider's API. The key comes from the `FAMCLAW_WEB_SEARCH_API_KEY` environment variable (preferred) or `tools.web_search.tavily_api_key` in YAML (env wins; a YAML-set key is logged as a warning, not an error).
-- **Options C/D — Exa / Brave.** The same provider interface is designed for these second hosted indexes with the identical config shape (`provider` + API key); the adapters have not landed yet. An unimplemented (or unknown) `provider` value is a config error listing what is supported, so a typo never silently falls back to a different backend.
-- **Option E — hosted extraction (e.g. Firecrawl)** is a later *extraction* strengthening, not a `web_search` provider: it would send fetched page content to a hosted API only when the local fetch and the browser fallback both fail. It is not part of the search config today.
+**Host gate.** The SearXNG provider requires `tools.web_fetch.enabled=true` and reuses web_fetch's mode-aware host gate — in allowlist mode the endpoint host must be allowlisted; in denylist mode a public-IP-literal endpoint needs a one-time parent approval. The hosted Tavily provider has no operator endpoint, so the gate does not apply to it.
 
-**Host gate (SearXNG provider):** `web_search` is not independent — the default SearXNG provider requires `tools.web_fetch.enabled=true` and reuses web_fetch's mode-aware host gate. In allowlist mode the search endpoint host (e.g. `localhost`) must be allowlisted. When `url_allowlist` is empty (the resolved denylist default), the endpoint host is not blanket-denied — it goes through the full gate: the bundled baseline and parent deny entries apply, and a public-IP-literal endpoint (e.g. a VPS-hosted SearXNG) is routed to a one-time parent approval (`ask_parent`) before the first search succeeds. A hosted provider (`tavily`) has no operator-supplied endpoint, so neither `tools.web_fetch.enabled` nor a `url_allowlist` entry applies — the host gate covers user-supplied `web_fetch` targets, not the vendor's own API.
+**Failure behavior.** Honest and class-specific: bounded retries on transient failures (429/5xx/timeout), neutral per-class markers the LLM relays ("rate limited", "search backend unreachable", …), a real `format=json` startup probe with actionable warnings, and never invented results — when the backend is down the assistant says so.
 
-**Dependency:** a running SearXNG instance (or any OpenSearch-compatible JSON search endpoint) for the default provider — install SearXNG via Docker or run it locally and point `endpoint` at its `search` JSON URL. For `provider: tavily`, no endpoint at all — just the `FAMCLAW_WEB_SEARCH_API_KEY` env var.
-
-**Failure behavior — class-specific, honest, and visible.** `web_search` never returns an empty result set when the backend is down, and it never invents results: the LLM is instructed to relay the failure honestly ("I could not search right now"). The details:
-
-- **Bounded retry.** Transient failures (HTTP 429, 5xx, timeout) are retried — up to 3 attempts total — honoring the provider's `Retry-After` when present and bounded by the request timeout. Non-transient classes (401/403, malformed payload, connection refused) are not retried.
-- **Class-specific markers.** Each failure class maps to a short neutral marker the LLM can relay in the user's language: "rate limited", "search backend error" (5xx), "search timed out", "search backend unreachable" (connection), "search backend auth or config error" (401/403), "invalid search backend response" (malformed), with a generic "unavailable" fallback. Config problems surface distinctly too: an unknown/unsupported `provider` value or a hosted provider without a key is a "provider not configured" error, and a non-allowlisted endpoint host is a "host not permitted" error. No internal endpoint detail is ever echoed into chat (the logs carry the sanitized endpoint; a Tavily key is never logged).
-- **Zero hits are normal.** A 200 with no hits is a legitimate "no results" outcome, distinct from an unavailable backend.
-- **Bounded reconsideration is provider-neutral.** When a model answer claims it could not check or access something and *no tool was attempted that turn*, FamClaw runs one re-prompt that points at the tools actually offered this turn — it no longer forces a public web search for an arbitrary request; the model may still choose `web_search` when it is offered. After any recorded execution outcome (success, error, uncertain mutation, skipped, pending, or denied) the outcome is preserved and no automatic second pipeline run occurs; external MCP tools are treated opaquely, with no name allowlists or domain semantics in core. Read-only hints and tool results never certify truth or authority.
-- **A real startup probe, not just a reachability ping.** At boot, FamClaw issues an actual `format=json` search request (a recognizable marker query, greppable in your SearXNG logs) and verifies the response is a usable JSON payload with a `results` field — not merely any HTTP status. Failures log a `WARNING` with an actionable, class-specific message: a 200 that is not JSON means the endpoint answers but JSON is disabled ("is `format=json` enabled on SearXNG?"), 401/403 is auth/config, 429 means upstream engine bot-blocking (see the SearXNG caveat under Options), 5xx is a provider server error, and a timeout says "slow, not necessarily down" — distinct from a connection failure. The probe is best-effort and never blocks startup; a hosted provider has no local endpoint to probe, so it is skipped with a note.
+Full provider trade-offs, host-gate details, and failure semantics: [docs/WEB_SEARCH.md](docs/WEB_SEARCH.md).
 
 ---
 
@@ -437,7 +426,7 @@ When `enabled` is not set (or `false`), a voice message is **not** silently drop
 
 ## Status
 
-**v0.17.1** — current release.
+**v0.18.1** — current release.
 
 ### What works
 
@@ -448,10 +437,13 @@ When `enabled` is not set (or `false`), a voice message is **not** silently drop
 | **Multi-backend LLM** | OpenAI-compatible: Ollama, llama.cpp, Groq, OpenAI, OpenRouter |
 | **Smart tool selection** | Token-budget-aware filtering, role+skill scoping |
 | **Context compression** | Tiered truncation keeping system prompt + pinned messages |
-| **Tool-result spillover cache** | Large tool results (>head budget, ~8.5 KB at 128k ctx — 2% of the context window, floored at 512 B and capped at 64 KB) spill to a per-user file cache with TTL + LRU eviction; smaller results stay inline. `builtin__tool_result_more` reads the tail | **Agent dispatch** | `spawn_agent` builtin tool — parent LLM delegates to a different profile (default-deny MCP tools, per-call timeout, scheduled with concurrency cap) |
+| **Tool-result spillover cache** | Large tool results (>head budget, ~8.5 KB at 128k ctx — 2% of the context window, floored at 512 B and capped at 64 KB) spill to a per-user file cache with TTL + LRU eviction; smaller results stay inline. `builtin__tool_result_more` reads the tail |
+| **Agent dispatch** | `spawn_agent` builtin tool — parent LLM delegates to a different profile (default-deny MCP tools, per-call timeout, scheduled with concurrency cap; optional `llm.subagent_profile` routes profile-less calls to a dedicated endpoint) |
+| **Tool-loop breaker** | Per-turn guard against failed tool-call loops: one corrective hint after 2 execution failures, tool refused for the rest of the turn after 3 failures or a repeating failure cycle. Fixed-text hints only — raw error strings never reach the model this way |
 | **Web fetch** | `web_fetch` builtin tool (off by default) — fetch a URL and return extracted text (HTML→text, plain/JSON passthrough, PDF text layer), role-gated + OPA `tool_policy` + per-host allowlist + size/timeout caps. Optional headless-browser fallback for JS-heavy sites **and on 403/429 bot-block** (`fallback_to_browser`, off by default; requires `tools.browser.enabled` AND a reachable browser pool; the host allowlist is re-checked on the final URL) |
 | **Web search** | `web_search` builtin tool (off by default) — query a search provider: SearXNG (default; requires `tools.web_fetch.enabled=true` and reuses its `url_allowlist` as the host gate) or hosted Tavily (`provider: tavily` + `FAMCLAW_WEB_SEARCH_API_KEY` env var; query text goes to the vendor); 30s timeout; bounded retry (3 attempts, Retry-After aware); class-specific honest error markers + a real `format=json` startup probe |
 | **Voice transcription** | `transcription` builtin (off by default) — transcribes Telegram/Discord voice notes via a local `/v1/audio/transcriptions` service; default 25 MB cap, 30s timeout. See [docs/GATEWAYS.md](./docs/GATEWAYS.md) |
+| **File delivery** | `send_file` builtin tool works on Discord and Telegram (group, group chat, or DM) — delivers files from the conversation sandbox (optionally also from read-only outbox directories set via `filesend.extra_read_dirs`, `send_file`-only), 25 MiB cap, audit-logged, OPA `tool_policy` role-gated. See [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md) |
 | **Skill adapters** | FamClaw (SKILL.md), OpenClaw (SOUL.md), Claude Code (.md) |
 | **Skill install** | From parent dashboard Skills tab; HoneyBadger-scanned at install time |
 | **llama.cpp sidecar** | Spawns llama-server, GGUF model catalog, TurboQuant support |
