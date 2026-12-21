@@ -36,10 +36,11 @@ test-scripts:
 opa-test:
 	opa test internal/policy/policies/family/ internal/policy/policies/data/ -v
 
-## behavioral: Run prompt behavioral probes against the local Ollama (opt-in, slow)
+## behavioral: Run prompt behavioral probes against the local Ollama (opt-in, slow).
+##   Optional: JSON_SUMMARY=<path> writes a machine-readable run summary (issue #517).
 behavioral:
 	OLLAMA_URL=$${OLLAMA_URL:-http://localhost:11434} CGO_ENABLED=0 \
-		go test -tags ollama_behavioral ./internal/prompt/... -count=1 -v -timeout 600s
+		go test -tags ollama_behavioral ./internal/prompt/... -count=1 -v -timeout 600s $(if $(JSON_SUMMARY),-json-summary $(JSON_SUMMARY),)
 
 ## cross: Build for all supported platforms
 cross: cross-rpi3 cross-rpi4 cross-android cross-mac-intel cross-mac-arm cross-linux64
