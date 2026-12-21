@@ -37,6 +37,7 @@ func newSendFileAgent(t *testing.T, sender gateway.FileSender, msgCtx gateway.Ms
 	}
 	a := &Agent{
 		user:                 &config.UserConfig{Name: "dep", DisplayName: "Dep", Role: "parent"},
+		cfg:                  &config.Config{},
 		msgContext:           msgCtx,
 		effectiveSandboxRoot: root,
 		fileSenderRegistry:   map[string]gateway.FileSender{"discord": sender},
@@ -126,6 +127,30 @@ func TestBuiltinSendFileDispatch(t *testing.T) {
 				t.Errorf("file data = %q, want fixture bytes", sender.file.Data)
 			}
 		})
+	}
+}
+
+// TestBuiltinSendFileExtraReadDirs pins the dispatch glue: the agent must
+// pass filesend.extra_read_dirs from config through to filesend.Handle, so
+// an absolute path inside a configured read-only outbox is delivered.
+func TestBuiltinSendFileExtraReadDirs(t *testing.T) {
+	outbox := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outbox, "gen.png"), []byte("image-bytes"), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	sender := &capturingFileSender{}
+	a, _ := newSendFileAgent(t, sender, gateway.MsgContext{Gateway: "discord", ExternalID: "user-9"})
+	a.cfg.FileSend = config.FileSendConfig{ExtraReadDirs: []string{outbox}}
+	handler := a.makeBuiltinHandler()
+	out, err := handler(context.Background(), "builtin__send_file", map[string]any{"path": filepath.Join(outbox, "gen.png")})
+	if err != nil {
+		t.Fatalf("handler = %q, want delivery, err = %v", out, err)
+	}
+	if !strings.Contains(out, "gen.png") {
+		t.Errorf("confirmation = %q, want to mention gen.png", out)
+	}
+	if sender.file.Name != "gen.png" || string(sender.file.Data) != "image-bytes" {
+		t.Errorf("delivered = %q/%q, want gen.png/image-bytes", sender.file.Name, sender.file.Data)
 	}
 }
 

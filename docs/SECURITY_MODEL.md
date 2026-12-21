@@ -317,6 +317,8 @@ Policy-level containment constrains *which adb commands the server will execute*
 
 The built-in file tools (`file_read`, `file_write`, `file_stat`, `file_list`) are confined to the sandbox root via path resolution in the agent layer. Any attempt to access a path outside the sandbox root results in an error.
 
+**Outbound send exception.** `send_file` may additionally deliver regular files from read-only outbox directories configured via `filesend.extra_read_dirs` (e.g. a directory where local MCP tools drop generated images). This exception applies to `send_file` only — the `file_*` tools stay strictly sandbox-confined. Each configured root is a confinement boundary: only absolute paths inside a root are accepted (relative paths still resolve against the sandbox), symlinks are resolved before the containment check so links pointing out of a root are rejected, and delivered files are capped at 25 MiB. With `extra_read_dirs` unset (the default), `send_file` behavior is unchanged.
+
 **Per-conversation isolation.** Each DM and each channel/group is confined to its own subdirectory under the sandbox root (`conversations/<gateway>/<identity>`), so one conversation cannot read another conversation's files. The conversation identity (gateway, external ID, group ID) is allowlisted via a strict `[A-Za-z0-9._-]` character set and containment is asserted before any file operation. Family facts and user memories remain global — partitioning only affects the `file_*` tools.
 
 > **Containment is Go-level only.** Landlock applies solely to MCP stdio-server subprocesses launched through the `-sandbox-launcher`; the `file_*` handlers run in the main process and are guarded only by `confinePath` path validation. A crafted gateway ID or group ID cannot traverse out of its subtree because the identity is sanitized before any path is constructed.
@@ -327,6 +329,7 @@ The built-in file tools (`file_read`, `file_write`, `file_stat`, `file_list`) ar
 - `tools.sandbox_scope`: How file-tool access is partitioned. `conversation` (default) gives each DM and each channel/group its own subdirectory (`conversations/<gateway>/<identity>`); `global` uses a single shared directory. Legacy per-user/per-group subdirectories are migrated to `conversations/_legacy/` on first boot.
 - `tools.sandbox.enabled`: Boolean flag to enable/disable the sandbox launcher for stdio MCP servers. Defaults to `true` (secure-by-default).
 - `tools.sandbox.allow_unconfined`: If set to `true`, the sandbox launcher will skip applying restrictions when kernel support is missing (not recommended). Defaults to `false`.
+- `filesend.extra_read_dirs`: Optional list of absolute, read-only directory paths that `send_file` alone may deliver regular files from (in addition to the conversation sandbox). Each entry must be a non-empty absolute path; entries are validated at startup. Unset by default.
 
 ### Environment variable handling
 

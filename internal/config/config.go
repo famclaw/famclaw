@@ -31,6 +31,7 @@ type Config struct {
 	Storage   StorageConfig   `yaml:"storage"`
 	SecCheck  SecCheckConfig  `yaml:"seccheck"` // deprecated — use honeybadger instead
 	Tools     ToolsConfig     `yaml:"tools,omitempty"`
+	FileSend  FileSendConfig  `yaml:"filesend,omitempty"`
 
 	// webFetchPolicyOwner is the one shared WebFetchPolicyOwner for this
 	// Config instance (#423 plan §B ownership model: one owner per config,
@@ -82,6 +83,7 @@ type configYAML struct {
 	Storage   StorageConfig   `yaml:"storage"`
 	SecCheck  SecCheckConfig  `yaml:"seccheck"`
 	Tools     ToolsConfig     `yaml:"tools,omitempty"`
+	FileSend  FileSendConfig  `yaml:"filesend,omitempty"`
 }
 
 // MarshalYAML avoids reflecting over Config's synchronization state. Callers
@@ -91,6 +93,7 @@ func (c *Config) MarshalYAML() (any, error) {
 		Server: c.Server, LLM: c.LLM, Inference: c.Inference, Users: c.Users,
 		Gateways: c.Gateways, Policies: c.Policies, Approval: c.Approval,
 		Skills: c.Skills, Storage: c.Storage, SecCheck: c.SecCheck, Tools: c.Tools,
+		FileSend: c.FileSend,
 	}, nil
 }
 
@@ -1139,6 +1142,17 @@ func (c *Config) Validate() error {
 	default:
 		return fmt.Errorf("tools.sandbox_scope must be one of \"global\" or \"conversation\" (got %q)", c.Tools.SandboxScope)
 	}
+	// Validate filesend.extra_read_dirs: every configured entry must be a
+	// non-empty absolute path. Fail fast at startup rather than silently
+	// ignoring a misconfigured outbox directory at send_file time.
+	for i, dir := range c.FileSend.ExtraReadDirs {
+		if strings.TrimSpace(dir) == "" {
+			return fmt.Errorf("filesend.extra_read_dirs[%d]: must be a non-empty absolute path (got %q)", i, dir)
+		}
+		if !filepath.IsAbs(dir) {
+			return fmt.Errorf("filesend.extra_read_dirs[%d]: %q must be an absolute path", i, dir)
+		}
+	}
 	return nil
 }
 
@@ -1294,6 +1308,20 @@ func (c *Config) LLMEndpointForProfile(profileName string) LLMEndpoint {
 		log.Printf("[config] warning: LLM endpoint is empty for profile %q — check llm.base_url in config", profileName)
 	}
 	return ep
+}
+
+// FileSendConfig controls the built-in send_file tool (builtin__send_file).
+//
+// ExtraReadDirs are read-only directories (e.g. an outbox where local MCP
+// tools drop generated images) that send_file may deliver regular files
+// from, in addition to the per-conversation sandbox. They are consulted
+// ONLY by send_file — file_read/file_write/file_stat/file_list stay
+// confined to the sandbox. Empty (the default) preserves the sandbox-only
+// behavior. Each entry must be a non-empty absolute path; each configured
+// root is treated as a confinement boundary (symlink-resolved, escapes
+// rejected, files capped at filesend.MaxFileBytes).
+type FileSendConfig struct {
+	ExtraReadDirs []string `yaml:"extra_read_dirs,omitempty"`
 }
 
 // FileReadConfig controls the built-in file_read tool.

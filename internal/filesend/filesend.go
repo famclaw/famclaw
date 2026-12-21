@@ -6,9 +6,10 @@
 // (e.g. via file_write) could never reach the user.
 //
 // Safety model: what may be read is bounded by the per-conversation sandbox
-// (the same confinePath guarantee as file_read), and where it goes is the
-// requester's own channel or DM (no cross-user targeting). Which roles may
-// call the tool is decided by OPA tool_policy.
+// (the same confinePath guarantee as file_read), optionally extended by
+// read-only outbox directories (filesend.extra_read_dirs — send_file only),
+// and where it goes is the requester's own channel or DM (no cross-user
+// targeting). Which roles may call the tool is decided by OPA tool_policy.
 package filesend
 
 import (
@@ -88,7 +89,12 @@ var ErrNoFileSenderForGateway = errors.New("file delivery is not available on th
 // the message context's gateway, or "unknown" when the context carries none —
 // in which case delivery fails before any audit). sandboxRoot is the
 // conversation sandbox root ("" disables the sandbox — the call fails).
-func Handle(ctx context.Context, db DB, fileSenders map[string]gateway.FileSender, actor, auditGateway, deliveryGateway string, dest gateway.OutboundDestination, sandboxRoot, path, caption string) (string, error) {
+// extraReadDirs lists additional read-only roots (config filesend.extra_read_dirs)
+// that send_file alone may deliver from: an absolute path that the sandbox
+// confinement rejects is retried against each configured root. They are
+// consulted only here — file_read/file_write/file_stat/file_list stay
+// sandbox-confined. Empty or unset preserves sandbox-only behavior.
+func Handle(ctx context.Context, db DB, fileSenders map[string]gateway.FileSender, actor, auditGateway, deliveryGateway string, dest gateway.OutboundDestination, sandboxRoot string, extraReadDirs []string, path, caption string) (string, error) {
 	if strings.TrimSpace(path) == "" {
 		return "", errors.New("send_file requires a 'path' argument")
 	}
@@ -97,7 +103,18 @@ func Handle(ctx context.Context, db DB, fileSenders map[string]gateway.FileSende
 	}
 	absPath, err := ConfinePath(sandboxRoot, path)
 	if err != nil {
-		return "", fmt.Errorf("resolving send_file path: %w", err)
+		// Fail-closed fallback: only an absolute path may be retried against
+		// the configured extra read-only roots; relative paths stay
+		// sandbox-joined (a relative path never addresses an extra root).
+		if len(extraReadDirs) > 0 && filepath.IsAbs(path) {
+			if altPath, altErr := confineExtraReadDir(extraReadDirs, path); altErr == nil {
+				absPath = altPath
+				err = nil
+			}
+		}
+		if err != nil {
+			return "", fmt.Errorf("resolving send_file path: %w", err)
+		}
 	}
 	fi, err := os.Stat(absPath)
 	if err != nil {
@@ -197,4 +214,20 @@ func ConfinePath(sandboxRoot, path string) (string, error) {
 		return "", fmt.Errorf("path %q escapes sandbox root %q", path, root)
 	}
 	return absPath, nil
+}
+
+// confineExtraReadDir resolves an absolute path against each configured
+// extra read-only root (filesend.extra_read_dirs) and returns the first
+// absolute, symlink-resolved target contained in one of them. It reuses
+// ConfinePath per root, so a ".." escape, a symlink pointing out of the
+// root, or a missing file is rejected there exactly as for the sandbox.
+// The size and regular-file checks in Handle apply to the result unchanged.
+func confineExtraReadDir(extraReadDirs []string, path string) (string, error) {
+	for _, root := range extraReadDirs {
+		absPath, err := ConfinePath(root, path)
+		if err == nil {
+			return absPath, nil
+		}
+	}
+	return "", fmt.Errorf("path %q is not inside any configured extra read dir", path)
 }

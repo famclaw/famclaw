@@ -1025,7 +1025,7 @@ func (a *Agent) makeBuiltinHandler() func(ctx context.Context, name string, args
 			return filesend.Handle(ctx, auditDB, fileSenders, a.user.Name, a.gatewayForSave(), a.msgContext.Gateway, gateway.OutboundDestination{
 				ExternalID: a.msgContext.ExternalID,
 				GroupID:    a.msgContext.GroupID,
-			}, a.effectiveSandboxRoot, path, caption)
+			}, a.effectiveSandboxRoot, a.cfg.FileSend.ExtraReadDirs, path, caption)
 		case "builtin__mcp_list":
 			deps := admin.Deps{DB: a.db, Cfg: a.cfg, Actor: a.user.Name, Gateway: a.auditGateway, MCP: a.pool, ConfigPath: a.configPath, Scanner: a.scanner}
 			return admin.HandleMCPList(ctx, deps, args)
