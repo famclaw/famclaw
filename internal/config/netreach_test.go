@@ -21,10 +21,15 @@ func TestIsLoopbackHost(t *testing.T) {
 	}{
 		{host: "127.0.0.1", want: true},
 		{host: "::1", want: true},
+		{host: "localhost", want: true},
+		{host: "127.0.1.1", want: true},
+		{host: "127.255.255.254", want: true},
 		{host: "0.0.0.0", want: false},
 		{host: "::", want: false},
 		{host: "203.0.113.42", want: false},
+		{host: "169.254.10.5", want: false},
 		{host: "", want: false},
+		{host: "not-an-ip", want: false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.host, func(t *testing.T) {

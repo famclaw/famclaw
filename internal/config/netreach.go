@@ -2,13 +2,18 @@ package config
 
 import "net"
 
-// IsLoopbackHost reports whether host binds only the local machine
-// (127.0.0.1 / ::1), i.e. no other device on the network can reach the
-// server through it. Counterpart to IsWildcardHost; shared by the boot
-// start-guide (cmd/famclaw) so loopback-only installs are never told to
-// open a LAN URL that cannot work.
+// IsLoopbackHost reports whether host binds only the local machine —
+// "localhost" or any address in 127.0.0.0/8 or ::1 (net.IP.IsLoopback) —
+// i.e. no other device on the network can reach the server through it.
+// Counterpart to IsWildcardHost; shared by the boot start-guide
+// (cmd/famclaw) so loopback-only installs are never told to open a LAN
+// URL that cannot work.
 func IsLoopbackHost(host string) bool {
-	return host == "127.0.0.1" || host == "::1"
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // LANIPv4s filters addrs — the []net.Addr shape net.InterfaceAddrs
