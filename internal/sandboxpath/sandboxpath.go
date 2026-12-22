@@ -9,9 +9,9 @@
 // "global" scope, the base root is used directly.
 //
 // This package is the single source of truth for that layout: internal/agent
-// confines file_* tools to it, and internal/gateway/discord writes inbound
-// file attachments into it (Telegram inlines photos/audio as base64 and never
-// writes attachment files to disk). Both sides must agree, or a "Saved
+// confines file_* tools to it, and the gateway bots that persist inbound file
+// attachments (internal/gateway/discord, internal/gateway/telegram) write
+// them into it via WriteAttachment. Both sides must agree, or a "Saved
 // attachment: X" note would point the model at a path its own file_* tools
 // cannot see.
 package sandboxpath
