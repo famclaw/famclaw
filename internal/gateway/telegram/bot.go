@@ -126,7 +126,7 @@ func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg
 					log.Printf("[telegram] failed to get file info: %v", err)
 				} else if fileInfo != nil {
 					// Download the actual file data
-					origData, err := b.downloadFile(ctx, fileInfo.FilePath)
+					origData, err := b.downloadFile(ctx, fileInfo.FilePath, 0)
 					if err != nil {
 						log.Printf("[telegram] failed to download file: %v", err)
 					} else {
@@ -166,7 +166,7 @@ func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg
 				if err != nil {
 					log.Printf("[telegram] failed to get voice file info: %v", err)
 				} else if fileInfo != nil {
-					voiceData, err := b.downloadFile(ctx, fileInfo.FilePath)
+					voiceData, err := b.downloadFile(ctx, fileInfo.FilePath, 0)
 					if err != nil {
 						log.Printf("[telegram] failed to download voice: %v", err)
 					} else {
@@ -183,7 +183,7 @@ func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg
 				if err != nil {
 					log.Printf("[telegram] failed to get audio file info: %v", err)
 				} else if fileInfo != nil {
-					audioData, err = b.downloadFile(ctx, fileInfo.FilePath)
+					audioData, err = b.downloadFile(ctx, fileInfo.FilePath, 0)
 					if err != nil {
 						log.Printf("[telegram] failed to download audio: %v", err)
 					} else {
@@ -410,7 +410,7 @@ func (b *Bot) ingestDocument(ctx context.Context, msgCtx gateway.MsgContext, doc
 		log.Printf("[telegram] document %q: %d bytes exceeds %d cap, skipping", name, fileInfo.FileSize, maxDocumentBytes)
 		return ""
 	}
-	data, err := b.downloadFile(ctx, fileInfo.FilePath)
+	data, err := b.downloadFile(ctx, fileInfo.FilePath, maxDocumentBytes)
 	if err != nil {
 		log.Printf("[telegram] failed to download document %q: %v", name, err)
 		return ""
@@ -746,8 +746,11 @@ func (b *Bot) getFile(ctx context.Context, fileID string) (*tgFile, error) {
 	return result.Result, nil
 }
 
-// downloadFile downloads a file from the Telegram Bot API.
-func (b *Bot) downloadFile(ctx context.Context, filePath string) ([]byte, error) {
+// downloadFile downloads a file from the Telegram Bot API. When maxSize > 0
+// the response is streamed through an io.LimitReader capped at maxSize+1
+// bytes, so an oversized (or size-underreported) payload aborts early
+// instead of being fully buffered; maxSize <= 0 means unlimited.
+func (b *Bot) downloadFile(ctx context.Context, filePath string, maxSize int64) ([]byte, error) {
 	u := fmt.Sprintf("%s/file/bot%s/%s", b.endpoint, b.token, filePath)
 	req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
 	if err != nil {
@@ -766,7 +769,18 @@ func (b *Bot) downloadFile(ctx context.Context, filePath string) ([]byte, error)
 		return nil, fmt.Errorf("telegram downloadFile error %d: %s", resp.StatusCode, string(body))
 	}
 
-	return io.ReadAll(resp.Body)
+	var reader io.Reader = resp.Body
+	if maxSize > 0 {
+		reader = io.LimitReader(resp.Body, maxSize+1)
+	}
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		return nil, fmt.Errorf("reading downloadFile body: %w", err)
+	}
+	if maxSize > 0 && int64(len(data)) > maxSize {
+		return nil, fmt.Errorf("file size exceeds %d byte limit", maxSize)
+	}
+	return data, nil
 }
 
 // tgFile represents a file ready for download from Telegram.

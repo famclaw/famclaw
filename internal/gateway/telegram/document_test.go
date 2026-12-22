@@ -256,3 +256,51 @@ func TestDocumentFileNameOrFallback(t *testing.T) {
 		})
 	}
 }
+
+// TestDownloadFileEnforcesMaxSize verifies the streaming size bound: with
+// maxSize > 0 the response is capped (oversized bodies abort with an error
+// instead of being fully buffered), and maxSize <= 0 keeps unlimited reads.
+func TestDownloadFileEnforcesMaxSize(t *testing.T) {
+	tests := []struct {
+		name       string
+		bodySize   int
+		maxSize    int64
+		wantErr    bool
+		wantErrSub string
+		wantLen    int
+	}{
+		{name: "body within cap", bodySize: 100, maxSize: 100, wantLen: 100},
+		{name: "body over cap aborts early", bodySize: 200, maxSize: 100, wantErr: true, wantErrSub: "exceeds"},
+		{name: "unlimited when maxSize is zero", bodySize: 200, maxSize: 0, wantLen: 200},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body := make([]byte, tt.bodySize)
+			for i := range body {
+				body[i] = 'x'
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Write(body)
+			}))
+			defer srv.Close()
+
+			bot := NewWithEndpoint("tok", srv.URL)
+			data, err := bot.downloadFile(context.Background(), "documents/f.md", tt.maxSize)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("downloadFile() error = nil, want error mentioning %q", tt.wantErrSub)
+				}
+				if !strings.Contains(err.Error(), tt.wantErrSub) {
+					t.Errorf("downloadFile() error = %v, want it to mention %q", err, tt.wantErrSub)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("downloadFile() unexpected error: %v", err)
+			}
+			if len(data) != tt.wantLen {
+				t.Errorf("downloadFile() len = %d, want %d", len(data), tt.wantLen)
+			}
+		})
+	}
+}
