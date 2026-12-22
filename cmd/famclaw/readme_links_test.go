@@ -37,7 +37,9 @@ func stripFencedBlocks(content string) string {
 }
 
 // relativeLinkTargets extracts relative file targets from markdown links in
-// content, skipping fenced code blocks and non-file schemes.
+// content, skipping fenced code blocks and non-file schemes. In-page fragments
+// and query strings are stripped before the existence check, so anchor links
+// like docs/AGENT_SETUP.md#section resolve against the file, not the fragment.
 func relativeLinkTargets(content string) []string {
 	stripped := stripFencedBlocks(content)
 	var targets []string
@@ -47,16 +49,82 @@ func relativeLinkTargets(content string) []string {
 		if target == "" || seen[target] {
 			continue
 		}
-		if strings.HasPrefix(target, "#") ||
-			strings.HasPrefix(target, "http://") ||
+		if strings.HasPrefix(target, "http://") ||
 			strings.HasPrefix(target, "https://") ||
 			strings.HasPrefix(target, "mailto:") {
 			continue
 		}
-		seen[target] = true
-		targets = append(targets, target)
+		path := target
+		if i := strings.IndexAny(path, "#?"); i >= 0 {
+			path = path[:i]
+		}
+		if path == "" {
+			continue // pure in-page anchor or query-only link
+		}
+		if seen[path] {
+			continue
+		}
+		seen[path] = true
+		targets = append(targets, path)
 	}
 	return targets
+}
+
+// TestRelativeLinkTargetsSkipsNonFileAndStripsAnchors covers the scanner's
+// target-classification rules: absolute schemes and pure anchors are skipped,
+// while fragments and query strings on relative file links are stripped so the
+// file part is what gets existence-checked.
+func TestRelativeLinkTargetsSkipsNonFileAndStripsAnchors(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		want    []string
+	}{
+		{
+			name:    "fragment stripped from file link",
+			content: "[setup](docs/AGENT_SETUP.md#configuration-hot-reload)",
+			want:    []string{"docs/AGENT_SETUP.md"},
+		},
+		{
+			name:    "query stripped from file link",
+			content: "[doc](docs/FAQ.md?raw=1)",
+			want:    []string{"docs/FAQ.md"},
+		},
+		{
+			name:    "pure anchor skipped",
+			content: "[top](#how-it-works)",
+			want:    nil,
+		},
+		{
+			name:    "absolute schemes skipped",
+			content: "[gh](https://github.com/x) [mail](mailto:a@b) ",
+			want:    nil,
+		},
+		{
+			name:    "duplicate file targets deduplicated",
+			content: "[a](docs/x.md#one) [b](docs/x.md#two)",
+			want:    []string{"docs/x.md"},
+		},
+		{
+			name:    "links inside fenced blocks ignored",
+			content: "```\n[setup](./docs/AGENT_SETUP.md)\n```\n[real](LICENSE)",
+			want:    []string{"LICENSE"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := relativeLinkTargets(tc.content)
+			if len(got) != len(tc.want) {
+				t.Fatalf("relativeLinkTargets() = %v, want %v", got, tc.want)
+			}
+			for i := range got {
+				if got[i] != tc.want[i] {
+					t.Fatalf("relativeLinkTargets() = %v, want %v", got, tc.want)
+				}
+			}
+		})
+	}
 }
 
 // TestReadmeRelativeLinksResolve guards against stale documentation links in
