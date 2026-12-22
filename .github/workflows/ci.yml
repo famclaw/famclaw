@@ -373,7 +373,7 @@ jobs:
               cat /tmp/famclaw-smoke.log
               exit 1
             fi
-            if curl -sf http://localhost:8080/api/health > /dev/null 2>&1; then
+            if curl -sf --max-time 2 http://localhost:8080/api/health > /dev/null 2>&1; then
               ready=1
               break
             fi

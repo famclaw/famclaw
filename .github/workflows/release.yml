@@ -246,7 +246,7 @@ jobs:
               cat /tmp/famclaw-server.log
               exit 1
             fi
-            if curl -sf "http://localhost:${SERVER_PORT}/api/health" >/dev/null 2>&1; then
+            if curl -sf --max-time 2 "http://localhost:${SERVER_PORT}/api/health" >/dev/null 2>&1; then
               ready=1
               break
             fi
@@ -255,6 +255,7 @@ jobs:
           if [ "${ready}" -ne 1 ]; then
             echo "FAIL: server not healthy on port ${SERVER_PORT} after 30s:"
             cat /tmp/famclaw-server.log
+            kill "${SERVER_PID}" 2>/dev/null || true
             exit 1
           fi
           echo "Server healthy on port ${SERVER_PORT} (pid ${SERVER_PID})"
