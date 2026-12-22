@@ -34,7 +34,7 @@ sudo journalctl -u famclaw | grep "unknown account"
 
 ### Photos and image attachments
 
-Photos sent on Telegram are forwarded to the AI as image attachments, even when the photo has no caption. Large images are downscaled (to fit 1280×720, aspect ratio preserved) before being sent, so oversized photos are still usable. To have the AI see and describe the image, set `llm.vision_profile` to a vision-capable model (see [ADVANCED_LLM.md](./ADVANCED_LLM.md)).
+Photos sent on Telegram are forwarded to the AI as image attachments, even when the photo has no caption. Large images are downscaled (to fit 1280×720, aspect ratio preserved) before being sent, so oversized photos are still usable; images above 64 megapixels are not forwarded. To have the AI see and describe the image, set `llm.vision_profile` to a vision-capable model (see [ADVANCED_LLM.md](./ADVANCED_LLM.md)).
 
 ### Voice messages
 
@@ -73,7 +73,7 @@ gateways:
 
 Same as Telegram — each family member sends a message in the Discord server. The bot logs unknown accounts. Link them in the web dashboard.
 
-**Photos and image attachments.** Images sent on Discord are forwarded to the AI as image attachments and downscaled the same way as Telegram (fit 1280×720, aspect ratio preserved), so oversized photos are still usable. To have the AI see and describe the image, set `llm.vision_profile` to a vision-capable model (see [ADVANCED_LLM.md](./ADVANCED_LLM.md)).
+**Photos and image attachments.** Images sent on Discord are forwarded to the AI as image attachments and downscaled the same way as Telegram (fit 1280×720, aspect ratio preserved), so oversized photos are still usable; images above 64 megapixels are not forwarded. To have the AI see and describe the image, set `llm.vision_profile` to a vision-capable model (see [ADVANCED_LLM.md](./ADVANCED_LLM.md)).
 
 **File attachments.** Discord message attachments are persisted to the agent sandbox (path-traversal-safe, extension/MIME-consistent, size-capped) so the agent can inspect images and files you upload. See `docs/SECURITY_MODEL.md` for sandbox confinement details.
 

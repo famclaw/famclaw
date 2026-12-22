@@ -111,6 +111,14 @@ func TestResizeImage(t *testing.T) {
 			wantMIME: "image/jpeg", wantFormat: "jpeg", wantW: 640, wantH: 320,
 		},
 		{
+			// 20MP: above the old 16.7MP budget, within the 64MP budget —
+			// high-resolution phone photos must be downscaled, not rejected.
+			name:  "high-res photo within budget is downscaled",
+			input: createTestImage(5000, 4000),
+			maxW:  1280, maxH: 720,
+			wantMIME: "image/jpeg", wantFormat: "jpeg", wantW: 900, wantH: 720,
+		},
+		{
 			name:  "PNG keeps PNG format and transparency",
 			input: createTestPNGImage(2000, 1000),
 			maxW:  1280, maxH: 720,
@@ -187,13 +195,12 @@ func headerOnlyPNG(width, height int) []byte {
 }
 
 func TestResizeImageRejectsPixelBomb(t *testing.T) {
-	// A 10000×10000 image would be a ~400MB RGBA buffer if decoded; the
-	// pixel-budget guard must reject it from the header before any pixel
-	// data is materialized.
+	// A 10000×10000 image (100MP) would be a ~400MB RGBA buffer if decoded;
+	// the pixel-budget guard must reject it from the header before any pixel
+	// data is materialized, with a sentinel error callers can match.
 	bomb := headerOnlyPNG(10000, 10000)
 	out, mime, err := ResizeImage(bomb, MaxImageWidth, MaxImageHeight)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "pixel budget")
+	require.ErrorIs(t, err, ErrPixelBudgetExceeded)
 	assert.Nil(t, out)
 	assert.Empty(t, mime)
 }

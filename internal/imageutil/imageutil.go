@@ -3,6 +3,7 @@ package imageutil
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"image"
 	"image/jpeg"
@@ -30,14 +31,25 @@ const (
 // maxImagePixels bounds the decoded pixel count of an inbound image so a
 // small crafted file (e.g. a PNG that decompresses to enormous RGBA
 // dimensions) cannot drive a multi-gigabyte allocation during decode.
-// 4096×4096 ≈ 16.7MP keeps the worst-case decode buffer around 67MB and
-// covers every common phone-photo resolution.
-const maxImagePixels = 4096 * 4096
+// 64MP keeps the worst-case decode buffer around 268MB while covering
+// 48MP/50MP phone sensors (incl. high-resolution modes) with headroom.
+// Sensors above the budget (e.g. 108MP/200MP pro modes) are rejected
+// explicitly via ErrPixelBudgetExceeded rather than passed through at
+// full resolution.
+const maxImagePixels = 64 * 1024 * 1024
+
+// ErrPixelBudgetExceeded reports an inbound image whose decoded dimensions
+// exceed the pixel budget. Callers must skip the image instead of falling
+// back to the original bytes: decoding it would risk the memory budget and
+// forwarding it would exceed the byte cap and the LLM's vision limits.
+var ErrPixelBudgetExceeded = errors.New("image exceeds pixel budget")
 
 // ResizeImage scales an image down to fit within maxWidth×maxHeight while
 // preserving aspect ratio, re-encoding it in the same format: JPEG at quality
 // 85, PNG with transparency preserved. Formats that cannot be re-encoded
-// (GIF, WebP) and undecodable data pass through unchanged.
+// (GIF, WebP) and undecodable data pass through unchanged. Images whose
+// decoded dimensions exceed the pixel budget fail with
+// ErrPixelBudgetExceeded so callers can skip them explicitly.
 //
 // It returns the output bytes and their MIME type. When the input passes
 // through unchanged, the MIME type is "" so callers can keep their own.
@@ -51,8 +63,8 @@ func ResizeImage(imageData []byte, maxWidth, maxHeight int) ([]byte, string, err
 		return imageData, "", nil
 	}
 	if pixels := uint64(cfg.Width) * uint64(cfg.Height); pixels > maxImagePixels {
-		return nil, "", fmt.Errorf("image too large: %dx%d = %d pixels exceeds %d pixel budget",
-			cfg.Width, cfg.Height, pixels, maxImagePixels)
+		return nil, "", fmt.Errorf("%w: %dx%d = %d pixels exceeds %d pixel budget",
+			ErrPixelBudgetExceeded, cfg.Width, cfg.Height, pixels, maxImagePixels)
 	}
 
 	img, imgFormat, err := image.Decode(bytes.NewReader(imageData))

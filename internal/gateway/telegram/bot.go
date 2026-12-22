@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -132,21 +133,31 @@ func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg
 						// LLM's vision limits and the byte cap (same flow as
 						// the Discord gateway).
 						resizedData, mime, err := imageutil.ResizeImage(origData, imageutil.MaxImageWidth, imageutil.MaxImageHeight)
-						if err != nil {
+						skipPhoto := false
+						if errors.Is(err, imageutil.ErrPixelBudgetExceeded) {
+							// Skip explicitly rather than forwarding the
+							// full-resolution original: decoding would risk
+							// the memory budget, and forwarding would exceed
+							// the byte cap and the LLM's vision limits.
+							log.Printf("[telegram] image exceeds pixel budget, skipping: %v", err)
+							skipPhoto = true
+						} else if err != nil {
 							log.Printf("[telegram] failed to resize image: %v", err)
 							resizedData = origData
 						}
-						if mime == "" {
-							// Passed through unchanged (e.g. GIF/WebP):
-							// determine MIME type from the file extension.
-							if strings.HasSuffix(strings.ToLower(fileInfo.FilePath), ".png") {
-								mime = "image/png"
-							} else {
-								mime = "image/jpeg"
+						if !skipPhoto {
+							if mime == "" {
+								// Passed through unchanged (e.g. GIF/WebP):
+								// determine MIME type from the file extension.
+								if strings.HasSuffix(strings.ToLower(fileInfo.FilePath), ".png") {
+									mime = "image/png"
+								} else {
+									mime = "image/jpeg"
+								}
 							}
+							mimeType = mime
+							photoData = resizedData
 						}
-						mimeType = mime
-						photoData = resizedData
 					}
 					// Check the size after potential resize
 					if len(photoData) > imageutil.MaxImageBytes {

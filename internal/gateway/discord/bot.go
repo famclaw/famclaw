@@ -275,6 +275,14 @@ func (b *Bot) processAttachments(ctx context.Context, msgCtx gateway.MsgContext,
 				// image format (same flow as the Telegram gateway).
 				resizedData, mime, err := imageutil.ResizeImage(imageData, imageutil.MaxImageWidth, imageutil.MaxImageHeight)
 				if err != nil {
+					if errors.Is(err, imageutil.ErrPixelBudgetExceeded) {
+						// Skip explicitly rather than forwarding the
+						// full-resolution original: decoding would risk the
+						// memory budget, and forwarding would exceed the byte
+						// cap and the LLM's vision limits.
+						log.Printf("[discord] image exceeds pixel budget, skipping: %v", err)
+						continue
+					}
 					log.Printf("[discord] failed to resize image: %v", err)
 					resizedData = imageData
 				}
