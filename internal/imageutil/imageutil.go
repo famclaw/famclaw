@@ -27,6 +27,13 @@ const (
 	MaxImageHeight = 720
 )
 
+// maxImagePixels bounds the decoded pixel count of an inbound image so a
+// small crafted file (e.g. a PNG that decompresses to enormous RGBA
+// dimensions) cannot drive a multi-gigabyte allocation during decode.
+// 4096×4096 ≈ 16.7MP keeps the worst-case decode buffer around 67MB and
+// covers every common phone-photo resolution.
+const maxImagePixels = 4096 * 4096
+
 // ResizeImage scales an image down to fit within maxWidth×maxHeight while
 // preserving aspect ratio, re-encoding it in the same format: JPEG at quality
 // 85, PNG with transparency preserved. Formats that cannot be re-encoded
@@ -35,6 +42,19 @@ const (
 // It returns the output bytes and their MIME type. When the input passes
 // through unchanged, the MIME type is "" so callers can keep their own.
 func ResizeImage(imageData []byte, maxWidth, maxHeight int) ([]byte, string, error) {
+	// Probe the header first: DecodeConfig parses dimensions without
+	// allocating the decoded buffer, so an oversized image is rejected
+	// before any pixel data is materialized.
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(imageData))
+	if err != nil {
+		// Undecodable data: pass through unchanged so the caller can decide.
+		return imageData, "", nil
+	}
+	if pixels := uint64(cfg.Width) * uint64(cfg.Height); pixels > maxImagePixels {
+		return nil, "", fmt.Errorf("image too large: %dx%d = %d pixels exceeds %d pixel budget",
+			cfg.Width, cfg.Height, pixels, maxImagePixels)
+	}
+
 	img, imgFormat, err := image.Decode(bytes.NewReader(imageData))
 	if err != nil {
 		// Undecodable data: pass through unchanged so the caller can decide.

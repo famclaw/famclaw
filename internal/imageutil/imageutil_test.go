@@ -2,6 +2,8 @@ package imageutil
 
 import (
 	"bytes"
+	"encoding/binary"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/gif"
@@ -160,6 +162,40 @@ func TestResizeImageReducesBytes(t *testing.T) {
 	out, _, err := ResizeImage(large, MaxImageWidth, MaxImageHeight)
 	require.NoError(t, err)
 	assert.Less(t, len(out), len(large), "downscaled image must be smaller than the original")
+}
+
+// headerOnlyPNG returns a PNG carrying only a valid IHDR header (the given
+// dimensions) and IEND — no pixel data. image.DecodeConfig can parse it,
+// which lets tests exercise the pixel-budget guard without allocating a
+// huge image.
+func headerOnlyPNG(width, height int) []byte {
+	chunk := func(typ string, data []byte) []byte {
+		out := make([]byte, 12+len(data))
+		binary.BigEndian.PutUint32(out[0:4], uint32(len(data)))
+		copy(out[4:8], typ)
+		copy(out[8:8+len(data)], data)
+		binary.BigEndian.PutUint32(out[8+len(data):], crc32.ChecksumIEEE(append([]byte(typ), data...)))
+		return out
+	}
+	ihdr := make([]byte, 13)
+	binary.BigEndian.PutUint32(ihdr[0:4], uint32(width))
+	binary.BigEndian.PutUint32(ihdr[4:8], uint32(height))
+	ihdr[8] = 8 // bit depth
+	ihdr[9] = 2 // color type: RGB
+	out := append([]byte("\x89PNG\r\n\x1a\n"), chunk("IHDR", ihdr)...)
+	return append(out, chunk("IEND", nil)...)
+}
+
+func TestResizeImageRejectsPixelBomb(t *testing.T) {
+	// A 10000×10000 image would be a ~400MB RGBA buffer if decoded; the
+	// pixel-budget guard must reject it from the header before any pixel
+	// data is materialized.
+	bomb := headerOnlyPNG(10000, 10000)
+	out, mime, err := ResizeImage(bomb, MaxImageWidth, MaxImageHeight)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "pixel budget")
+	assert.Nil(t, out)
+	assert.Empty(t, mime)
 }
 
 func TestResizeImagePreservesPNGTransparency(t *testing.T) {

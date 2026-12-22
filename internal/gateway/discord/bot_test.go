@@ -487,6 +487,27 @@ func TestProcessImageSkipsOverDownloadCap(t *testing.T) {
 	assert.Empty(t, notes)
 }
 
+// TestDownloadImageStreamsOverCap verifies the download ceiling is enforced
+// while streaming: a server that pushes more than maxInboundImageBytes must
+// be rejected without buffering the whole body.
+func TestDownloadImageStreamsOverCap(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/jpeg")
+		chunk := make([]byte, 64*1024)
+		for written := 0; written <= maxInboundImageBytes; written += len(chunk) {
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+		}
+	}))
+	defer ts.Close()
+
+	data, err := downloadImage(context.Background(), ts.URL)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "exceeds")
+	assert.Empty(t, data)
+}
+
 // TestProcessImageGIFPassthrough verifies that a GIF attachment (a format
 // imageutil cannot re-encode) passes through unchanged with its declared
 // MIME type.

@@ -501,15 +501,16 @@ func downloadImage(ctx context.Context, url string) ([]byte, error) {
 		return nil, fmt.Errorf("downloaded file is not an image: %s", contentType)
 	}
 
-	// Read the image data
-	data, err := io.ReadAll(resp.Body)
+	// Read the image data, bounding the read at the ceiling+1 so a hostile
+	// or misbehaving server cannot stream an unbounded body into memory.
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxInboundImageBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("reading image data: %w", err)
 	}
 
 	// Validate image size against the download ceiling.
-	if len(data) > maxInboundImageBytes {
-		return nil, fmt.Errorf("image size %d exceeds %d byte limit", len(data), maxInboundImageBytes)
+	if int64(len(data)) > maxInboundImageBytes {
+		return nil, fmt.Errorf("image exceeds %d byte limit", maxInboundImageBytes)
 	}
 
 	return data, nil
@@ -539,15 +540,16 @@ func downloadFile(ctx context.Context, url string, maxSize int64) ([]byte, error
 		return nil, fmt.Errorf("file download failed with status: %d", resp.StatusCode)
 	}
 
-	// Read the file data
-	data, err := io.ReadAll(resp.Body)
+	// Read the file data, bounding the read at maxSize+1 so the cap is
+	// enforced while streaming rather than after full buffering.
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxSize+1))
 	if err != nil {
 		return nil, fmt.Errorf("reading file data: %w", err)
 	}
 
 	// Validate file size
 	if int64(len(data)) > maxSize {
-		return nil, fmt.Errorf("file size %d exceeds %d byte limit", len(data), maxSize)
+		return nil, fmt.Errorf("file exceeds %d byte limit", maxSize)
 	}
 
 	return data, nil
