@@ -58,6 +58,13 @@ func shouldSkip(info types.MessageInfo, text string, hasMedia bool) bool {
 	return text == "" && !hasMedia
 }
 
+// hasMedia reports whether the message carries media this gateway downloads
+// (images, audio) — a proto-only check, so callers can decide to skip an
+// event without triggering a download.
+func hasMedia(m *waE2E.Message) bool {
+	return m.GetImageMessage() != nil || m.GetAudioMessage() != nil
+}
+
 // extractText pulls the text body from a WhatsApp message: plain conversation
 // text first, falling back to the quoted/reply body of extended-text messages.
 func extractText(m *waE2E.Message) string {

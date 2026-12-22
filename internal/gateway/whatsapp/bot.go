@@ -13,6 +13,7 @@ import (
 	"log"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/famclaw/famclaw/internal/gateway"
 	"github.com/mdp/qrterminal/v3"
@@ -35,6 +36,7 @@ type waSession interface {
 	Connect() error
 	Disconnect()
 	AddEventHandler(handler whatsmeow.EventHandler) uint32
+	RemoveEventHandler(id uint32) bool
 	GetQRChannel(ctx context.Context) (<-chan whatsmeow.QRChannelItem, error)
 	SendMessage(ctx context.Context, to types.JID, msg *waE2E.Message, extra ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error)
 	Download(ctx context.Context, msg whatsmeow.DownloadableMessage) ([]byte, error)
@@ -50,6 +52,37 @@ type Bot struct {
 	// event handlers receive no context of their own, so media downloads,
 	// sends, and typing indicators root here — never at a per-message ctx.
 	ctx context.Context
+
+	handlerOnce sync.Once
+	handlerID   uint32
+	registered  bool
+}
+
+// registerHandler ensures the whatsmeow event handler is registered exactly
+// once, even when Start is re-entered by the router's backoff loop after a
+// pairing timeout. Registering per Start attempt would stack N handlers and
+// dispatch every inbound message N times (duplicate LLM calls, duplicate
+// replies). The first handleMsg wins; the router passes the same handler on
+// every retry.
+func (b *Bot) registerHandler(handleMsg func(ctx context.Context, msg gateway.Message) gateway.Reply) {
+	b.handlerOnce.Do(func() {
+		b.handlerID = b.client.AddEventHandler(whatsmeow.EventHandler(func(evt any) {
+			b.handleEvent(evt, handleMsg)
+		}))
+		b.registered = true
+	})
+}
+
+// removeHandler unregisters the event handler on shutdown, pairing with
+// registerHandler. whatsmeow forbids calling RemoveEventHandler from inside
+// an event handler (dispatcher deadlock), so this only runs from Start after
+// ctx cancellation.
+func (b *Bot) removeHandler() {
+	if !b.registered {
+		return
+	}
+	b.registered = false
+	b.client.RemoveEventHandler(b.handlerID)
 }
 
 // New opens (creating if needed) the whatsmeow session store at storePath and
@@ -77,7 +110,7 @@ func (b *Bot) Name() string { return "whatsapp" }
 // an error so the router's backoff loop retries with a fresh code.
 func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg gateway.Message) gateway.Reply) error {
 	b.ctx = ctx
-	b.client.AddEventHandler(whatsmeow.EventHandler(func(evt any) { b.handleEvent(evt, handleMsg) }))
+	b.registerHandler(handleMsg)
 	if !b.client.IsLoggedIn() {
 		if err := b.pair(ctx); err != nil {
 			return err
@@ -87,6 +120,7 @@ func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg
 	}
 	log.Printf("[whatsapp] connected")
 	<-ctx.Done()
+	b.removeHandler()
 	b.client.Disconnect()
 	return nil
 }
@@ -161,11 +195,14 @@ func (b *Bot) handleMessage(e *events.Message, handleMsg func(ctx context.Contex
 		log.Printf("[whatsapp] skipping view-once message from %s", e.Info.Sender.String())
 		return
 	}
-	attachments := b.buildAttachments(ctx, e.Message)
+	// Skip on the cheap proto checks BEFORE downloading: own-send echoes and
+	// status broadcasts arrive continuously on a linked personal account, and
+	// downloading their media only to discard it burns bandwidth and CPU.
 	text := extractText(e.Message)
-	if shouldSkip(e.Info, text, len(attachments) > 0) {
+	if shouldSkip(e.Info, text, hasMedia(e.Message)) {
 		return
 	}
+	attachments := b.buildAttachments(ctx, e.Message)
 	msg := gateway.Message{
 		Gateway:     "whatsapp",
 		ExternalID:  e.Info.Sender.String(),

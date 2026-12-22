@@ -18,20 +18,30 @@ import (
 
 // fakeSession is an in-memory waSession for tests.
 type fakeSession struct {
-	loggedIn  bool
-	sentJIDs  []types.JID
-	sentTexts []string
-	sendErr   error
-	imgData   []byte
-	audData   []byte
-	dlErr     error
-	presences []types.ChatPresence
+	loggedIn   bool
+	sentJIDs   []types.JID
+	sentTexts  []string
+	sendErr    error
+	imgData    []byte
+	audData    []byte
+	dlErr      error
+	presences  []types.ChatPresence
+	added      int
+	removedIDs []uint32
+	downloads  int
 }
 
-func (f *fakeSession) IsLoggedIn() bool                              { return f.loggedIn }
-func (f *fakeSession) Connect() error                                { return nil }
-func (f *fakeSession) Disconnect()                                   {}
-func (f *fakeSession) AddEventHandler(whatsmeow.EventHandler) uint32 { return 0 }
+func (f *fakeSession) IsLoggedIn() bool { return f.loggedIn }
+func (f *fakeSession) Connect() error   { return nil }
+func (f *fakeSession) Disconnect()      {}
+func (f *fakeSession) AddEventHandler(whatsmeow.EventHandler) uint32 {
+	f.added++
+	return uint32(f.added)
+}
+func (f *fakeSession) RemoveEventHandler(id uint32) bool {
+	f.removedIDs = append(f.removedIDs, id)
+	return true
+}
 func (f *fakeSession) GetQRChannel(context.Context) (<-chan whatsmeow.QRChannelItem, error) {
 	ch := make(chan whatsmeow.QRChannelItem)
 	close(ch)
@@ -46,6 +56,7 @@ func (f *fakeSession) SendMessage(_ context.Context, to types.JID, msg *waE2E.Me
 	return whatsmeow.SendResponse{}, nil
 }
 func (f *fakeSession) Download(_ context.Context, msg whatsmeow.DownloadableMessage) ([]byte, error) {
+	f.downloads++
 	if f.dlErr != nil {
 		return nil, f.dlErr
 	}
@@ -254,6 +265,9 @@ func TestHandleMessageDelivery(t *testing.T) {
 				if len(f.sentTexts) != 0 {
 					t.Errorf("skipped event still sent %d messages", len(f.sentTexts))
 				}
+				if f.downloads != 0 {
+					t.Errorf("skipped event triggered %d media downloads, want 0", f.downloads)
+				}
 				return
 			}
 			if got.IsGroup != tc.wantGroup || got.GroupID != tc.wantGroupID {
@@ -269,6 +283,75 @@ func TestHandleMessageDelivery(t *testing.T) {
 				if f.presences[i] != tc.wantPresences[i] {
 					t.Errorf("presence %d = %q, want %q", i, f.presences[i], tc.wantPresences[i])
 				}
+			}
+		})
+	}
+}
+
+func TestStartRegistersHandlerOnce(t *testing.T) {
+	f := &fakeSession{}
+	b := newTestBot(f)
+	handle := func(context.Context, gateway.Message) gateway.Reply { return gateway.Reply{} }
+
+	// First Start: not logged in, QR channel closes immediately → pairing
+	// fails and the router's backoff loop retries Start on the same Bot.
+	if err := b.Start(context.Background(), handle); err == nil {
+		t.Fatal("first Start returned nil, want pairing error")
+	}
+	// Second Start (retry): already logged in; a pre-cancelled ctx makes it
+	// reach the shutdown path immediately.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	f.loggedIn = true
+	if err := b.Start(ctx, handle); err != nil {
+		t.Fatalf("second Start: %v", err)
+	}
+	if f.added != 1 {
+		t.Errorf("event handler added %d times across Start retries, want 1", f.added)
+	}
+	if len(f.removedIDs) != 1 || f.removedIDs[0] != 1 {
+		t.Errorf("removed handler IDs = %v, want [1]", f.removedIDs)
+	}
+}
+
+func TestSkippedMessageDoesNotDownloadMedia(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(*events.Message)
+	}{
+		{
+			name: "own media echo",
+			mutate: func(e *events.Message) {
+				e.Info.IsFromMe = true
+			},
+		},
+		{
+			name: "status broadcast media",
+			mutate: func(e *events.Message) {
+				e.Info.Chat = testJID("status", "broadcast")
+				e.Info.Sender = testJID("status", "broadcast")
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeSession{imgData: testPNG(t, 64, 64)}
+			b := newTestBot(f)
+			e := &events.Message{
+				Info:    messageInfo(senderJID(), senderJID(), "Mom"),
+				Message: &waE2E.Message{ImageMessage: &waE2E.ImageMessage{}},
+			}
+			tc.mutate(e)
+			handled := false
+			b.handleEvent(e, func(context.Context, gateway.Message) gateway.Reply {
+				handled = true
+				return gateway.Reply{}
+			})
+			if handled {
+				t.Error("message that must be skipped was handled")
+			}
+			if f.downloads != 0 {
+				t.Errorf("downloads = %d, want 0 (skip must precede download)", f.downloads)
 			}
 		})
 	}

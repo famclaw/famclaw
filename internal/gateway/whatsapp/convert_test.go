@@ -100,6 +100,29 @@ func TestShouldSkip(t *testing.T) {
 	}
 }
 
+func TestHasMedia(t *testing.T) {
+	cases := []struct {
+		name string
+		msg  *waE2E.Message
+		want bool
+	}{
+		{name: "plain conversation", msg: &waE2E.Message{Conversation: proto.String("hello")}, want: false},
+		{name: "extended text only", msg: &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String("quoted")}}, want: false},
+		{name: "empty message", msg: &waE2E.Message{}, want: false},
+		{name: "nil message", msg: nil, want: false},
+		{name: "image", msg: &waE2E.Message{ImageMessage: &waE2E.ImageMessage{}}, want: true},
+		{name: "audio", msg: &waE2E.Message{AudioMessage: &waE2E.AudioMessage{}}, want: true},
+		{name: "image with caption", msg: &waE2E.Message{Conversation: proto.String("look"), ImageMessage: &waE2E.ImageMessage{}}, want: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := hasMedia(tc.msg); got != tc.want {
+				t.Errorf("hasMedia() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestExtractText(t *testing.T) {
 	cases := []struct {
 		name string
