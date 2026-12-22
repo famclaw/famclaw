@@ -542,3 +542,65 @@ func TestGuardedValueConcurrentReadersAndWriters(t *testing.T) {
 		t.Errorf("final Get() = %q, want a writer value after all sets completed", v)
 	}
 }
+
+// TestStartGuideText pins the boot start-guide wording (#110): a wildcard
+// bind advertises one 📱 URL per detected LAN IP, a specific-interface bind
+// advertises that interface's URL, and a loopback bind (or a wildcard bind
+// with no detected IPv4) falls back to the manual "find this device's IP"
+// hint instead of advertising a URL that cannot work.
+func TestStartGuideText(t *testing.T) {
+	tests := []struct {
+		name       string
+		host       string
+		lanIPs     []string
+		wantLines  []string
+		wantNoHint bool
+	}{
+		{
+			name:       "wildcard bind with two LAN IPs",
+			host:       "0.0.0.0",
+			lanIPs:     []string{"203.0.113.42", "10.0.0.5"},
+			wantLines:  []string{"🖥️  http://localhost:8085", "📱 http://203.0.113.42:8085", "📱 http://10.0.0.5:8085"},
+			wantNoHint: true,
+		},
+		{
+			name:       "wildcard bind with no detected IPv4 falls back to hint",
+			host:       "0.0.0.0",
+			lanIPs:     nil,
+			wantLines:  []string{"🖥️  http://localhost:8085", "ipconfig getifaddr en0"},
+			wantNoHint: false,
+		},
+		{
+			name:       "specific interface bind advertises that IP only",
+			host:       "10.0.0.5",
+			lanIPs:     []string{"203.0.113.42"},
+			wantLines:  []string{"📱 http://10.0.0.5:8085"},
+			wantNoHint: true,
+		},
+		{
+			name:       "loopback bind gets no LAN URL, keeps hint",
+			host:       "127.0.0.1",
+			lanIPs:     []string{"203.0.113.42"},
+			wantLines:  []string{"🖥️  http://localhost:8085", "ipconfig getifaddr en0"},
+			wantNoHint: false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &config.Config{Server: config.ServerConfig{Host: tt.host, Port: 8085}}
+			got := startGuideText(cfg, tt.lanIPs)
+			for _, line := range tt.wantLines {
+				if !strings.Contains(got, line) {
+					t.Errorf("start guide missing %q:\n%s", line, got)
+				}
+			}
+			hasHint := strings.Contains(got, "Find this device's IP")
+			if hasHint != !tt.wantNoHint {
+				t.Errorf("start guide hint present = %v, want %v:\n%s", hasHint, !tt.wantNoHint, got)
+			}
+			if tt.host == "127.0.0.1" && strings.Contains(got, "📱") {
+				t.Errorf("loopback bind must not advertise a LAN URL:\n%s", got)
+			}
+		})
+	}
+}

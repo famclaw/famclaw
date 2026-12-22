@@ -4,6 +4,9 @@ All notable changes to FamClaw are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/).
 ## Unreleased
 
+### Fixed
+- **Boot banner advertises ready-to-open LAN URLs (#110).** The start guide now detects the machine's non-loopback, non-link-local IPv4 addresses at startup and prints one `📱 http://<ip>:<port>` line per address, so no manual `ipconfig getifaddr`/`hostname -I` lookup is needed. A specific-interface bind advertises that interface's URL; a loopback bind (or detection finding nothing) falls back to the manual hint instead of printing a URL that cannot work. Detection is a pure, table-tested filter (`config.LANIPv4s`) over `net.InterfaceAddrs`.
+
 ## v0.18.1 — 2026-12-19
 
 ### Added

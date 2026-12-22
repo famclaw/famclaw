@@ -1514,20 +1514,51 @@ func banner() {
 `, Version, runtime.GOOS, runtime.GOARCH)
 }
 
+// printStartGuide renders the boot "open FamClaw on any device" guide.
+// LAN URLs come from the machine's detected non-loopback IPv4
+// addresses (config.SystemLANIPv4s) so users never have to hunt for
+// their IP by hand — the fix for #110, whose .local names don't resolve
+// reliably on Windows. The rendering lives in startGuideText so the
+// wording is table-tested without touching the network stack.
 func printStartGuide(cfg *config.Config) {
-	fmt.Printf(`
+	fmt.Print(startGuideText(cfg, config.SystemLANIPv4s()))
+}
+
+// startGuideText builds the start-guide banner. A wildcard bind gets one
+// 📱 line per detected LAN IP; a specific-interface bind gets that
+// interface's URL; a loopback bind (and a wildcard bind with no detected
+// IPv4) falls back to the manual "find this device's IP" hint.
+func startGuideText(cfg *config.Config, lanIPs []string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, `
 ────────────────────────────────────────────────────────
   Open FamClaw on any device on your network:
 
   🖥️  http://localhost:%d
-
+`, cfg.Server.Port)
+	host := cfg.Server.Host
+	lanURL := false
+	switch {
+	case config.IsWildcardHost(host):
+		for _, ip := range lanIPs {
+			fmt.Fprintf(&b, "  📱 http://%s:%d\n", ip, cfg.Server.Port)
+			lanURL = true
+		}
+	case !config.IsLoopbackHost(host):
+		fmt.Fprintf(&b, "  📱 http://%s:%d\n", host, cfg.Server.Port)
+		lanURL = true
+	}
+	if !lanURL {
+		fmt.Fprintf(&b, `
   Find this device's IP with:
     Mac:   ipconfig getifaddr en0
     Linux: hostname -I | awk '{print $1}'
 
   Then open http://<IP>:%d on any device on your LAN.
-────────────────────────────────────────────────────────
-`, cfg.Server.Port, cfg.Server.Port)
+`, cfg.Server.Port)
+	}
+	b.WriteString("────────────────────────────────────────────────────────\n")
+	return b.String()
 }
 
 // maybeGenerateSecret fills an empty server.secret at boot — but only for
