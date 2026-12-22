@@ -36,6 +36,10 @@ const maxAudioBytes = 25 * 1024 * 1024 // 25MB cap (matches transcription max_by
 // attachment (25MB — same cap Discord applies to file attachments).
 const maxDocumentBytes = 25 * 1024 * 1024
 
+// documentTooLargeNote is the honest user-facing note appended when an
+// inbound document exceeds maxDocumentBytes.
+const documentTooLargeNote = "Received a document, but it could not be saved: it exceeds the 25 MB limit."
+
 // maxTelegramCaptionChars is Telegram's caption limit for sendDocument and
 // friends (1024 characters). An over-long caption is rejected locally with an
 // actionable error instead of failing at the Telegram API.
@@ -382,9 +386,11 @@ func (d *tgDocument) fileNameOrFallback() string {
 // ingestDocument downloads a Telegram document attachment and writes it
 // into the sandbox partition resolved from msgCtx (see
 // internal/sandboxpath), returning a "Saved attachment: X" note for the
-// agent message text. Returns "" when there is no document, the sandbox
-// is not configured, or the document is rejected (size cap, download or
-// write failure) — rejections are logged, never surfaced as silent drops.
+// agent message text. When a document was received but cannot be persisted
+// (sandbox not configured, size cap, fetch or write failure) it returns a
+// short honest rejection note instead of "" so a document-only message
+// never becomes an empty turn pushed through the policy pipeline; every
+// rejection is also logged. "" is returned only when there is no document.
 func (b *Bot) ingestDocument(ctx context.Context, msgCtx gateway.MsgContext, doc *tgDocument) string {
 	if doc == nil || doc.FileID == "" {
 		return ""
@@ -392,42 +398,42 @@ func (b *Bot) ingestDocument(ctx context.Context, msgCtx gateway.MsgContext, doc
 	name := doc.fileNameOrFallback()
 	if b.sandboxRoot == "" {
 		log.Printf("[telegram] document %q received but no sandbox root configured; not saved", name)
-		return ""
+		return "Received a document, but it could not be saved: no file sandbox is configured on this server."
 	}
 	if doc.FileSize > maxDocumentBytes {
 		log.Printf("[telegram] document %q: %d bytes exceeds %d cap, skipping", name, doc.FileSize, maxDocumentBytes)
-		return ""
+		return documentTooLargeNote
 	}
 	fileInfo, err := b.getFile(ctx, doc.FileID)
 	if err != nil {
 		log.Printf("[telegram] failed to get document file info for %q: %v", name, err)
-		return ""
+		return "Received a document, but it could not be fetched from Telegram."
 	}
 	if fileInfo == nil {
-		return ""
+		return "Received a document, but it could not be fetched from Telegram."
 	}
 	if fileInfo.FileSize > maxDocumentBytes {
 		log.Printf("[telegram] document %q: %d bytes exceeds %d cap, skipping", name, fileInfo.FileSize, maxDocumentBytes)
-		return ""
+		return documentTooLargeNote
 	}
 	data, err := b.downloadFile(ctx, fileInfo.FilePath, maxDocumentBytes)
 	if err != nil {
 		log.Printf("[telegram] failed to download document %q: %v", name, err)
-		return ""
+		return "Received a document, but it could not be fetched from Telegram."
 	}
 	if int64(len(data)) > maxDocumentBytes {
 		log.Printf("[telegram] document %q: %d bytes exceeds %d cap, skipping", name, len(data), maxDocumentBytes)
-		return ""
+		return documentTooLargeNote
 	}
 	root, err := sandboxpath.EffectiveRoot(b.sandboxRoot, b.sandboxScope, msgCtx)
 	if err != nil {
 		log.Printf("[telegram] cannot resolve sandbox root for attachment: %v", err)
-		return ""
+		return "Received a document, but it could not be saved to the sandbox."
 	}
 	relPath, err := sandboxpath.WriteAttachment(root, name, data)
 	if err != nil {
 		log.Printf("[telegram] failed to write document to sandbox: %v", err)
-		return ""
+		return "Received a document, but it could not be saved to the sandbox."
 	}
 	return "Saved attachment: " + relPath
 }

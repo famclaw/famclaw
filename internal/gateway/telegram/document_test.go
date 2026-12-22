@@ -100,7 +100,7 @@ func TestTelegramDocumentAttachment(t *testing.T) {
 		doc          map[string]any
 		sandboxScope string // "" means no sandbox configured (plain New)
 		wantSaved    string // path of the saved file relative to base, "" = nothing saved
-		wantNote     bool   // message text must carry a "Saved attachment:" note
+		wantNoteHave string // substring the message text must contain ("" = no note expected)
 	}{
 		{
 			name:         "document is saved to the conversation partition and noted",
@@ -108,7 +108,7 @@ func TestTelegramDocumentAttachment(t *testing.T) {
 			doc:          map[string]any{"file_id": "f1", "file_name": "report.md", "file_size": 16, "mime_type": "text/markdown"},
 			sandboxScope: "conversation",
 			wantSaved:    filepath.Join("conversations", "telegram", "42", "report.md"),
-			wantNote:     true,
+			wantNoteHave: "Saved attachment: report.md",
 		},
 		{
 			name:         "global scope saves at the sandbox base root",
@@ -116,7 +116,7 @@ func TestTelegramDocumentAttachment(t *testing.T) {
 			doc:          map[string]any{"file_id": "f1", "file_name": "report.md", "file_size": 16},
 			sandboxScope: "global",
 			wantSaved:    "report.md",
-			wantNote:     true,
+			wantNoteHave: "Saved attachment: report.md",
 		},
 		{
 			name:         "group message saves under the group partition",
@@ -124,15 +124,15 @@ func TestTelegramDocumentAttachment(t *testing.T) {
 			doc:          map[string]any{"file_id": "f1", "file_name": "report.md", "file_size": 16},
 			sandboxScope: "conversation",
 			wantSaved:    filepath.Join("conversations", "telegram", "100", "report.md"),
-			wantNote:     true,
+			wantNoteHave: "Saved attachment: report.md",
 		},
 		{
-			name:         "document above the size cap is skipped",
+			name:         "document above the size cap is skipped with an honest note",
 			chatType:     "private",
 			doc:          map[string]any{"file_id": "f1", "file_name": "big.bin", "file_size": maxDocumentBytes + 1},
 			sandboxScope: "conversation",
 			wantSaved:    "",
-			wantNote:     false,
+			wantNoteHave: "exceeds the 25 MB limit",
 		},
 		{
 			name:         "missing file_name falls back to unique ID plus MIME extension",
@@ -140,7 +140,7 @@ func TestTelegramDocumentAttachment(t *testing.T) {
 			doc:          map[string]any{"file_id": "f1", "file_unique_id": "AgAC1", "file_size": 16, "mime_type": "text/markdown"},
 			sandboxScope: "conversation",
 			wantSaved:    filepath.Join("conversations", "telegram", "42", "attachment-AgAC1.md"),
-			wantNote:     true,
+			wantNoteHave: "Saved attachment: attachment-AgAC1.md",
 		},
 		{
 			name:         "traversal filename is reduced to its base component",
@@ -148,15 +148,15 @@ func TestTelegramDocumentAttachment(t *testing.T) {
 			doc:          map[string]any{"file_id": "f1", "file_name": "../../evil.md", "file_size": 16},
 			sandboxScope: "conversation",
 			wantSaved:    filepath.Join("conversations", "telegram", "42", "evil.md"),
-			wantNote:     true,
+			wantNoteHave: "Saved attachment: evil.md",
 		},
 		{
-			name:         "no sandbox configured: document is not saved and not noted",
+			name:         "no sandbox configured: document is not saved, honest rejection note instead",
 			chatType:     "private",
 			doc:          map[string]any{"file_id": "f1", "file_name": "report.md", "file_size": 16},
 			sandboxScope: "",
 			wantSaved:    "",
-			wantNote:     false,
+			wantNoteHave: "no file sandbox is configured",
 		},
 	}
 
@@ -201,11 +201,17 @@ func TestTelegramDocumentAttachment(t *testing.T) {
 				}
 			}
 
-			if tt.wantNote && !strings.Contains(captured.Text, "Saved attachment:") {
-				t.Errorf("message text = %q, want it to carry a saved-attachment note", captured.Text)
+			if tt.wantNoteHave != "" && !strings.Contains(captured.Text, tt.wantNoteHave) {
+				t.Errorf("message text = %q, want it to contain %q", captured.Text, tt.wantNoteHave)
 			}
-			if !tt.wantNote && strings.Contains(captured.Text, "Saved attachment:") {
+			if tt.wantNoteHave == "" && (strings.Contains(captured.Text, "Saved attachment:") || strings.Contains(captured.Text, "could not be")) {
 				t.Errorf("message text = %q, want no attachment note", captured.Text)
+			}
+			// A document-only message must never become an empty turn:
+			// ingestDocument owes the message text some note whenever a
+			// document was received (saved or honestly rejected).
+			if tt.doc != nil && captured.Text == "" {
+				t.Errorf("message text is empty; a received document must yield a note")
 			}
 		})
 	}
