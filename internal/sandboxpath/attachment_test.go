@@ -140,16 +140,3 @@ func TestWriteAttachmentCollisionCap(t *testing.T) {
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "too many")
 }
-
-// itoa is a tiny strconv.Itoa stand-in to keep the test dependency-light.
-func itoa(i int) string {
-	if i == 0 {
-		return "0"
-	}
-	digits := ""
-	for i > 0 {
-		digits = string(rune('0'+i%10)) + digits
-		i /= 10
-	}
-	return digits
-}

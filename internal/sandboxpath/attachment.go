@@ -48,11 +48,9 @@ func WriteAttachment(root string, fileName string, data []byte) (string, error) 
 		}
 		f, err := os.OpenFile(absTarget, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if err == nil {
-			if _, werr := f.Write(data); werr != nil {
-				f.Close()
-				return "", fmt.Errorf("writing attachment to sandbox: %w", werr)
+			if werr := writeAndClose(f, data); werr != nil {
+				return "", werr
 			}
-			f.Close()
 			return candidate, nil
 		}
 		if !os.IsExist(err) {
@@ -60,4 +58,22 @@ func WriteAttachment(root string, fileName string, data []byte) (string, error) 
 		}
 	}
 	return "", fmt.Errorf("too many existing attachments named %q in sandbox", fileName)
+}
+
+// writeAndClose writes data to f and closes it, surfacing any close error:
+// on buffered/deferred-write filesystems (NFS, some overlay/FUSE mounts) a
+// failed close can drop the payload even when Write succeeded, so it must
+// never be silently discarded. The write error takes precedence; a failed
+// cleanup close is appended for diagnostics.
+func writeAndClose(f *os.File, data []byte) error {
+	if _, err := f.Write(data); err != nil {
+		if cerr := f.Close(); cerr != nil {
+			return fmt.Errorf("writing attachment to sandbox: %w (close failed: %v)", err, cerr)
+		}
+		return fmt.Errorf("writing attachment to sandbox: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("closing attachment file in sandbox: %w", err)
+	}
+	return nil
 }
