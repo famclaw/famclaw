@@ -1,0 +1,274 @@
+// Package whatsapp provides a WhatsApp gateway for FamClaw backed by
+// whatsmeow. The connection is an outbound WebSocket to WhatsApp's servers —
+// no public webhook or static IP required, so it works from an RPi behind
+// NAT. Pairing happens by scanning a QR code that is rendered to stderr on
+// first start; the resulting session credentials persist in a local SQLite
+// store (modernc.org/sqlite, no CGO).
+package whatsapp
+
+import (
+	"context"
+	"encoding/base64"
+	"fmt"
+	"log"
+	"os"
+	"strings"
+
+	"github.com/famclaw/famclaw/internal/gateway"
+	"github.com/mdp/qrterminal/v3"
+	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/store/sqlstore"
+	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
+	waLog "go.mau.fi/whatsmeow/util/log"
+	"google.golang.org/protobuf/proto"
+
+	_ "modernc.org/sqlite"
+)
+
+// waSession is the slice of *whatsmeow.Client this package uses. Declaring it
+// as an interface lets tests inject a fake session; *whatsmeow.Client
+// satisfies it directly.
+type waSession interface {
+	IsLoggedIn() bool
+	Connect() error
+	Disconnect()
+	AddEventHandler(handler whatsmeow.EventHandler) uint32
+	GetQRChannel(ctx context.Context) (<-chan whatsmeow.QRChannelItem, error)
+	SendMessage(ctx context.Context, to types.JID, msg *waE2E.Message, extra ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error)
+	Download(ctx context.Context, msg whatsmeow.DownloadableMessage) ([]byte, error)
+	SendChatPresence(ctx context.Context, jid types.JID, state types.ChatPresence, media types.ChatPresenceMedia) error
+}
+
+// Bot is a WhatsApp gateway. It implements gateway.Gateway and
+// gateway.Sender; the sender registry wires Send for proactive delivery
+// (reminders, approvals) keyed by the "whatsapp" gateway name.
+type Bot struct {
+	client waSession
+	// ctx is the server-lifetime context (cancelled on shutdown). whatsmeow
+	// event handlers receive no context of their own, so media downloads,
+	// sends, and typing indicators root here — never at a per-message ctx.
+	ctx context.Context
+}
+
+// New opens (creating if needed) the whatsmeow session store at storePath and
+// builds a client for it. The store holds the paired-device credentials; keep
+// it on durable storage or the family must re-scan the QR code.
+func New(storePath string) (*Bot, error) {
+	dsn := storePath + "?_journal=WAL&_timeout=5000&_fk=true"
+	container, err := sqlstore.New(context.Background(), "sqlite", dsn, stderrLogger{})
+	if err != nil {
+		return nil, fmt.Errorf("opening WhatsApp session store: %w", err)
+	}
+	device, err := container.GetFirstDevice(context.Background())
+	if err != nil {
+		return nil, fmt.Errorf("getting WhatsApp device: %w", err)
+	}
+	client := whatsmeow.NewClient(device, stderrLogger{})
+	return &Bot{client: client}, nil
+}
+
+// Name implements gateway.Gateway.
+func (b *Bot) Name() string { return "whatsapp" }
+
+// Start pairs (first run only), connects, and blocks until ctx is cancelled.
+// Pairing renders a rotating QR code to stderr; a pairing timeout surfaces as
+// an error so the router's backoff loop retries with a fresh code.
+func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg gateway.Message) gateway.Reply) error {
+	b.ctx = ctx
+	b.client.AddEventHandler(whatsmeow.EventHandler(func(evt any) { b.handleEvent(evt, handleMsg) }))
+	if !b.client.IsLoggedIn() {
+		if err := b.pair(ctx); err != nil {
+			return err
+		}
+	} else if err := b.client.Connect(); err != nil {
+		return fmt.Errorf("connecting to WhatsApp: %w", err)
+	}
+	log.Printf("[whatsapp] connected")
+	<-ctx.Done()
+	b.client.Disconnect()
+	return nil
+}
+
+// pair performs first-run QR pairing: the QR channel must be registered
+// before Connect, codes are rendered to stderr as they rotate, and pairing
+// completion (or timeout) decides whether Start proceeds.
+func (b *Bot) pair(ctx context.Context) error {
+	qrChan, err := b.client.GetQRChannel(ctx)
+	if err != nil {
+		return fmt.Errorf("registering QR channel: %w", err)
+	}
+	paired := make(chan error, 1)
+	go func() {
+		for item := range qrChan {
+			switch {
+			case item.Event == whatsmeow.QRChannelEventCode:
+				renderQRCode(item.Code)
+			case item == whatsmeow.QRChannelSuccess:
+				paired <- nil
+				return
+			default:
+				paired <- fmt.Errorf("pairing %s: %v", item.Event, item.Error)
+				return
+			}
+		}
+		paired <- fmt.Errorf("QR channel closed before pairing completed")
+	}()
+	if err := b.client.Connect(); err != nil {
+		return fmt.Errorf("connecting for pairing: %w", err)
+	}
+	select {
+	case err := <-paired:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// renderQRCode prints one QR code to stderr (logs must never touch stdout).
+func renderQRCode(code string) {
+	qrterminal.GenerateWithConfig(code, qrterminal.Config{
+		Writer:     os.Stderr,
+		HalfBlocks: true,
+		QuietZone:  1,
+	})
+}
+
+// handleEvent dispatches one whatsmeow event. Message events feed the router;
+// lifecycle events are logged; a replaced stream means the session was opened
+// elsewhere, so we disconnect rather than fight the other device.
+func (b *Bot) handleEvent(evt any, handleMsg func(ctx context.Context, msg gateway.Message) gateway.Reply) {
+	switch e := evt.(type) {
+	case *events.Message:
+		b.handleMessage(e, handleMsg)
+	case *events.Connected:
+		log.Printf("[whatsapp] websocket connected")
+	case *events.Disconnected:
+		log.Printf("[whatsapp] websocket disconnected")
+	case *events.StreamReplaced:
+		log.Printf("[whatsapp] stream replaced — session opened on another device; disconnecting")
+		b.client.Disconnect()
+	}
+}
+
+// handleMessage converts one inbound WhatsApp message into a gateway.Message,
+// runs it through the router's handler, and delivers the reply back to the
+// originating chat.
+func (b *Bot) handleMessage(e *events.Message, handleMsg func(ctx context.Context, msg gateway.Message) gateway.Reply) {
+	ctx := b.ctx
+	if e.IsViewOnce {
+		log.Printf("[whatsapp] skipping view-once message from %s", e.Info.Sender.String())
+		return
+	}
+	attachments := b.buildAttachments(ctx, e.Message)
+	text := extractText(e.Message)
+	if shouldSkip(e.Info, text, len(attachments) > 0) {
+		return
+	}
+	msg := gateway.Message{
+		Gateway:     "whatsapp",
+		ExternalID:  e.Info.Sender.String(),
+		Text:        text,
+		DisplayName: e.Info.PushName,
+		Attachments: attachments,
+	}
+	if e.Info.IsGroup {
+		msg.IsGroup = true
+		msg.GroupID = e.Info.Chat.String()
+	}
+	b.setTyping(e.Info.Chat, types.ChatPresenceComposing)
+	reply := handleMsg(ctx, msg)
+	b.setTyping(e.Info.Chat, types.ChatPresencePaused)
+	if strings.TrimSpace(reply.Text) == "" {
+		return
+	}
+	normalized := gateway.NormalizeReplyForChatGateway(reply.Text)
+	for _, chunk := range gateway.ChunkMessage(normalized, chunkBudget) {
+		if _, err := b.client.SendMessage(ctx, e.Info.Chat, &waE2E.Message{Conversation: proto.String(chunk)}); err != nil {
+			log.Printf("[whatsapp] send error: %v", err)
+			break
+		}
+	}
+}
+
+// buildAttachments downloads supported media into base64 attachments: images
+// join the multimodal path, audio is transcribed by the router before the
+// policy gates. Download or size-cap failures drop just that attachment —
+// the text (if any) still flows.
+func (b *Bot) buildAttachments(ctx context.Context, m *waE2E.Message) []gateway.Attachment {
+	var attachments []gateway.Attachment
+	if img := m.GetImageMessage(); img != nil {
+		data, err := b.client.Download(ctx, img)
+		if err != nil {
+			log.Printf("[whatsapp] image download failed: %v", err)
+		} else if out, mime, ok := prepareImage(data, img.GetMimetype()); ok {
+			attachments = append(attachments, gateway.Attachment{
+				Type:     "image",
+				Data:     base64.StdEncoding.EncodeToString(out),
+				MIMEType: mime,
+			})
+		} else {
+			log.Printf("[whatsapp] image exceeds size cap, skipping")
+		}
+	}
+	if aud := m.GetAudioMessage(); aud != nil {
+		data, err := b.client.Download(ctx, aud)
+		if err != nil {
+			log.Printf("[whatsapp] audio download failed: %v", err)
+		} else if out, mime, ok := prepareAudio(data, aud.GetMimetype()); ok {
+			attachments = append(attachments, gateway.Attachment{
+				Type:     "audio",
+				Data:     base64.StdEncoding.EncodeToString(out),
+				MIMEType: mime,
+			})
+		} else {
+			log.Printf("[whatsapp] audio exceeds %d byte cap, skipping", maxAudioBytes)
+		}
+	}
+	return attachments
+}
+
+// setTyping shows or hides the composing indicator. Best-effort: a failed
+// presence update is cosmetic and must never fail the message.
+func (b *Bot) setTyping(jid types.JID, state types.ChatPresence) {
+	_ = b.client.SendChatPresence(b.ctx, jid, state, types.ChatPresenceMediaText)
+}
+
+// Send implements gateway.Sender for proactive delivery (reminders,
+// approvals). chatID is a bare phone number (resolved to @s.whatsapp.net) or
+// a full JID for group chats.
+func (b *Bot) Send(ctx context.Context, chatID string, text string) error {
+	jid, err := resolveJID(chatID)
+	if err != nil {
+		return err
+	}
+	for _, chunk := range gateway.ChunkMessage(gateway.NormalizeReplyForChatGateway(text), chunkBudget) {
+		if _, err := b.client.SendMessage(ctx, jid, &waE2E.Message{Conversation: proto.String(chunk)}); err != nil {
+			return fmt.Errorf("sending WhatsApp message to %s: %w", chatID, err)
+		}
+	}
+	return nil
+}
+
+// stderrLogger adapts the standard log package (stderr) to whatsmeow's
+// waLog.Logger. whatsmeow's own Stdout logger writes to stdout, which this
+// repo reserves for MCP JSON-RPC.
+type stderrLogger struct {
+	mod string
+}
+
+func (l stderrLogger) output(format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	if l.mod != "" {
+		log.Printf("[whatsapp:%s] %s", l.mod, msg)
+		return
+	}
+	log.Printf("[whatsapp] %s", msg)
+}
+
+func (l stderrLogger) Errorf(format string, args ...any) { l.output(format, args...) }
+func (l stderrLogger) Warnf(format string, args ...any)  { l.output(format, args...) }
+func (l stderrLogger) Infof(format string, args ...any)  { l.output(format, args...) }
+func (l stderrLogger) Debugf(string, ...any)             {}
+func (l stderrLogger) Sub(module string) waLog.Logger    { return stderrLogger{mod: module} }

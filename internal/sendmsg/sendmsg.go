@@ -255,13 +255,15 @@ type candidate struct {
 // that gateway (the messages-table signal).
 func canInitiate(gateway string, hasMsg bool) bool {
 	switch gateway {
-	case "discord":
+	case "discord", "whatsapp":
+		// A WhatsApp personal account can open a DM to any number, so no
+		// prior-message requirement applies (unlike Telegram bots).
 		return true
 	case "telegram":
 		return hasMsg
 	default:
-		// Unknown / placeholder gateways (e.g. whatsapp stubs) cannot be
-		// initiated until a driver with a start-chat capability is added.
+		// Unknown gateways cannot be initiated until a driver with a
+		// start-chat capability is added.
 		return false
 	}
 }

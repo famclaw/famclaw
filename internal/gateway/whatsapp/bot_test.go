@@ -1,0 +1,377 @@
+package whatsapp
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/famclaw/famclaw/internal/gateway"
+	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
+	"google.golang.org/protobuf/proto"
+)
+
+// fakeSession is an in-memory waSession for tests.
+type fakeSession struct {
+	loggedIn  bool
+	sentJIDs  []types.JID
+	sentTexts []string
+	sendErr   error
+	imgData   []byte
+	audData   []byte
+	dlErr     error
+	presences []types.ChatPresence
+}
+
+func (f *fakeSession) IsLoggedIn() bool                              { return f.loggedIn }
+func (f *fakeSession) Connect() error                                { return nil }
+func (f *fakeSession) Disconnect()                                   {}
+func (f *fakeSession) AddEventHandler(whatsmeow.EventHandler) uint32 { return 0 }
+func (f *fakeSession) GetQRChannel(context.Context) (<-chan whatsmeow.QRChannelItem, error) {
+	ch := make(chan whatsmeow.QRChannelItem)
+	close(ch)
+	return ch, nil
+}
+func (f *fakeSession) SendMessage(_ context.Context, to types.JID, msg *waE2E.Message, _ ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error) {
+	if f.sendErr != nil {
+		return whatsmeow.SendResponse{}, f.sendErr
+	}
+	f.sentJIDs = append(f.sentJIDs, to)
+	f.sentTexts = append(f.sentTexts, msg.GetConversation())
+	return whatsmeow.SendResponse{}, nil
+}
+func (f *fakeSession) Download(_ context.Context, msg whatsmeow.DownloadableMessage) ([]byte, error) {
+	if f.dlErr != nil {
+		return nil, f.dlErr
+	}
+	switch msg.(type) {
+	case *waE2E.ImageMessage:
+		return f.imgData, nil
+	case *waE2E.AudioMessage:
+		return f.audData, nil
+	}
+	return nil, fmt.Errorf("unexpected downloadable message %T", msg)
+}
+func (f *fakeSession) SendChatPresence(_ context.Context, _ types.JID, state types.ChatPresence, _ types.ChatPresenceMedia) error {
+	f.presences = append(f.presences, state)
+	return nil
+}
+
+func newTestBot(f *fakeSession) *Bot {
+	return &Bot{client: f, ctx: context.Background()}
+}
+
+func senderJID() types.JID { return testJID("15551234567", "s.whatsapp.net") }
+
+// messageInfo builds a MessageInfo without promoted-field literals (the
+// module's go directive predates go1.27, which relaxes that restriction).
+func messageInfo(chat, sender types.JID, pushName string) types.MessageInfo {
+	info := types.MessageInfo{PushName: pushName}
+	info.Chat = chat
+	info.Sender = sender
+	return info
+}
+
+func textEvent(text string) *events.Message {
+	return &events.Message{
+		Info:    messageInfo(senderJID(), senderJID(), "Mom"),
+		Message: &waE2E.Message{Conversation: proto.String(text)},
+	}
+}
+
+func TestSend(t *testing.T) {
+	cases := []struct {
+		name       string
+		chatID     string
+		text       string
+		sendErr    error
+		wantErrSub string
+		wantJID    types.JID
+		wantChunks int
+		wantTexts  []string
+	}{
+		{
+			name:   "bare number resolves to user JID",
+			chatID: "15551234567", text: "hello",
+			wantJID: senderJID(), wantChunks: 1, wantTexts: []string{"hello"},
+		},
+		{
+			name:   "group JID preserved",
+			chatID: "120363312345678901@g.us", text: "hi all",
+			wantJID: testJID("120363312345678901", "g.us"), wantChunks: 1, wantTexts: []string{"hi all"},
+		},
+		{
+			name:   "over-budget text chunks",
+			chatID: "15551234567", text: strings.Repeat("x", chunkBudget+100),
+			wantJID: senderJID(), wantChunks: 2,
+		},
+		{
+			name:   "empty chat ID rejected",
+			chatID: "", text: "hello", wantErrSub: "empty WhatsApp chat ID",
+		},
+		{
+			name:   "send failure wrapped",
+			chatID: "15551234567", text: "hello", sendErr: errors.New("boom"),
+			wantErrSub: "sending WhatsApp message to 15551234567",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeSession{sendErr: tc.sendErr}
+			b := newTestBot(f)
+			err := b.Send(context.Background(), tc.chatID, tc.text)
+			if tc.wantErrSub != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErrSub) {
+					t.Fatalf("Send error = %v, want containing %q", err, tc.wantErrSub)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(f.sentTexts) != tc.wantChunks {
+				t.Fatalf("sent %d chunks, want %d", len(f.sentTexts), tc.wantChunks)
+			}
+			for i, jid := range f.sentJIDs {
+				if jid != tc.wantJID {
+					t.Errorf("chunk %d sent to %v, want %v", i, jid, tc.wantJID)
+				}
+			}
+			if tc.wantTexts != nil {
+				for i, want := range tc.wantTexts {
+					if f.sentTexts[i] != want {
+						t.Errorf("chunk %d = %q, want %q", i, f.sentTexts[i], want)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestHandleMessageText(t *testing.T) {
+	f := &fakeSession{}
+	b := newTestBot(f)
+	var got gateway.Message
+	b.handleEvent(textEvent("hello"), func(_ context.Context, msg gateway.Message) gateway.Reply {
+		got = msg
+		return gateway.Reply{}
+	})
+	if got.Gateway != "whatsapp" || got.ExternalID != "15551234567@s.whatsapp.net" || got.Text != "hello" || got.DisplayName != "Mom" {
+		t.Fatalf("unexpected message: %+v", got)
+	}
+	if len(got.Attachments) != 0 {
+		t.Errorf("text message should carry no attachments, got %d", len(got.Attachments))
+	}
+}
+
+func TestHandleMessageDelivery(t *testing.T) {
+	cases := []struct {
+		name          string
+		event         *events.Message
+		wantHandled   bool
+		wantGroup     bool
+		wantGroupID   string
+		wantTexts     []string
+		wantPresences []types.ChatPresence
+	}{
+		{
+			name: "DM reply delivered to chat",
+			event: func() *events.Message {
+				e := textEvent("hello")
+				e.Message = &waE2E.Message{Conversation: proto.String("hello")}
+				return e
+			}(),
+			wantHandled: true, wantTexts: []string{"hi there"},
+			wantPresences: []types.ChatPresence{types.ChatPresenceComposing, types.ChatPresencePaused},
+		},
+		{
+			name: "own echo skipped",
+			event: func() *events.Message {
+				e := textEvent("hello")
+				e.Info.IsFromMe = true
+				return e
+			}(),
+		},
+		{
+			name: "status broadcast skipped",
+			event: func() *events.Message {
+				e := textEvent("hello")
+				e.Info.Chat = testJID("status", "broadcast")
+				e.Info.Sender = testJID("status", "broadcast")
+				return e
+			}(),
+		},
+		{
+			name: "content-free message skipped",
+			event: func() *events.Message {
+				e := textEvent("")
+				e.Message = &waE2E.Message{}
+				return e
+			}(),
+		},
+		{
+			name: "view-once skipped",
+			event: func() *events.Message {
+				e := textEvent("")
+				e.Message = &waE2E.Message{ImageMessage: &waE2E.ImageMessage{}}
+				e.IsViewOnce = true
+				return e
+			}(),
+		},
+		{
+			name: "group message carries group ID and replies to group",
+			event: func() *events.Message {
+				e := textEvent("group hello")
+				e.Info.Chat = testJID("120363312345678901", "g.us")
+				e.Info.IsGroup = true
+				return e
+			}(),
+			wantHandled: true, wantGroup: true, wantGroupID: "120363312345678901@g.us",
+			wantTexts:     []string{"hi there"},
+			wantPresences: []types.ChatPresence{types.ChatPresenceComposing, types.ChatPresencePaused},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeSession{imgData: testPNG(t, 64, 64)}
+			b := newTestBot(f)
+			var got gateway.Message
+			handled := false
+			b.handleEvent(tc.event, func(_ context.Context, msg gateway.Message) gateway.Reply {
+				handled = true
+				got = msg
+				return gateway.Reply{Text: "hi there"}
+			})
+			if handled != tc.wantHandled {
+				t.Fatalf("handled = %v, want %v", handled, tc.wantHandled)
+			}
+			if !tc.wantHandled {
+				if len(f.sentTexts) != 0 {
+					t.Errorf("skipped event still sent %d messages", len(f.sentTexts))
+				}
+				return
+			}
+			if got.IsGroup != tc.wantGroup || got.GroupID != tc.wantGroupID {
+				t.Errorf("group = %v/%q, want %v/%q", got.IsGroup, got.GroupID, tc.wantGroup, tc.wantGroupID)
+			}
+			if strings.Join(f.sentTexts, "|") != strings.Join(tc.wantTexts, "|") {
+				t.Errorf("sent texts = %v, want %v", f.sentTexts, tc.wantTexts)
+			}
+			if len(f.presences) != len(tc.wantPresences) {
+				t.Errorf("presences = %v, want %v", f.presences, tc.wantPresences)
+			}
+			for i := range tc.wantPresences {
+				if f.presences[i] != tc.wantPresences[i] {
+					t.Errorf("presence %d = %q, want %q", i, f.presences[i], tc.wantPresences[i])
+				}
+			}
+		})
+	}
+}
+
+func TestHandleMessageImageAttachment(t *testing.T) {
+	e := &events.Message{
+		Info: messageInfo(senderJID(), senderJID(), "Mom"),
+		Message: &waE2E.Message{
+			Conversation: proto.String("look at this"),
+			ImageMessage: &waE2E.ImageMessage{},
+		},
+	}
+	f := &fakeSession{imgData: testPNG(t, 64, 64)}
+	b := newTestBot(f)
+	var got gateway.Message
+	b.handleEvent(e, func(_ context.Context, msg gateway.Message) gateway.Reply {
+		got = msg
+		return gateway.Reply{}
+	})
+	if len(got.Attachments) != 1 {
+		t.Fatalf("attachments = %d, want 1", len(got.Attachments))
+	}
+	att := got.Attachments[0]
+	if att.Type != "image" || att.MIMEType != "image/jpeg" {
+		t.Fatalf("attachment = %s/%s, want image/image/jpeg", att.Type, att.MIMEType)
+	}
+	raw, err := base64.StdEncoding.DecodeString(att.Data)
+	if err != nil {
+		t.Fatalf("attachment data is not valid base64: %v", err)
+	}
+	if raw[0] != 0xFF || raw[1] != 0xD8 {
+		t.Error("decoded attachment is not JPEG data")
+	}
+	if len(f.sentTexts) != 0 {
+		t.Errorf("empty reply should not send, got %v", f.sentTexts)
+	}
+}
+
+func TestHandleMessageAudioAttachment(t *testing.T) {
+	e := &events.Message{
+		Info:    messageInfo(senderJID(), senderJID(), ""),
+		Message: &waE2E.Message{AudioMessage: &waE2E.AudioMessage{}},
+	}
+	f := &fakeSession{audData: []byte("ogg-bytes-here")}
+	b := newTestBot(f)
+	var got gateway.Message
+	b.handleEvent(e, func(_ context.Context, msg gateway.Message) gateway.Reply {
+		got = msg
+		return gateway.Reply{}
+	})
+	if len(got.Attachments) != 1 {
+		t.Fatalf("attachments = %d, want 1", len(got.Attachments))
+	}
+	att := got.Attachments[0]
+	if att.Type != "audio" || att.MIMEType != "audio/ogg" {
+		t.Fatalf("attachment = %s/%s, want audio/audio/ogg", att.Type, att.MIMEType)
+	}
+	raw, err := base64.StdEncoding.DecodeString(att.Data)
+	if err != nil || string(raw) != "ogg-bytes-here" {
+		t.Fatalf("audio round-trip failed: %q, %v", raw, err)
+	}
+}
+
+func TestHandleMessageMediaFailuresDontDropText(t *testing.T) {
+	cases := []struct {
+		name         string
+		dlErr        error
+		oversizedImg bool
+		wantHandled  bool
+		wantAttTypes []string
+	}{
+		{name: "download error keeps text", dlErr: errors.New("network"), wantHandled: true},
+		{name: "oversized image dropped, text kept", oversizedImg: true, wantHandled: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			img := testPNG(t, 64, 64)
+			if tc.oversizedImg {
+				img = make([]byte, 5*1024*1024+1)
+			}
+			f := &fakeSession{dlErr: tc.dlErr, imgData: img}
+			b := newTestBot(f)
+			e := &events.Message{
+				Info:    messageInfo(senderJID(), senderJID(), ""),
+				Message: &waE2E.Message{Conversation: proto.String("caption"), ImageMessage: &waE2E.ImageMessage{}},
+			}
+			var got gateway.Message
+			handled := false
+			b.handleEvent(e, func(_ context.Context, msg gateway.Message) gateway.Reply {
+				handled = true
+				got = msg
+				return gateway.Reply{}
+			})
+			if handled != tc.wantHandled {
+				t.Fatalf("handled = %v, want %v", handled, tc.wantHandled)
+			}
+			if len(got.Attachments) != 0 {
+				t.Errorf("expected no attachments, got %d", len(got.Attachments))
+			}
+			if got.Text != "caption" {
+				t.Errorf("text = %q, want caption preserved", got.Text)
+			}
+		})
+	}
+}

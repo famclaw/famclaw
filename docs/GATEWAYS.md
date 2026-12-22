@@ -77,6 +77,50 @@ Same as Telegram — each family member sends a message in the Discord server. T
 
 **Voice messages.** Audio attachments — voice clips and audio files — sent on Discord are transcribed into text before they reach the assistant, so a spoken request gets the same age/approval gating as a typed one. This requires voice transcription to be enabled (see `tools.transcription` in the README); when it is not enabled, the assistant replies with a visible "voice isn't available" notice instead of silently dropping the message.
 
+## WhatsApp
+
+WhatsApp uses [whatsmeow](https://github.com/tulir/whatsmeow), a pure-Go
+library that talks to WhatsApp over an outbound WebSocket — no business API
+account, no public webhook, and no static IP required, so it works from a
+home server behind NAT.
+
+### 1. Enable the gateway
+
+```yaml
+gateways:
+  whatsapp:
+    enabled: true
+    # store_path: "/var/lib/famclaw/whatsapp.db"  # optional; defaults to whatsapp.db next to the main database
+```
+
+### 2. Pair by QR code
+
+On first start (or whenever the session store is missing), FamClaw prints a
+rotating QR code to its log (stderr). On your phone: **Settings → Linked
+devices → Link a device**, then scan the code. The paired-session credentials
+are stored in the SQLite session file — back it up like any other secret, or
+the family will have to re-scan. If nobody scans in time, the pairing times
+out and FamClaw retries with a fresh code.
+
+### 3. Link accounts
+
+Same as Telegram — each family member messages the linked number. FamClaw
+logs unknown accounts; link them in the web dashboard. Because a WhatsApp
+personal account can open a DM to any number, reminders and proactive
+notifications can reach a member on WhatsApp even before they message first
+(unlike Telegram bots).
+
+**Photos.** Images sent on WhatsApp join the same multimodal path as
+Telegram/Discord: they are downscaled and routed to the configured image
+profile for understanding, behind the policy gates.
+
+**Voice messages.** Voice notes are transcribed into text before the policy
+gates, exactly like on the other gateways (requires voice transcription to be
+enabled).
+
+**Outbound formatting.** Replies are plain text; WhatsApp's own `*bold*` /
+`_italic_` markup is not translated from the model's markdown yet.
+
 ---
 
 The same family member can be linked to multiple gateways. Emma's Telegram and Discord accounts all map to her FamClaw profile with her age-based policy.

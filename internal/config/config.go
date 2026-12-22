@@ -344,8 +344,9 @@ type InferenceConfig struct {
 }
 
 type GatewaysConfig struct {
-	Telegram TelegramConfig  `yaml:"telegram"`
-	Discord  DiscordGWConfig `yaml:"discord"`
+	Telegram TelegramConfig   `yaml:"telegram"`
+	Discord  DiscordGWConfig  `yaml:"discord"`
+	WhatsApp WhatsAppGWConfig `yaml:"whatsapp"`
 	// MessageDebounceMS is the inbound coalescing window: rapid
 	// consecutive plain-text messages from the same user in the same
 	// channel are joined with a newline into a single agent turn
@@ -379,6 +380,13 @@ type TelegramConfig struct {
 type DiscordGWConfig struct {
 	Enabled bool   `yaml:"enabled"`
 	Token   string `yaml:"token"`
+}
+
+type WhatsAppGWConfig struct {
+	Enabled bool `yaml:"enabled"`
+	// StorePath is the SQLite file holding the paired-device session
+	// credentials. Empty defaults to whatsapp.db next to the main database.
+	StorePath string `yaml:"store_path"`
 }
 
 type ServerConfig struct {

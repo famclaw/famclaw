@@ -43,6 +43,7 @@ import (
 	"github.com/famclaw/famclaw/internal/gateway"
 	"github.com/famclaw/famclaw/internal/gateway/discord"
 	"github.com/famclaw/famclaw/internal/gateway/telegram"
+	"github.com/famclaw/famclaw/internal/gateway/whatsapp"
 	"github.com/famclaw/famclaw/internal/honeybadger"
 	"github.com/famclaw/famclaw/internal/identity"
 	"github.com/famclaw/famclaw/internal/inference"
@@ -1100,6 +1101,21 @@ func main() {
 		gateways = append(gateways, discord.NewWithSandbox(cfg.Gateways.Discord.Token, sandboxRoot, cfg.Tools.SandboxScope))
 		log.Printf("Gateway: Discord enabled")
 	}
+	if cfg.Gateways.WhatsApp.Enabled {
+		storePath := cfg.Gateways.WhatsApp.StorePath
+		if storePath == "" {
+			storePath = filepath.Join(filepath.Dir(cfg.Storage.DBPath), "whatsapp.db")
+		}
+		waBot, err := whatsapp.New(storePath)
+		if err != nil {
+			// A broken session store must not take the whole process down;
+			// the gateway is skipped and the error is loud in the log.
+			log.Printf("Gateway: WhatsApp disabled — %v", err)
+		} else {
+			gateways = append(gateways, waBot)
+			log.Printf("Gateway: WhatsApp enabled (session store: %s)", storePath)
+		}
+	}
 	stopGateways := func() {}
 	var reminderScheduler *reminder.Scheduler
 	if len(gateways) > 0 {
@@ -1254,6 +1270,9 @@ func main() {
 	}
 	if cfg.Gateways.Discord.Enabled && cfg.Gateways.Discord.Token != "" {
 		reloadRegistry.RequireRestart("discord-gateway", "bots are started once at startup")
+	}
+	if cfg.Gateways.WhatsApp.Enabled {
+		reloadRegistry.RequireRestart("whatsapp-gateway", "pairing session and websocket started once at startup")
 	}
 	if sidecar != nil {
 		reloadRegistry.RequireRestart("inference-sidecar", "llama-server started once at startup")

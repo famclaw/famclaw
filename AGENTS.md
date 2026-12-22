@@ -6,7 +6,7 @@ FamClaw is a secure, local-first family AI gateway that connects family members 
 
 ### Runtime shape
 
-The process starts with `cmd/famclaw/main.go`, which loads configuration from the path specified by `--config` (default `config.yaml`), initializes the database, and starts gateways (Telegram, Discord) and the web server. The gateway router (`internal/gateway/router.go`) handles incoming messages, resolves identities, and routes them through the policy pipeline. The web server (`internal/web/server.go`) serves the UI and REST/WebSocket API. All components are wired through dependency injection, with the `main.go` file orchestrating startup and shutdown.
+The process starts with `cmd/famclaw/main.go`, which loads configuration from the path specified by `--config` (default `config.yaml`), initializes the database, and starts gateways (Telegram, Discord, WhatsApp) and the web server. The gateway router (`internal/gateway/router.go`) handles incoming messages, resolves identities, and routes them through the policy pipeline. The web server (`internal/web/server.go`) serves the UI and REST/WebSocket API. All components are wired through dependency injection, with the `main.go` file orchestrating startup and shutdown.
 
 ### Package map (internal/)
 
