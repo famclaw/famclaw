@@ -44,7 +44,7 @@ func TestNeedsSetup(t *testing.T) {
 			llm: config.LLMConfig{
 				Default: "lan",
 				Profiles: map[string]config.LLMProfile{
-					"lan": {BaseURL: "http://ollama:11434", Model: "qwen3:14b"},
+					"lan":   {BaseURL: "http://ollama:11434", Model: "qwen3:14b"},
 					"cloud": {BaseURL: "https://api.example.com", Model: "gpt-4o"},
 				},
 			},

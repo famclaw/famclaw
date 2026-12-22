@@ -1240,6 +1240,23 @@ type LLMEndpoint struct {
 	Timeout time.Duration
 }
 
+// LLMConfigured reports whether a usable LLM endpoint is configured, using
+// the same resolution as LLMEndpointFor: when llm.default names an existing
+// profile, that profile must be complete (base_url + model); when it is
+// empty or names a missing profile, the legacy base_url + model pair must be
+// complete. It is the single source of truth for the setup-wizard gate
+// (web.NeedsSetup delegates here) so the configured-ness rule lives next to
+// the endpoint resolution it mirrors instead of being re-implemented in the
+// web layer, where the two could silently drift.
+func (c *Config) LLMConfigured() bool {
+	if c.LLM.Default != "" {
+		if p, ok := c.LLM.Profiles[c.LLM.Default]; ok {
+			return p.BaseURL != "" && p.Model != ""
+		}
+	}
+	return c.LLM.BaseURL != "" && c.LLM.Model != ""
+}
+
 // LLMEndpointFor resolves the full LLM endpoint for a user.
 // Priority: user.LLMProfile → cfg.LLM.Default → legacy cfg.LLM.BaseURL/Model.
 func (c *Config) LLMEndpointFor(user *UserConfig) LLMEndpoint {

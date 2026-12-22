@@ -447,21 +447,13 @@ func (s *Server) writeConfig() error {
 }
 
 // NeedsSetup reports whether the first-boot wizard must run because the LLM
-// is not fully configured. It mirrors config.LLMEndpointFor's resolution:
-// a complete legacy base_url+model pair counts as configured, and so does a
-// default named profile that resolves to a complete endpoint. Checking only
-// the legacy fields made a profiles-only config (llm.default + llm.profiles)
-// report needs_setup forever, trapping the user in the wizard (#109).
+// is not fully configured. The configured-ness rule lives in
+// config.LLMConfigured (the single source of truth mirroring
+// LLMEndpointFor's resolution); checking only the legacy fields there made a
+// profiles-only config (llm.default + llm.profiles) report needs_setup
+// forever, trapping the user in the wizard (#109).
 func (s *Server) NeedsSetup() bool {
 	s.cfgMu.RLock()
 	defer s.cfgMu.RUnlock()
-	if s.cfg.LLM.BaseURL != "" && s.cfg.LLM.Model != "" {
-		return false
-	}
-	if s.cfg.LLM.Default != "" {
-		if p, ok := s.cfg.LLM.Profiles[s.cfg.LLM.Default]; ok && p.BaseURL != "" && p.Model != "" {
-			return false
-		}
-	}
-	return true
+	return !s.cfg.LLMConfigured()
 }
