@@ -48,6 +48,9 @@ func (r *Router) handleMCPCommand(ctx context.Context, actor string, fields []st
 				cfg.URL = value
 			case "headers":
 				// headers are comma-separated key=value pairs
+				if cfg.Headers == nil {
+					cfg.Headers = make(map[string]string)
+				}
 				for _, header := range strings.Split(value, ",") {
 					h := strings.SplitN(header, "=", 2)
 					if len(h) != 2 {

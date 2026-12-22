@@ -131,6 +131,20 @@ func TestHandleMCPCommand(t *testing.T) {
 			wantText:   "MCP server \"non-existent\" removed.",
 			wantPolicy: "mcp",
 		},
+		{
+			name:       "add http server with headers - parent",
+			userName:   "parent",
+			fields:     []string{"mcp", "add", "test-headers", "http", "url=http://example.com", "headers=X-Token=abc,Authorization=bearer xyz"},
+			wantText:   "MCP server \"test-headers\" added.",
+			wantPolicy: "mcp",
+		},
+		{
+			name:       "add http server with malformed header - parent",
+			userName:   "parent",
+			fields:     []string{"mcp", "add", "test-bad-header", "http", "url=http://example.com", "headers=missing-equals"},
+			wantText:   "Invalid header: missing-equals",
+			wantPolicy: "error",
+		},
 	}
 
 	for _, tc := range testCases {
