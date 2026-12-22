@@ -17,9 +17,11 @@ import (
 )
 
 // docTestServer stands up a fake Telegram Bot API serving one update that
-// carries a document (doc == nil serves a text-only update), plus the
-// getFile/file-download endpoints the bot calls for it.
-func docTestServer(t *testing.T, chatType string, doc map[string]any, fileData []byte) *httptest.Server {
+// carries a document (doc == nil serves a text-only update) plus the
+// getFile/file-download endpoints the bot calls for it. caption, when
+// non-empty, is attached to the message as Telegram attaches media
+// captions (message.caption, not message.text).
+func docTestServer(t *testing.T, chatType string, caption string, doc map[string]any, fileData []byte) *httptest.Server {
 	t.Helper()
 	updateCallCount := 0
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -31,6 +33,9 @@ func docTestServer(t *testing.T, chatType string, doc map[string]any, fileData [
 				msg := map[string]any{
 					"chat": map[string]any{"id": 100, "type": chatType},
 					"from": map[string]any{"id": 42, "first_name": "John"},
+				}
+				if caption != "" {
+					msg["caption"] = caption
 				}
 				if doc != nil {
 					msg["document"] = doc
@@ -163,7 +168,7 @@ func TestTelegramDocumentAttachment(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			fileData := []byte("document-payload")
-			server := docTestServer(t, tt.chatType, tt.doc, fileData)
+			server := docTestServer(t, tt.chatType, "", tt.doc, fileData)
 			defer server.Close()
 
 			base := t.TempDir()
@@ -222,7 +227,7 @@ func TestTelegramDocumentAttachment(t *testing.T) {
 // readable at the path the note names.
 func TestTelegramDocumentNoteOnlyText(t *testing.T) {
 	fileData := []byte("chapter-notes")
-	server := docTestServer(t, "private", map[string]any{"file_id": "f1", "file_name": "notes.md", "file_size": len(fileData)}, fileData)
+	server := docTestServer(t, "private", "", map[string]any{"file_id": "f1", "file_name": "notes.md", "file_size": len(fileData)}, fileData)
 	defer server.Close()
 
 	base := t.TempDir()
@@ -239,6 +244,31 @@ func TestTelegramDocumentNoteOnlyText(t *testing.T) {
 	}
 	if string(got) != string(fileData) {
 		t.Errorf("file content = %q, want %q", got, fileData)
+	}
+}
+
+// TestTelegramDocumentCaptionPreserved verifies that a document's caption
+// (Telegram delivers it in message.caption, not message.text) reaches the
+// agent message alongside the saved-attachment note instead of being
+// silently dropped.
+func TestTelegramDocumentCaptionPreserved(t *testing.T) {
+	fileData := []byte("chapter-notes")
+	server := docTestServer(t, "private", "summarize this file", map[string]any{"file_id": "f1", "file_name": "notes.md", "file_size": len(fileData)}, fileData)
+	defer server.Close()
+
+	base := t.TempDir()
+	bot := NewWithSandbox("test-token", base, "conversation")
+	bot.endpoint = server.URL
+
+	captured := runDocumentUpdate(t, bot)
+	if !strings.Contains(captured.Text, "summarize this file") {
+		t.Errorf("text = %q, want it to contain the caption %q", captured.Text, "summarize this file")
+	}
+	if !strings.Contains(captured.Text, "Saved attachment: notes.md") {
+		t.Errorf("text = %q, want it to contain the saved-attachment note", captured.Text)
+	}
+	if _, err := os.Stat(filepath.Join(base, "conversations", "telegram", "42", "notes.md")); err != nil {
+		t.Fatalf("saved file not found: %v", err)
 	}
 }
 

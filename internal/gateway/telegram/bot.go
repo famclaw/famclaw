@@ -237,8 +237,15 @@ func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg
 				IsGroup:    isGroup,
 			}
 			var parts []string
-			if u.Message.Text != "" {
-				parts = append(parts, u.Message.Text)
+			// Standalone messages carry their content in Text; media
+			// (documents, photos, voice/audio sent as files) carries it
+			// in Caption. A message has one or the other, never both.
+			content := u.Message.Text
+			if content == "" {
+				content = u.Message.Caption
+			}
+			if content != "" {
+				parts = append(parts, content)
 			}
 			if note := b.ingestDocument(ctx, msgCtx, u.Message.Document); note != "" {
 				parts = append(parts, note)
@@ -333,6 +340,7 @@ type tgMessage struct {
 	Chat     tgChat      `json:"chat"`
 	From     tgUser      `json:"from"`
 	Text     string      `json:"text"`
+	Caption  string      `json:"caption,omitempty"`
 	Photo    []tgPhoto   `json:"photo,omitempty"`
 	Voice    *tgVoice    `json:"voice,omitempty"`
 	Audio    *tgAudio    `json:"audio,omitempty"`
@@ -465,7 +473,7 @@ func shouldSkipUpdate(msg *tgMessage) bool {
 	if msg == nil {
 		return true
 	}
-	return msg.Text == "" && len(msg.Photo) == 0 && msg.Voice == nil && msg.Audio == nil && msg.Document == nil
+	return msg.Text == "" && msg.Caption == "" && len(msg.Photo) == 0 && msg.Voice == nil && msg.Audio == nil && msg.Document == nil
 }
 
 type tgChat struct {
