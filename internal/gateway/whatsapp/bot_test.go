@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/famclaw/famclaw/internal/gateway"
 	"go.mau.fi/whatsmeow"
@@ -18,22 +19,23 @@ import (
 
 // fakeSession is an in-memory waSession for tests.
 type fakeSession struct {
-	loggedIn   bool
-	sentJIDs   []types.JID
-	sentTexts  []string
-	sendErr    error
-	imgData    []byte
-	audData    []byte
-	dlErr      error
-	presences  []types.ChatPresence
-	added      int
-	removedIDs []uint32
-	downloads  int
+	loggedIn    bool
+	sentJIDs    []types.JID
+	sentTexts   []string
+	sendErr     error
+	imgData     []byte
+	audData     []byte
+	dlErr       error
+	presences   []types.ChatPresence
+	added       int
+	removedIDs  []uint32
+	downloads   int
+	disconnects int
 }
 
 func (f *fakeSession) IsLoggedIn() bool { return f.loggedIn }
 func (f *fakeSession) Connect() error   { return nil }
-func (f *fakeSession) Disconnect()      {}
+func (f *fakeSession) Disconnect()      { f.disconnects++ }
 func (f *fakeSession) AddEventHandler(whatsmeow.EventHandler) uint32 {
 	f.added++
 	return uint32(f.added)
@@ -75,6 +77,14 @@ func (f *fakeSession) SendChatPresence(_ context.Context, _ types.JID, state typ
 
 func newTestBot(f *fakeSession) *Bot {
 	return &Bot{client: f, ctx: context.Background()}
+}
+
+// handleAndWait dispatches one event and blocks until any per-message
+// handler goroutine started by handleEvent has finished, so tests can
+// assert on handler-visible state deterministically.
+func handleAndWait(b *Bot, e any, handleMsg func(context.Context, gateway.Message) gateway.Reply) {
+	b.handleEvent(e, handleMsg)
+	b.inFlight.Wait()
 }
 
 func senderJID() types.JID { return testJID("15551234567", "s.whatsapp.net") }
@@ -168,7 +178,7 @@ func TestHandleMessageText(t *testing.T) {
 	f := &fakeSession{}
 	b := newTestBot(f)
 	var got gateway.Message
-	b.handleEvent(textEvent("hello"), func(_ context.Context, msg gateway.Message) gateway.Reply {
+	handleAndWait(b, textEvent("hello"), func(_ context.Context, msg gateway.Message) gateway.Reply {
 		got = msg
 		return gateway.Reply{}
 	})
@@ -253,7 +263,7 @@ func TestHandleMessageDelivery(t *testing.T) {
 			b := newTestBot(f)
 			var got gateway.Message
 			handled := false
-			b.handleEvent(tc.event, func(_ context.Context, msg gateway.Message) gateway.Reply {
+			handleAndWait(b, tc.event, func(_ context.Context, msg gateway.Message) gateway.Reply {
 				handled = true
 				got = msg
 				return gateway.Reply{Text: "hi there"}
@@ -294,12 +304,17 @@ func TestStartRegistersHandlerOnce(t *testing.T) {
 	handle := func(context.Context, gateway.Message) gateway.Reply { return gateway.Reply{} }
 
 	// First Start: not logged in, QR channel closes immediately → pairing
-	// fails and the router's backoff loop retries Start on the same Bot.
+	// fails, the connection is torn down, and the router's backoff loop
+	// retries Start on the same Bot.
 	if err := b.Start(context.Background(), handle); err == nil {
 		t.Fatal("first Start returned nil, want pairing error")
 	}
+	if f.disconnects != 1 {
+		t.Errorf("disconnects after failed pairing = %d, want 1 (leaked connection per retry)", f.disconnects)
+	}
 	// Second Start (retry): already logged in; a pre-cancelled ctx makes it
-	// reach the shutdown path immediately.
+	// reach the shutdown path immediately. The pairing-failure retry must not
+	// stack a second event handler.
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	f.loggedIn = true
@@ -309,8 +324,62 @@ func TestStartRegistersHandlerOnce(t *testing.T) {
 	if f.added != 1 {
 		t.Errorf("event handler added %d times across Start retries, want 1", f.added)
 	}
+	if f.disconnects != 2 {
+		t.Errorf("disconnects after shutdown = %d, want 2", f.disconnects)
+	}
 	if len(f.removedIDs) != 1 || f.removedIDs[0] != 1 {
-		t.Errorf("removed handler IDs = %v, want [1]", f.removedIDs)
+		t.Fatalf("removed handler IDs = %v, want [1]", f.removedIDs)
+	}
+	// Third Start: a clean shutdown clears the registration, so re-entry must
+	// register again — a stale once-only guard would leave the client
+	// connected with no handler and silently drop every inbound message.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	cancel2()
+	if err := b.Start(ctx2, handle); err != nil {
+		t.Fatalf("third Start: %v", err)
+	}
+	if f.added != 2 {
+		t.Errorf("event handler added %d times total, want 2 (re-entry must re-register)", f.added)
+	}
+	wantRemoved := []uint32{1, 2}
+	if len(f.removedIDs) != len(wantRemoved) {
+		t.Fatalf("removed handler IDs = %v, want %v", f.removedIDs, wantRemoved)
+	}
+	for i, id := range wantRemoved {
+		if f.removedIDs[i] != id {
+			t.Errorf("removed handler IDs = %v, want %v", f.removedIDs, wantRemoved)
+			break
+		}
+	}
+	if f.disconnects != 3 {
+		t.Errorf("disconnects after third shutdown = %d, want 3", f.disconnects)
+	}
+}
+
+func TestHandleEventDoesNotBlockDispatcher(t *testing.T) {
+	f := &fakeSession{imgData: testPNG(t, 64, 64)}
+	b := newTestBot(f)
+	// whatsmeow invokes event handlers synchronously under a lock, so a slow
+	// router round trip handled inline would stall every later event on the
+	// connection. handleEvent must return promptly regardless.
+	release := make(chan struct{})
+	returned := make(chan struct{})
+	go func() {
+		b.handleEvent(textEvent("hi"), func(context.Context, gateway.Message) gateway.Reply {
+			<-release
+			return gateway.Reply{Text: "done"}
+		})
+		close(returned)
+	}()
+	select {
+	case <-returned:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handleEvent blocked on a slow router turn; dispatcher would stall")
+	}
+	close(release)
+	b.inFlight.Wait()
+	if len(f.sentTexts) != 1 || f.sentTexts[0] != "done" {
+		t.Errorf("sent texts = %v, want [done] after the slow turn completes", f.sentTexts)
 	}
 }
 
@@ -343,7 +412,7 @@ func TestSkippedMessageDoesNotDownloadMedia(t *testing.T) {
 			}
 			tc.mutate(e)
 			handled := false
-			b.handleEvent(e, func(context.Context, gateway.Message) gateway.Reply {
+			handleAndWait(b, e, func(context.Context, gateway.Message) gateway.Reply {
 				handled = true
 				return gateway.Reply{}
 			})
@@ -368,7 +437,7 @@ func TestHandleMessageImageAttachment(t *testing.T) {
 	f := &fakeSession{imgData: testPNG(t, 64, 64)}
 	b := newTestBot(f)
 	var got gateway.Message
-	b.handleEvent(e, func(_ context.Context, msg gateway.Message) gateway.Reply {
+	handleAndWait(b, e, func(_ context.Context, msg gateway.Message) gateway.Reply {
 		got = msg
 		return gateway.Reply{}
 	})
@@ -399,7 +468,7 @@ func TestHandleMessageAudioAttachment(t *testing.T) {
 	f := &fakeSession{audData: []byte("ogg-bytes-here")}
 	b := newTestBot(f)
 	var got gateway.Message
-	b.handleEvent(e, func(_ context.Context, msg gateway.Message) gateway.Reply {
+	handleAndWait(b, e, func(_ context.Context, msg gateway.Message) gateway.Reply {
 		got = msg
 		return gateway.Reply{}
 	})
@@ -441,7 +510,7 @@ func TestHandleMessageMediaFailuresDontDropText(t *testing.T) {
 			}
 			var got gateway.Message
 			handled := false
-			b.handleEvent(e, func(_ context.Context, msg gateway.Message) gateway.Reply {
+			handleAndWait(b, e, func(_ context.Context, msg gateway.Message) gateway.Reply {
 				handled = true
 				got = msg
 				return gateway.Reply{}

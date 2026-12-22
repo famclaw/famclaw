@@ -53,24 +53,30 @@ type Bot struct {
 	// sends, and typing indicators root here — never at a per-message ctx.
 	ctx context.Context
 
-	handlerOnce sync.Once
-	handlerID   uint32
-	registered  bool
+	// inFlight tracks per-message handler goroutines so handleEvent can hand
+	// each inbound message to its own goroutine without blocking the whatsmeow
+	// event dispatcher (which invokes handlers synchronously under a lock).
+	inFlight sync.WaitGroup
+
+	handlerID  uint32
+	registered bool
 }
 
 // registerHandler ensures the whatsmeow event handler is registered exactly
-// once, even when Start is re-entered by the router's backoff loop after a
-// pairing timeout. Registering per Start attempt would stack N handlers and
-// dispatch every inbound message N times (duplicate LLM calls, duplicate
-// replies). The first handleMsg wins; the router passes the same handler on
-// every retry.
+// once while a session is up, even when Start is re-entered by the router's
+// backoff loop after a pairing timeout. Registering per Start attempt would
+// stack N handlers and dispatch every inbound message N times (duplicate LLM
+// calls, duplicate replies). The guard is a plain flag, not sync.Once: after
+// a clean shutdown removeHandler clears it, so a later Start re-registers
+// instead of silently connecting with no handler (dropping every message).
 func (b *Bot) registerHandler(handleMsg func(ctx context.Context, msg gateway.Message) gateway.Reply) {
-	b.handlerOnce.Do(func() {
-		b.handlerID = b.client.AddEventHandler(whatsmeow.EventHandler(func(evt any) {
-			b.handleEvent(evt, handleMsg)
-		}))
-		b.registered = true
-	})
+	if b.registered {
+		return
+	}
+	b.handlerID = b.client.AddEventHandler(whatsmeow.EventHandler(func(evt any) {
+		b.handleEvent(evt, handleMsg)
+	}))
+	b.registered = true
 }
 
 // removeHandler unregisters the event handler on shutdown, pairing with
@@ -111,11 +117,17 @@ func (b *Bot) Name() string { return "whatsapp" }
 func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg gateway.Message) gateway.Reply) error {
 	b.ctx = ctx
 	b.registerHandler(handleMsg)
+	// Every error return tears the connection down: the router's backoff loop
+	// retries Start on this same Bot, and a live connection would both leak a
+	// websocket per attempt and make GetQRChannel refuse re-registration
+	// (ErrQRAlreadyConnected) while the store still lacks device credentials.
 	if !b.client.IsLoggedIn() {
 		if err := b.pair(ctx); err != nil {
+			b.client.Disconnect()
 			return err
 		}
 	} else if err := b.client.Connect(); err != nil {
+		b.client.Disconnect()
 		return fmt.Errorf("connecting to WhatsApp: %w", err)
 	}
 	log.Printf("[whatsapp] connected")
@@ -134,21 +146,34 @@ func (b *Bot) pair(ctx context.Context) error {
 		return fmt.Errorf("registering QR channel: %w", err)
 	}
 	paired := make(chan error, 1)
+	// done guarantees the reader goroutine exits on every return path —
+	// Connect failure, pairing error, or ctx cancellation — instead of
+	// lingering on qrChan until the channel happens to close.
+	done := make(chan struct{})
 	go func() {
-		for item := range qrChan {
-			switch {
-			case item.Event == whatsmeow.QRChannelEventCode:
-				renderQRCode(item.Code)
-			case item == whatsmeow.QRChannelSuccess:
-				paired <- nil
+		for {
+			select {
+			case <-done:
 				return
-			default:
-				paired <- fmt.Errorf("pairing %s: %v", item.Event, item.Error)
-				return
+			case item, ok := <-qrChan:
+				if !ok {
+					paired <- fmt.Errorf("QR channel closed before pairing completed")
+					return
+				}
+				switch {
+				case item.Event == whatsmeow.QRChannelEventCode:
+					renderQRCode(item.Code)
+				case item == whatsmeow.QRChannelSuccess:
+					paired <- nil
+					return
+				default:
+					paired <- fmt.Errorf("pairing %s: %v", item.Event, item.Error)
+					return
+				}
 			}
 		}
-		paired <- fmt.Errorf("QR channel closed before pairing completed")
 	}()
+	defer close(done)
 	if err := b.client.Connect(); err != nil {
 		return fmt.Errorf("connecting for pairing: %w", err)
 	}
@@ -169,13 +194,20 @@ func renderQRCode(code string) {
 	})
 }
 
-// handleEvent dispatches one whatsmeow event. Message events feed the router;
-// lifecycle events are logged; a replaced stream means the session was opened
+// handleEvent dispatches one whatsmeow event. Message events feed the router
+// in their own goroutine — whatsmeow invokes event handlers synchronously
+// under a lock, so a slow router round trip (policy, LLM, tools, media
+// download) handled inline would stall every later event on this connection.
+// Lifecycle events are logged; a replaced stream means the session was opened
 // elsewhere, so we disconnect rather than fight the other device.
 func (b *Bot) handleEvent(evt any, handleMsg func(ctx context.Context, msg gateway.Message) gateway.Reply) {
 	switch e := evt.(type) {
 	case *events.Message:
-		b.handleMessage(e, handleMsg)
+		b.inFlight.Add(1)
+		go func() {
+			defer b.inFlight.Done()
+			b.handleMessage(e, handleMsg)
+		}()
 	case *events.Connected:
 		log.Printf("[whatsapp] websocket connected")
 	case *events.Disconnected:
