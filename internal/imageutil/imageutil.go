@@ -6,47 +6,60 @@ import (
 	"fmt"
 	"image"
 	"image/jpeg"
+	"image/png"
 
 	"golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
 	_ "image/gif"
-	_ "image/png"
 )
 
-// ResizeImage resizes an image to fit within maxDim while preserving aspect ratio.
-// Returns the image data in JPEG format.
-func ResizeImage(imageData []byte, maxDim int) ([]byte, error) {
-	// Parse the original image
-	img, _, err := image.Decode(bytes.NewReader(imageData))
+// Limits applied to inbound images by every gateway before an image reaches
+// the LLM.
+const (
+	// MaxImageBytes is the maximum size in bytes an image attachment may have
+	// after processing (5MB, RPi-friendly).
+	MaxImageBytes = 5 * 1024 * 1024
+	// MaxImageWidth is the maximum image width in pixels sent to the LLM
+	// (aspect ratio preserved when downscaling).
+	MaxImageWidth = 1280
+	// MaxImageHeight is the maximum image height in pixels sent to the LLM
+	// (aspect ratio preserved when downscaling).
+	MaxImageHeight = 720
+)
+
+// ResizeImage scales an image down to fit within maxWidth×maxHeight while
+// preserving aspect ratio, re-encoding it in the same format: JPEG at quality
+// 85, PNG with transparency preserved. Formats that cannot be re-encoded
+// (GIF, WebP) and undecodable data pass through unchanged.
+//
+// It returns the output bytes and their MIME type. When the input passes
+// through unchanged, the MIME type is "" so callers can keep their own.
+func ResizeImage(imageData []byte, maxWidth, maxHeight int) ([]byte, string, error) {
+	img, imgFormat, err := image.Decode(bytes.NewReader(imageData))
 	if err != nil {
-		return nil, fmt.Errorf("decoding image: %w", err)
+		// Undecodable data: pass through unchanged so the caller can decide.
+		return imageData, "", nil
+	}
+	if imgFormat != "jpeg" && imgFormat != "png" {
+		// Unsupported format (GIF/WebP): pass through unchanged.
+		return imageData, "", nil
 	}
 
-	// Get original dimensions
 	bounds := img.Bounds()
 	origWidth := bounds.Dx()
 	origHeight := bounds.Dy()
 
-	// Calculate new dimensions preserving aspect ratio
-	var newWidth, newHeight int
-	if origWidth > maxDim || origHeight > maxDim {
-		// Needs scaling
-		if origWidth > origHeight {
-			// Landscape image
-			newWidth = maxDim
-			newHeight = int(float64(origHeight) * float64(maxDim) / float64(origWidth))
-		} else {
-			// Portrait or square image
-			newHeight = maxDim
-			newWidth = int(float64(origWidth) * float64(maxDim) / float64(origHeight))
+	// Compute a uniform scale so both dimensions fit within the constraints.
+	newWidth, newHeight := origWidth, origHeight
+	if origWidth > maxWidth || origHeight > maxHeight {
+		scale := float64(maxWidth) / float64(origWidth)
+		if heightScale := float64(maxHeight) / float64(origHeight); heightScale < scale {
+			scale = heightScale
 		}
-	} else {
-		// Already within limits
-		newWidth = origWidth
-		newHeight = origHeight
+		newWidth = int(float64(origWidth) * scale)
+		newHeight = int(float64(origHeight) * scale)
 	}
-
-	// Ensure we don't go below 1 pixel
+	// Ensure we don't go below 1 pixel.
 	if newWidth < 1 {
 		newWidth = 1
 	}
@@ -54,27 +67,26 @@ func ResizeImage(imageData []byte, maxDim int) ([]byte, error) {
 		newHeight = 1
 	}
 
-	var resized image.Image
-	if newWidth == origWidth && newHeight == origHeight {
-		// No scaling needed, use original
-		resized = img
-	} else {
-		// Create a new image with the target dimensions
-		resizedImg := image.NewRGBA(image.Rect(0, 0, newWidth, newHeight))
-		// Scale the image using Catmull-Rom resampling
-		draw.CatmullRom.Scale(resizedImg, resizedImg.Bounds(), img, img.Bounds(), draw.Over, nil)
-		resized = resizedImg
+	var resized image.Image = img
+	if newWidth != origWidth || newHeight != origHeight {
+		scaled := image.NewRGBA(image.Rect(0, 0, newWidth, newHeight))
+		// Scale using Catmull-Rom resampling.
+		draw.CatmullRom.Scale(scaled, scaled.Bounds(), img, img.Bounds(), draw.Over, nil)
+		resized = scaled
 	}
 
-	// Encode to JPEG
+	// Encode in the same format as the input.
 	var buf bytes.Buffer
-	err = jpeg.Encode(&buf, resized, &jpeg.Options{Quality: 85})
-	if err != nil {
-		return nil, fmt.Errorf("encoding image: %w", err)
+	mime := "image/jpeg"
+	if imgFormat == "png" {
+		// For PNG, preserve transparency.
+		mime = "image/png"
+		err = png.Encode(&buf, resized)
+	} else {
+		err = jpeg.Encode(&buf, resized, &jpeg.Options{Quality: 85})
 	}
-
-	return buf.Bytes(), nil
+	if err != nil {
+		return nil, "", fmt.Errorf("encoding image: %w", err)
+	}
+	return buf.Bytes(), mime, nil
 }
-
-// MaxImageBytes is the maximum size in bytes for an image (5MB).
-const MaxImageBytes = 5 * 1024 * 1024

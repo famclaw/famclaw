@@ -2,6 +2,8 @@ package whatsapp
 
 import (
 	"bytes"
+	"encoding/binary"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/png"
@@ -152,19 +154,21 @@ func TestExtractText(t *testing.T) {
 func TestPrepareImage(t *testing.T) {
 	smallPNG := testPNG(t, 100, 80)
 	oversized := make([]byte, imageutil.MaxImageBytes+1)
+	pngMagic := []byte("\x89PNG\r\n\x1a\n")
 
 	cases := []struct {
-		name         string
-		orig         []byte
-		mimetype     string
-		wantOK       bool
-		wantMime     string
-		wantJPEGData bool
+		name      string
+		orig      []byte
+		mimetype  string
+		wantOK    bool
+		wantMime  string
+		wantMagic []byte
 	}{
-		{name: "decodable image becomes JPEG", orig: smallPNG, mimetype: "image/png", wantOK: true, wantMime: "image/jpeg", wantJPEGData: true},
+		{name: "decodable image preserves format", orig: smallPNG, mimetype: "image/png", wantOK: true, wantMime: "image/png", wantMagic: pngMagic},
 		{name: "undecodable but within cap falls back", orig: []byte("not an image"), mimetype: "image/webp", wantOK: true, wantMime: "image/webp"},
 		{name: "undecodable with empty mime defaults", orig: []byte("not an image"), mimetype: "", wantOK: true, wantMime: "image/jpeg"},
 		{name: "oversized undecodable dropped", orig: oversized, mimetype: "image/png", wantOK: false},
+		{name: "over pixel budget dropped", orig: createHeaderOnlyPNG(10000, 10000), mimetype: "image/png", wantOK: false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -184,11 +188,32 @@ func TestPrepareImage(t *testing.T) {
 			if len(data) == 0 {
 				t.Error("kept image has empty data")
 			}
-			if tc.wantJPEGData && !bytes.HasPrefix(data, []byte{0xFF, 0xD8, 0xFF}) {
-				t.Error("JPEG mime but data is not JPEG")
+			if tc.wantMagic != nil && !bytes.HasPrefix(data, tc.wantMagic) {
+				t.Errorf("mime %q but data lacks the expected magic bytes", tc.wantMime)
 			}
 		})
 	}
+}
+
+// createHeaderOnlyPNG builds a valid PNG header (IHDR+IEND) declaring the
+// given dimensions without any pixel data, so the pixel-budget guard can be
+// tested without allocating a huge image.
+func createHeaderOnlyPNG(width, height int) []byte {
+	chunk := func(typ string, data []byte) []byte {
+		out := make([]byte, 12+len(data))
+		binary.BigEndian.PutUint32(out[0:4], uint32(len(data)))
+		copy(out[4:8], typ)
+		copy(out[8:8+len(data)], data)
+		binary.BigEndian.PutUint32(out[8+len(data):], crc32.ChecksumIEEE(append([]byte(typ), data...)))
+		return out
+	}
+	ihdr := make([]byte, 13)
+	binary.BigEndian.PutUint32(ihdr[0:4], uint32(width))
+	binary.BigEndian.PutUint32(ihdr[4:8], uint32(height))
+	ihdr[8] = 8 // bit depth
+	ihdr[9] = 2 // color type: RGB
+	out := append([]byte("\x89PNG\r\n\x1a\n"), chunk("IHDR", ihdr)...)
+	return append(out, chunk("IEND", nil)...)
 }
 
 func TestPrepareAudio(t *testing.T) {

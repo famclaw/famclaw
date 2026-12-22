@@ -8,9 +8,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"image"
-	"image/jpeg"
-	"image/png"
 	"io"
 	"log"
 	"mime/multipart"
@@ -22,14 +19,11 @@ import (
 	"unicode/utf8"
 
 	"github.com/famclaw/famclaw/internal/gateway"
+	"github.com/famclaw/famclaw/internal/imageutil"
 	"github.com/famclaw/famclaw/internal/notify"
 	"github.com/famclaw/famclaw/internal/sandboxpath"
-	"golang.org/x/image/draw"
 )
 
-const maxImageBytes = 5 * 1024 * 1024  // 5MB cap (RPi-friendly)
-const maxImageWidth = 1280             // Maximum width in pixels (preserve aspect ratio)
-const maxImageHeight = 720             // Maximum height in pixels (preserve aspect ratio)
 const maxAudioBytes = 25 * 1024 * 1024 // 25MB cap (matches transcription max_bytes default)
 
 // maxDocumentBytes is the maximum size in bytes for an inbound document
@@ -134,30 +128,29 @@ func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg
 					if err != nil {
 						log.Printf("[telegram] failed to download file: %v", err)
 					} else {
-						// Resize image if needed
-						resizedData, err := resizeImageToConstraints(origData)
+						// Downscale before sending so large photos fit the
+						// LLM's vision limits and the byte cap (same flow as
+						// the Discord gateway).
+						resizedData, mime, err := imageutil.ResizeImage(origData, imageutil.MaxImageWidth, imageutil.MaxImageHeight)
 						if err != nil {
 							log.Printf("[telegram] failed to resize image: %v", err)
-							photoData = origData
-						} else {
-							// Check if we actually resized
-							if len(resizedData) != len(origData) || !bytes.Equal(resizedData, origData) {
-								// We resized, so set mimeType to JPEG
-								mimeType = "image/jpeg"
-							} else {
-								// We did not resize, so determine MIME type from file extension
-								if strings.HasSuffix(strings.ToLower(fileInfo.FilePath), ".png") {
-									mimeType = "image/png"
-								} else {
-									mimeType = "image/jpeg"
-								}
-							}
-							photoData = resizedData
+							resizedData = origData
 						}
+						if mime == "" {
+							// Passed through unchanged (e.g. GIF/WebP):
+							// determine MIME type from the file extension.
+							if strings.HasSuffix(strings.ToLower(fileInfo.FilePath), ".png") {
+								mime = "image/png"
+							} else {
+								mime = "image/jpeg"
+							}
+						}
+						mimeType = mime
+						photoData = resizedData
 					}
 					// Check the size after potential resize
-					if len(photoData) > maxImageBytes {
-						log.Printf("[telegram] image %d bytes exceeds %d cap, falling back to original", len(photoData), maxImageBytes)
+					if len(photoData) > imageutil.MaxImageBytes {
+						log.Printf("[telegram] image %d bytes exceeds %d cap, falling back to original", len(photoData), imageutil.MaxImageBytes)
 						photoData = origData
 					}
 				}
@@ -803,86 +796,4 @@ type tgFile struct {
 	FileUniqueID string `json:"file_unique_id"`
 	FileSize     int    `json:"file_size,omitempty"`
 	FilePath     string `json:"file_path"`
-}
-
-// resizeImageToConstraints resizes an image to fit within 1280x720 while preserving aspect ratio.
-// Returns the image data in the same format as the input.
-// For unsupported image formats, passes through the original data unchanged.
-func resizeImageToConstraints(imageData []byte) ([]byte, error) {
-	// Try to decode the image to determine if we can process it
-	img, imgFormat, err := image.Decode(bytes.NewReader(imageData))
-	if err != nil {
-		// If we can't decode the image, pass through unchanged
-		return imageData, nil
-	}
-
-	// Check if we support the format - only JPEG and PNG are supported for resizing
-	// Other formats like GIF/WebP will be passed through unchanged
-	if imgFormat != "jpeg" && imgFormat != "png" {
-		// Unsupported format, pass through unchanged
-		return imageData, nil
-	}
-
-	// Get original dimensions
-	bounds := img.Bounds()
-	origWidth := bounds.Dx()
-	origHeight := bounds.Dy()
-
-	// Calculate new dimensions preserving aspect ratio
-	var newWidth, newHeight int
-	if origWidth > maxImageWidth || origHeight > maxImageHeight {
-		// Needs scaling
-		// Calculate scale factors for both dimensions
-		widthScale := float64(maxImageWidth) / float64(origWidth)
-		heightScale := float64(maxImageHeight) / float64(origHeight)
-
-		// Use the smaller scale to ensure both dimensions fit within constraints
-		scale := widthScale
-		if heightScale < widthScale {
-			scale = heightScale
-		}
-
-		// Calculate new dimensions
-		newWidth = int(float64(origWidth) * scale)
-		newHeight = int(float64(origHeight) * scale)
-	} else {
-		// Already within limits
-		newWidth = origWidth
-		newHeight = origHeight
-	}
-
-	// Ensure we don't go below 1 pixel
-	if newWidth < 1 {
-		newWidth = 1
-	}
-	if newHeight < 1 {
-		newHeight = 1
-	}
-
-	var resized image.Image
-	if newWidth == origWidth && newHeight == origHeight {
-		// No scaling needed, use original
-		resized = img
-	} else {
-		// Create a new image with the target dimensions
-		resizedImg := image.NewRGBA(image.Rect(0, 0, newWidth, newHeight))
-		// Scale the image using Catmull-Rom resampling
-		draw.CatmullRom.Scale(resizedImg, resizedImg.Bounds(), img, img.Bounds(), draw.Over, nil)
-		resized = resizedImg
-	}
-
-	// Encode in the same format as the input
-	var buf bytes.Buffer
-	if imgFormat == "png" {
-		// For PNG, preserve transparency
-		err = png.Encode(&buf, resized)
-	} else {
-		// For JPEG, encode with quality
-		err = jpeg.Encode(&buf, resized, &jpeg.Options{Quality: 85})
-	}
-	if err != nil {
-		return nil, fmt.Errorf("encoding image: %w", err)
-	}
-
-	return buf.Bytes(), nil
 }
