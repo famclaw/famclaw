@@ -215,6 +215,12 @@ jobs:
       # ── 6. Start server + integration smoke tests ──────────────────────────
       # Policies are embedded in the binary, so this smoke test does not
       # need to install OPA or set policies.dir.
+      #
+      # Boot-failure diagnostics (#211): the server log is captured to a file
+      # and the readiness loop fails THIS step loudly — with the log dumped —
+      # if the process dies or never becomes healthy. Without that, a boot
+      # regression surfaced only as an opaque "connection refused" in the
+      # next smoke step (the v0.6.2 failure mode).
       - name: Start FamClaw server
         run: |
           SERVER_PORT=$(shuf -i 20000-30000 -n 1)
@@ -229,12 +235,29 @@ jobs:
           storage:
             db_path: /tmp/famclaw-test.db
           TESTCFG
-          dist/famclaw --config /tmp/test-config.yaml &
+          dist/famclaw --config /tmp/test-config.yaml > /tmp/famclaw-server.log 2>&1 &
+          SERVER_PID=$!
           echo "SERVER_PORT=${SERVER_PORT}" >> $GITHUB_ENV
+          echo "SERVER_PID=${SERVER_PID}" >> $GITHUB_ENV
+          ready=0
           for i in $(seq 1 30); do
-            curl -sf http://localhost:${SERVER_PORT}/api/health >/dev/null 2>&1 && break
+            if ! kill -0 "${SERVER_PID}" 2>/dev/null; then
+              echo "FAIL: server process exited during startup:"
+              cat /tmp/famclaw-server.log
+              exit 1
+            fi
+            if curl -sf "http://localhost:${SERVER_PORT}/api/health" >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
             sleep 1
           done
+          if [ "${ready}" -ne 1 ]; then
+            echo "FAIL: server not healthy on port ${SERVER_PORT} after 30s:"
+            cat /tmp/famclaw-server.log
+            exit 1
+          fi
+          echo "Server healthy on port ${SERVER_PORT} (pid ${SERVER_PID})"
 
       - name: "Smoke: root redirects to /setup"
         run: |
@@ -305,6 +328,19 @@ jobs:
             -d '{"llm":{"base_url":"http://evil.com","model":"x"}}')
           echo "Anonymous POST /api/settings: HTTP $status"
           [ "$status" = "401" ] || (echo "FAIL: expected 401 for unauthenticated POST, got $status" && exit 1)
+
+      - name: Stop FamClaw server
+        if: always()
+        run: |
+          if [ -n "${SERVER_PID:-}" ] && kill -0 "${SERVER_PID}" 2>/dev/null; then
+            kill "${SERVER_PID}"
+            for i in $(seq 1 10); do
+              kill -0 "${SERVER_PID}" 2>/dev/null || break
+              sleep 1
+            done
+            kill -9 "${SERVER_PID}" 2>/dev/null || true
+            echo "Server stopped"
+          fi
 
       # ── 7. Verify SBOM ────────────────────────────────────────────────────
       - name: Verify SBOM format
