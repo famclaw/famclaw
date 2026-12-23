@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/famclaw/famclaw/internal/classifier"
@@ -67,19 +68,39 @@ type Router struct {
 	// yet be cancelled on graceful shutdown — same rule as the session
 	// pool's shutdown context.
 	lifetimeCtx context.Context
+	// nowFn supplies the clock for the coalescing-span cap; injectable
+	// so tests exercise the cap deterministically.
+	nowFn func() time.Time
 }
 
 // pendingTurn is the coalescing buffer for one (gateway, user, channel)
-// key. Every inbound Handle that joins the turn blocks on its own waiter
-// channel; when the debounce window elapses the joined message is
-// dispatched once and the full reply goes to the first waiter, the rest
-// receive an empty ack (gateways skip empty replies).
+// key. Every inbound Handle that joins the turn blocks on its own waiter;
+// when the debounce window elapses the joined message is dispatched once
+// and the full reply goes to the first live waiter, the rest receive an
+// empty ack (gateways skip empty replies).
 type pendingTurn struct {
 	userName string
 	msg      Message
-	waiters  []chan Reply
+	waiters  []*turnWaiter
 	stop     func()
+	// deadline caps the total coalescing span: arrivals at or after it
+	// join the turn but do NOT extend the timer, so a chatterbox cannot
+	// reset the window forever and starve the turn.
+	deadline time.Time
 }
+
+// turnWaiter is one blocked Handle call. abandoned is set when the
+// caller returns via ctx cancellation so firePending can skip it — a
+// buffered channel nobody reads would otherwise swallow the reply.
+type turnWaiter struct {
+	ch        chan Reply
+	abandoned atomic.Bool
+}
+
+// maxCoalesceSpanFactor bounds the total coalescing span as a multiple of
+// the debounce window (default window 2s → at most ~6× window ≈ 12s of
+// joined messages before the turn is guaranteed to fire).
+const maxCoalesceSpanFactor = 5
 
 // UpdateConfig replaces the router's configuration with the provided config.
 // It locks the config mutex internally, so callers must NOT already hold it.
@@ -132,6 +153,7 @@ func NewRouter(
 
 		pendingTurns: make(map[string]*pendingTurn),
 		lifetimeCtx:  ctx,
+		nowFn:        time.Now,
 		afterFn: func(d time.Duration, f func()) func() {
 			timer := time.AfterFunc(d, f)
 			return func() { timer.Stop() }
@@ -227,23 +249,33 @@ func (r *Router) dispatchTurn(ctx context.Context, userName string, msg Message)
 	r.debounceMu.Lock()
 	entry, ok := r.pendingTurns[key]
 	if !ok {
-		entry = &pendingTurn{userName: userName, msg: msg}
+		entry = &pendingTurn{
+			userName: userName,
+			msg:      msg,
+			deadline: r.nowFn().Add(maxCoalesceSpanFactor * window),
+		}
 		r.pendingTurns[key] = entry
 	} else {
 		entry.msg.Text = entry.msg.Text + "\n" + msg.Text
 	}
-	replyCh := make(chan Reply, 1)
-	entry.waiters = append(entry.waiters, replyCh)
-	if entry.stop != nil {
-		entry.stop()
+	w := &turnWaiter{ch: make(chan Reply, 1)}
+	entry.waiters = append(entry.waiters, w)
+	// Beyond the span cap, arrivals join the turn but do not extend the
+	// window: the pending timer keeps its existing schedule, bounding the
+	// delay no matter how fast messages keep arriving.
+	if !ok || r.nowFn().Before(entry.deadline) {
+		if entry.stop != nil {
+			entry.stop()
+		}
+		entry.stop = r.afterFn(window, func() { r.firePending(key) })
 	}
-	entry.stop = r.afterFn(window, func() { r.firePending(key) })
 	r.debounceMu.Unlock()
 
 	select {
-	case reply := <-replyCh:
+	case reply := <-w.ch:
 		return reply
 	case <-ctx.Done():
+		w.abandoned.Store(true)
 		return Reply{Text: "Request timed out.", PolicyAction: "error"}
 	}
 }
@@ -268,19 +300,23 @@ func (r *Router) firePending(key string) {
 
 	reply := r.pool.Dispatch(r.lifetimeCtx, entry.userName, entry.msg)
 	delivered := false
-	for _, ch := range entry.waiters {
+	for _, w := range entry.waiters {
+		if w.abandoned.Load() {
+			// Caller already returned — skip it so the reply never
+			// lands in a buffered channel nobody will read.
+			continue
+		}
 		if !delivered {
 			select {
-			case ch <- reply:
+			case w.ch <- reply:
 				delivered = true
 			default:
-				// Waiter already timed out — its reply is dropped.
 			}
 			continue
 		}
 		// Later joiners get an empty ack; gateways skip empty replies.
 		select {
-		case ch <- Reply{}:
+		case w.ch <- Reply{}:
 		default:
 		}
 	}

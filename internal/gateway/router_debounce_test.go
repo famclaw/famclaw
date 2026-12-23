@@ -239,6 +239,113 @@ func TestDebounceDisabledDispatchesImmediately(t *testing.T) {
 // TestDebounceConcurrentUpdateConfigNoRace exercises the debounce window
 // read against a concurrent config reload — the window must be read under
 // cfgMu (go test -race fails on the unsynchronized variant).
+// TestDebounceCoalescingSpanIsCapped verifies the sliding window cannot be
+// extended forever: once the total coalescing span (maxCoalesceSpanFactor ×
+// window) is reached, later arrivals join the pending turn but do NOT
+// reschedule the timer, bounding the delay.
+func TestDebounceCoalescingSpanIsCapped(t *testing.T) {
+	rc := &recordingChat{}
+	router, identStore, m := setupDebounceRouter(t, 100, rc)
+	identStore.LinkAccount("emma", "telegram", "emma-123")
+
+	var mu sync.Mutex
+	base := time.Unix(0, 0)
+	router.nowFn = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return base
+	}
+	setNow := func(d time.Duration) {
+		mu.Lock()
+		base = time.Unix(0, 0).Add(d)
+		mu.Unlock()
+	}
+
+	first := handleAsync(router, Message{
+		Gateway: "telegram", ExternalID: "emma-123", Text: "one",
+	})
+	opened := nextFired(t, m) // first message opened the window
+
+	// Advance past the total coalescing span cap.
+	setNow(time.Duration(maxCoalesceSpanFactor+1) * 100 * time.Millisecond)
+	second := handleAsync(router, Message{
+		Gateway: "telegram", ExternalID: "emma-123", Text: "two",
+	})
+
+	// The late arrival joins the turn but must not extend the window.
+	time.Sleep(150 * time.Millisecond)
+	select {
+	case <-m.scheduled:
+		t.Fatal("timer must not be rescheduled past the coalescing span cap")
+	default:
+	}
+
+	opened() // original timer fires; the joined turn runs once
+	waitReply(t, first, "echo: one\ntwo")
+	waitReply(t, second, "")
+	got := rc.all()
+	if len(got) != 1 || got[0] != "one\ntwo" {
+		t.Fatalf("chatFn calls = %v, want one joined turn [one\\ntwo]", got)
+	}
+}
+
+// TestDebounceReplyReachesLiveWaiterAfterFirstAbandons verifies that a
+// waiter which gave up (caller ctx cancelled) does not swallow the reply:
+// the first LIVE waiter must receive the full answer.
+func TestDebounceReplyReachesLiveWaiterAfterFirstAbandons(t *testing.T) {
+	rc := &recordingChat{}
+	router, identStore, m := setupDebounceRouter(t, 2000, rc)
+	identStore.LinkAccount("emma", "telegram", "emma-123")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	firstDone := make(chan Reply, 1)
+	go func() {
+		firstDone <- router.Handle(ctx, Message{
+			Gateway: "telegram", ExternalID: "emma-123", Text: "one",
+		})
+	}()
+	nextFired(t, m) // first message opened the window
+
+	cancel() // first waiter gives up
+	select {
+	case r := <-firstDone:
+		if r.PolicyAction != "error" {
+			t.Fatalf("abandoned waiter reply = %+v, want timeout error", r)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("abandoned Handle did not return")
+	}
+
+	// Wait until the abandonment is recorded on the waiter.
+	key := debounceKey("telegram", "emma-123", "")
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		router.debounceMu.Lock()
+		entry := router.pendingTurns[key]
+		abandoned := entry != nil && len(entry.waiters) > 0 && entry.waiters[0].abandoned.Load()
+		router.debounceMu.Unlock()
+		if abandoned {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("waiter abandonment was never recorded")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	second := handleAsync(router, Message{
+		Gateway: "telegram", ExternalID: "emma-123", Text: "two",
+	})
+	nextFired(t, m)() // window elapses; joined turn runs
+
+	waitReply(t, second, "echo: one\ntwo") // live joiner gets the full reply
+	got := rc.all()
+	if len(got) != 1 || got[0] != "one\ntwo" {
+		t.Fatalf("chatFn calls = %v, want one joined turn [one\\ntwo]", got)
+	}
+}
+
 func TestDebounceConcurrentUpdateConfigNoRace(t *testing.T) {
 	rc := &recordingChat{}
 	router, identStore, m := setupDebounceRouter(t, 2000, rc)
