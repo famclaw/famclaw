@@ -69,6 +69,11 @@ type Bot struct {
 	closeMu sync.Mutex
 	closing bool
 
+	// turnSem caps concurrent message turns. Each turn can buffer up to
+	// maxAudioBytes of media plus base64 copies; unbounded goroutines on a
+	// busy group chat could allocate hundreds of MB on RPi-class targets.
+	turnSem chan struct{}
+
 	handlerID  uint32
 	registered bool
 }
@@ -128,7 +133,7 @@ func New(storePath string) (*Bot, error) {
 		return nil, fmt.Errorf("getting WhatsApp device: %w", err)
 	}
 	client := whatsmeow.NewClient(device, stderrLogger{})
-	return &Bot{client: client, container: container}, nil
+	return &Bot{client: client, container: container, turnSem: make(chan struct{}, maxConcurrentTurns)}, nil
 }
 
 // Close releases the session-store SQLite handle. Called on graceful shutdown
@@ -190,6 +195,12 @@ const shutdownDrainTimeout = 10 * time.Second
 // policy, LLM, reply send) so a wedged download or router call cannot park a
 // handler goroutine indefinitely.
 const messageTurnTimeout = 5 * time.Minute
+
+// maxConcurrentTurns caps how many inbound message turns run at once. Each
+// turn can buffer up to maxAudioBytes (25 MB) of media plus base64 copies,
+// so a burst of messages from a busy group must not spawn unbounded media
+// buffering; excess arrivals wait in their (tiny) goroutine for a slot.
+const maxConcurrentTurns = 4
 
 // drainInFlight waits for per-message handler goroutines spawned by
 // handleEvent so Disconnect does not cut an in-progress turn (media
@@ -288,6 +299,16 @@ func (b *Bot) handleEvent(ctx context.Context, evt any, handleMsg func(ctx conte
 		b.closeMu.Unlock()
 		go func() {
 			defer b.inFlight.Done()
+			// Bounded concurrency: at most maxConcurrentTurns turns buffer
+			// media at once. Waiting goroutines hold no media; shutdown
+			// wakes them via the server-lifetime ctx so queued messages
+			// are dropped instead of stalling the drain.
+			select {
+			case b.turnSem <- struct{}{}:
+				defer func() { <-b.turnSem }()
+			case <-ctx.Done():
+				return
+			}
 			// WithoutCancel: the server-lifetime ctx is cancelled at shutdown,
 			// but an in-progress turn must survive the signal so drainInFlight
 			// can let it finish and deliver its reply. The per-message deadline

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -34,16 +35,22 @@ type fakeSession struct {
 	removedIDs  []uint32
 	downloads   int
 	disconnects int
+
+	mu sync.Mutex // guards the mutating fake state below (concurrent turns)
 }
 
 func (f *fakeSession) IsLoggedIn() bool { return f.loggedIn }
 func (f *fakeSession) Connect() error   { return nil }
-func (f *fakeSession) Disconnect()      { f.disconnects++ }
+func (f *fakeSession) Disconnect()      { f.mu.Lock(); defer f.mu.Unlock(); f.disconnects++ }
 func (f *fakeSession) AddEventHandler(whatsmeow.EventHandler) uint32 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.added++
 	return uint32(f.added)
 }
 func (f *fakeSession) RemoveEventHandler(id uint32) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.removedIDs = append(f.removedIDs, id)
 	return true
 }
@@ -56,11 +63,15 @@ func (f *fakeSession) SendMessage(_ context.Context, to types.JID, msg *waE2E.Me
 	if f.sendErr != nil {
 		return whatsmeow.SendResponse{}, f.sendErr
 	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.sentJIDs = append(f.sentJIDs, to)
 	f.sentTexts = append(f.sentTexts, msg.GetConversation())
 	return whatsmeow.SendResponse{}, nil
 }
 func (f *fakeSession) DownloadToFile(_ context.Context, msg whatsmeow.DownloadableMessage, file whatsmeow.File) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.downloads++
 	if f.dlErr != nil {
 		return f.dlErr
@@ -78,12 +89,14 @@ func (f *fakeSession) DownloadToFile(_ context.Context, msg whatsmeow.Downloadab
 	return err
 }
 func (f *fakeSession) SendChatPresence(_ context.Context, _ types.JID, state types.ChatPresence, _ types.ChatPresenceMedia) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.presences = append(f.presences, state)
 	return nil
 }
 
 func newTestBot(f *fakeSession) *Bot {
-	return &Bot{client: f}
+	return &Bot{client: f, turnSem: make(chan struct{}, maxConcurrentTurns)}
 }
 
 // handleAndWait dispatches one event and blocks until any per-message
@@ -735,5 +748,57 @@ func TestDispatchDuringDrainIsGated(t *testing.T) {
 	b.inFlight.Wait()
 	if !called {
 		t.Error("message not dispatched after closing re-armed")
+	}
+}
+
+// TestConcurrentTurnsCapped proves bursts of inbound messages cannot stack
+// unbounded media-buffering goroutines: at most maxConcurrentTurns turns run
+// at once, and the overflow waits for a slot.
+func TestConcurrentTurnsCapped(t *testing.T) {
+	f := &fakeSession{loggedIn: true}
+	b := newTestBot(f)
+	release := make(chan struct{})
+	var mu sync.Mutex
+	running, peak := 0, 0
+	handle := func(context.Context, gateway.Message) gateway.Reply {
+		mu.Lock()
+		running++
+		if running > peak {
+			peak = running
+		}
+		mu.Unlock()
+		<-release
+		mu.Lock()
+		running--
+		mu.Unlock()
+		return gateway.Reply{}
+	}
+	for i := range maxConcurrentTurns + 3 {
+		b.handleEvent(context.Background(), textEvent(fmt.Sprintf("m%d", i)), handle)
+	}
+	// Wait for the semaphore to saturate.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		mu.Lock()
+		n := running
+		mu.Unlock()
+		if n == maxConcurrentTurns || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mu.Lock()
+	n := running
+	mu.Unlock()
+	if n != maxConcurrentTurns {
+		t.Fatalf("running turns = %d, want %d (cap saturated, overflow queued)", n, maxConcurrentTurns)
+	}
+	close(release)
+	b.inFlight.Wait()
+	mu.Lock()
+	p := peak
+	mu.Unlock()
+	if p != maxConcurrentTurns {
+		t.Errorf("peak concurrent turns = %d, want %d", p, maxConcurrentTurns)
 	}
 }
