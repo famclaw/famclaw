@@ -1149,7 +1149,10 @@ func (d *DB) getConversationMessages(convID string, since *time.Time, limit int)
 	args := []any{convID}
 	if since != nil {
 		q += ` AND created_at >= ?`
-		args = append(args, since.Format("2006-01-02 15:04:05"))
+		// messages.created_at is populated by SQLite's CURRENT_TIMESTAMP
+		// (UTC). Normalize to UTC before formatting so the comparison is
+		// not shifted by the host or the caller's time zone.
+		args = append(args, since.UTC().Format("2006-01-02 15:04:05"))
 	}
 	q += ` ORDER BY created_at DESC, id DESC LIMIT ?`
 	args = append(args, limit)
