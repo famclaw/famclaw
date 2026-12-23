@@ -102,13 +102,20 @@ install: install-scanner build
 	sudo mv -f "$$TMP" /usr/local/bin/$(BINARY) || sudo rm -f "$$TMP"
 
 ## install-rpi: Deploy to RPi over SSH (set RPI_HOST env var)
+## Installs via atomic rename (issue #317): upload to /tmp, then a same-directory
+## tmp + mv -f on the Pi, so a failed upload can never clobber the live binary
+## and no stop/start window is needed. A trap on the remote side removes the
+## upload and any partial tmp file even when the swap fails, so repeated failed
+## runs leave no residue. The service is restarted afterwards to pick up the
+## new binary.
 install-rpi: cross-rpi4
 ifndef RPI_HOST
 	$(error RPI_HOST is not set. Usage: RPI_HOST=pi@192.168.1.x make install-rpi)
 endif
-	ssh $(RPI_HOST) "sudo systemctl stop famclaw || true"
-	scp $(BUILD_DIR)/$(BINARY)-linux-arm64 $(RPI_HOST):/usr/local/bin/$(BINARY)
-	ssh $(RPI_HOST) "sudo systemctl start famclaw"
+	@TS=$$(date +%s) ; \
+	scp $(BUILD_DIR)/$(BINARY)-linux-arm64 $(RPI_HOST):/tmp/famclaw-rpi.$$TS && \
+	ssh $(RPI_HOST) "sudo sh -c 'trap \"rm -f /tmp/famclaw-rpi.$$TS /usr/local/bin/.famclaw.tmp.$$TS\" EXIT; cat /tmp/famclaw-rpi.$$TS > /usr/local/bin/.famclaw.tmp.$$TS && chmod +x /usr/local/bin/.famclaw.tmp.$$TS && mv -f /usr/local/bin/.famclaw.tmp.$$TS /usr/local/bin/$(BINARY)'" && \
+	ssh $(RPI_HOST) "sudo systemctl restart famclaw"
 	@echo "✅ Deployed to $(RPI_HOST)"
 
 ## install-service: Install as a systemd service (Linux) or launchd (Mac)
