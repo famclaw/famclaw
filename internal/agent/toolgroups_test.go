@@ -470,6 +470,74 @@ func (m *directChatter) ChatWithTools(_ context.Context, _ []llm.Message, _ floa
 	return &llm.Message{Role: "assistant", Content: "handled directly"}, nil
 }
 
+// postActivateChatter calls activate_tools first, then CALLS one of the
+// tools it activated (approve_request) — proving the primary activation
+// path makes tools callable in the next iteration, not just visible in
+// the wire definitions (turnAllowed is rebuilt from turn.Tools per
+// iteration in stage_tool_loop.go).
+type postActivateChatter struct {
+	calls      int
+	toolResult string
+}
+
+func (m *postActivateChatter) Chat(_ context.Context, _ []llm.Message, _ float64, _ int, _ func(string)) (string, error) {
+	return "", errors.New("Chat should not be called")
+}
+func (m *postActivateChatter) ChatMessage(_ context.Context, _ []llm.Message, _ float64, _ int) (*llm.Message, error) {
+	return nil, errors.New("ChatMessage should not be called")
+}
+func (m *postActivateChatter) ChatSync(_ context.Context, _ []llm.Message, _ float64, _ int) (string, error) {
+	return "", errors.New("ChatSync should not be called")
+}
+func (m *postActivateChatter) ChatWithTools(_ context.Context, msgs []llm.Message, _ float64, _ int, _ []llm.ToolDef) (*llm.Message, error) {
+	m.calls++
+	for _, msg := range msgs {
+		if msg.Role == "tool" && msg.ToolCallID == "call_approve" {
+			m.toolResult = msg.Content
+		}
+	}
+	switch m.calls {
+	case 1:
+		return &llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{{
+			ID:       "call_activate",
+			Function: llm.ToolCallFunction{Name: ActivateToolsName, Arguments: map[string]any{"groups": []any{"admin"}}},
+		}}}, nil
+	case 2:
+		return &llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{{
+			ID:       "call_approve",
+			Function: llm.ToolCallFunction{Name: "approve_request", Arguments: map[string]any{"request_id": "r1", "action": "approve"}},
+		}}}, nil
+	}
+	return &llm.Message{Role: "assistant", Content: "activated tool ran"}, nil
+}
+
+// TestChatCallsToolAfterActivateTools proves the explicit activation path:
+// after activate_tools loads the admin group, the very next iteration's
+// call to an activated tool EXECUTES (no "not available" denial), because
+// the tool loop rebuilds its allowlist from turn.Tools each iteration.
+func TestChatCallsToolAfterActivateTools(t *testing.T) {
+	t.Parallel()
+	builtins := []agentcore.Tool{
+		{Name: "builtin__get_family_state", Description: "d", InputSchema: map[string]any{"type": "object"}, Source: "builtin"},
+		defTool("approve_request", "admin", []string{"parent"}),
+	}
+	mock := &postActivateChatter{}
+	a := newDisclosureAgent(t, "parent", builtins, mock)
+	resp, err := a.Chat(context.Background(), "approve r1", nil)
+	if err != nil {
+		t.Fatalf("Chat: %v", err)
+	}
+	if !strings.Contains(resp.Content, "activated tool ran") {
+		t.Errorf("resp.Content = %q, want it to contain %q", resp.Content, "activated tool ran")
+	}
+	if mock.calls < 3 {
+		t.Fatalf("ChatWithTools called %d times, want >= 3 (activate, approve, final)", mock.calls)
+	}
+	if strings.Contains(mock.toolResult, "not available") {
+		t.Errorf("activated tool was denied by the allowlist: %q", mock.toolResult)
+	}
+}
+
 func TestChatImplicitActivationOfDeferredBuiltin(t *testing.T) {
 	t.Parallel()
 	builtins := []agentcore.Tool{
