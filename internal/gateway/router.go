@@ -167,7 +167,40 @@ func NewRouter(
 // Shutdown cancels the session pool, signalling all session goroutines to
 // exit and cancelling in-flight processing.
 func (r *Router) Shutdown() {
+	r.drainPendingTurns()
 	r.pool.Shutdown()
+}
+
+// drainPendingTurns stops every pending coalescing timer and releases its
+// waiters with an error reply. Without this, graceful shutdown would leave
+// blocked Handle calls waiting on debounce windows that fire during
+// teardown, dispatching turns on an already-cancelled lifetime context and
+// doing wasted work. Entries are removed under debounceMu, so a concurrent
+// firePending either drains before or after — never double-delivers.
+func (r *Router) drainPendingTurns() {
+	r.debounceMu.Lock()
+	entries := make([]*pendingTurn, 0, len(r.pendingTurns))
+	for key, entry := range r.pendingTurns {
+		entries = append(entries, entry)
+		if entry.stop != nil {
+			entry.stop()
+			entry.stop = nil
+		}
+		delete(r.pendingTurns, key)
+	}
+	r.debounceMu.Unlock()
+
+	for _, entry := range entries {
+		for _, w := range entry.waiters {
+			if w.abandoned.Load() {
+				continue
+			}
+			select {
+			case w.ch <- Reply{Text: "Request timed out.", PolicyAction: "error"}:
+			default:
+			}
+		}
+	}
 }
 
 // Handle resolves identity (fast), then dispatches to the per-user session pool.

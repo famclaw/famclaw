@@ -346,6 +346,34 @@ func TestDebounceReplyReachesLiveWaiterAfterFirstAbandons(t *testing.T) {
 	}
 }
 
+// TestDebounceShutdownReleasesWaiters verifies graceful shutdown drains
+// pending coalescing turns: blocked waiters get an immediate error reply
+// and the joined turn never runs on a cancelled lifetime context.
+func TestDebounceShutdownReleasesWaiters(t *testing.T) {
+	rc := &recordingChat{}
+	router, identStore, m := setupDebounceRouter(t, 2000, rc)
+	identStore.LinkAccount("emma", "telegram", "emma-123")
+
+	replyCh := handleAsync(router, Message{
+		Gateway: "telegram", ExternalID: "emma-123", Text: "hello",
+	})
+	nextFired(t, m) // window open; the turn is still buffered
+
+	router.Shutdown()
+
+	select {
+	case r := <-replyCh:
+		if r.PolicyAction != "error" {
+			t.Fatalf("shutdown reply = %+v, want error", r)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("shutdown did not release the blocked waiter")
+	}
+	if got := rc.all(); len(got) != 0 {
+		t.Fatalf("chatFn must not run during shutdown, got %v", got)
+	}
+}
+
 func TestDebounceConcurrentUpdateConfigNoRace(t *testing.T) {
 	rc := &recordingChat{}
 	router, identStore, m := setupDebounceRouter(t, 2000, rc)
