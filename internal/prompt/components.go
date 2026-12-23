@@ -278,12 +278,17 @@ func gatewayComponent(c BuildContext) (string, bool) {
 }
 
 // outputComponent — always-on length/tone guidance.
-func outputComponent(_ BuildContext) (string, bool) {
-	return "Converse, don't report: default to 2-6 lines of short, direct prose; " +
-		"use headings or structured sections only when the user asks for a " +
-		"breakdown, comparison, or report. Match the user's energy. No " +
-		"unprompted tool-offer sign-offs (e.g. \"Want me to add this to " +
-		"Trello?\") unless they're managing tasks, and no TL;DR repeats at the end.", true
+func outputComponent(c BuildContext) (string, bool) {
+	lead := "Converse, don't report: "
+	if c.Gateway == "web" {
+		lead += "the dashboard handles long replies, but still default to short, direct answers; "
+	} else {
+		lead += "default to 2-6 lines of short, direct prose; "
+	}
+	return lead + "use headings or structured sections only when the user asks " +
+		"for a breakdown, comparison, or report. Match the user's energy. No " +
+		"unprompted tool-offer sign-offs (e.g. \"Want me to add this to your " +
+		"list?\") unless they're managing tasks, and no TL;DR repeats at the end.", true
 }
 
 // memoryComponent renders the always-injected family-state safety block,
