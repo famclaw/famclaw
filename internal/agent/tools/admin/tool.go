@@ -181,7 +181,13 @@ func AllMutatingDefinitions() []agentcore.Tool {
 
 // AllDefinitions returns the full set of admin tool definitions (read-only +
 // mutating). Wire these into AgentDeps.BuiltinTools for parent agents that
-// need full admin access.
+// need full admin access. Every definition carries Group "admin" so the
+// agent withholds them from casual turns until activate_tools loads them
+// (issue #540 progressive tool disclosure).
 func AllDefinitions() []agentcore.Tool {
-	return append(AllReadOnlyDefinitions(), AllMutatingDefinitions()...)
+	defs := append(AllReadOnlyDefinitions(), AllMutatingDefinitions()...)
+	for i := range defs {
+		defs[i].Group = "admin"
+	}
+	return defs
 }
