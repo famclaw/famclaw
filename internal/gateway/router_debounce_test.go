@@ -236,9 +236,6 @@ func TestDebounceDisabledDispatchesImmediately(t *testing.T) {
 	}
 }
 
-// TestDebounceConcurrentUpdateConfigNoRace exercises the debounce window
-// read against a concurrent config reload — the window must be read under
-// cfgMu (go test -race fails on the unsynchronized variant).
 // TestDebounceCoalescingSpanIsCapped verifies the sliding window cannot be
 // extended forever: once the total coalescing span (maxCoalesceSpanFactor ×
 // window) is reached, later arrivals join the pending turn but do NOT
@@ -272,17 +269,41 @@ func TestDebounceCoalescingSpanIsCapped(t *testing.T) {
 		Gateway: "telegram", ExternalID: "emma-123", Text: "two",
 	})
 
-	// The late arrival joins the turn but must not extend the window.
-	time.Sleep(150 * time.Millisecond)
+	// Wait (bounded) until the late arrival has joined the pending turn,
+	// so the fire below cannot race its scheduling section.
+	key := debounceKey("telegram", "emma-123", "")
+	deadline := time.Now().Add(5 * time.Second)
+	joined := false
+	for time.Now().Before(deadline) {
+		router.debounceMu.Lock()
+		n := 0
+		if entry := router.pendingTurns[key]; entry != nil {
+			n = len(entry.waiters)
+		}
+		router.debounceMu.Unlock()
+		if n == 2 {
+			joined = true
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !joined {
+		t.Fatal("late arrival never joined the pending turn")
+	}
+
+	opened() // original timer fires; the joined turn runs once
+	waitReply(t, first, "echo: one\ntwo")
+	waitReply(t, second, "")
+
+	// The late arrival is past its scheduling section (it received its
+	// ack), so a reschedule past the span cap would already be visible
+	// here — this check needs no timing grace.
 	select {
 	case <-m.scheduled:
 		t.Fatal("timer must not be rescheduled past the coalescing span cap")
 	default:
 	}
 
-	opened() // original timer fires; the joined turn runs once
-	waitReply(t, first, "echo: one\ntwo")
-	waitReply(t, second, "")
 	got := rc.all()
 	if len(got) != 1 || got[0] != "one\ntwo" {
 		t.Fatalf("chatFn calls = %v, want one joined turn [one\\ntwo]", got)
@@ -346,6 +367,64 @@ func TestDebounceReplyReachesLiveWaiterAfterFirstAbandons(t *testing.T) {
 	}
 }
 
+// TestDebounceAllWaitersAbandonedSkipsTurn verifies that when every waiter
+// has abandoned by the time the window fires, the joined turn is NOT run
+// through the pipeline — no invisible LLM turn with tool side effects
+// whose reply would be discarded.
+func TestDebounceAllWaitersAbandonedSkipsTurn(t *testing.T) {
+	rc := &recordingChat{}
+	router, identStore, m := setupDebounceRouter(t, 2000, rc)
+	identStore.LinkAccount("emma", "telegram", "emma-123")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan Reply, 1)
+	go func() {
+		done <- router.Handle(ctx, Message{
+			Gateway: "telegram", ExternalID: "emma-123", Text: "hello",
+		})
+	}()
+	fire := nextFired(t, m) // window open; turn buffered
+
+	cancel() // the only waiter gives up
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("abandoned Handle did not return")
+	}
+
+	// Wait until the abandonment is recorded on the waiter.
+	key := debounceKey("telegram", "emma-123", "")
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		router.debounceMu.Lock()
+		entry := router.pendingTurns[key]
+		abandoned := entry != nil && len(entry.waiters) > 0 && entry.waiters[0].abandoned.Load()
+		router.debounceMu.Unlock()
+		if abandoned {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("waiter abandonment was never recorded")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// firePending runs synchronously inside this call, so after it
+	// returns any (buggy) pipeline run would already be visible.
+	fire() // window elapses; all waiters abandoned → turn skipped
+
+	if got := rc.all(); len(got) != 0 {
+		t.Fatalf("turn must be skipped when all waiters abandoned, chatFn ran: %v", got)
+	}
+	router.debounceMu.Lock()
+	_, still := router.pendingTurns[key]
+	router.debounceMu.Unlock()
+	if still {
+		t.Fatal("pending turn was not removed after discard")
+	}
+}
+
 // TestDebounceShutdownReleasesWaiters verifies graceful shutdown drains
 // pending coalescing turns: blocked waiters get an immediate error reply
 // and the joined turn never runs on a cancelled lifetime context.
@@ -374,6 +453,9 @@ func TestDebounceShutdownReleasesWaiters(t *testing.T) {
 	}
 }
 
+// TestDebounceConcurrentUpdateConfigNoRace exercises the debounce window
+// read against a concurrent config reload — the window must be read under
+// cfgMu (go test -race fails on the unsynchronized variant).
 func TestDebounceConcurrentUpdateConfigNoRace(t *testing.T) {
 	rc := &recordingChat{}
 	router, identStore, m := setupDebounceRouter(t, 2000, rc)

@@ -331,6 +331,23 @@ func (r *Router) firePending(key string) {
 		return
 	}
 
+	// If every waiter already gave up, nobody can receive the answer —
+	// skip the pipeline entirely rather than running an invisible LLM
+	// turn (with its tool side effects) whose reply would be discarded.
+	// No new waiters can appear: dispatchTurn only appends while the
+	// entry is still in the map, and it was removed above under the
+	// same lock.
+	live := 0
+	for _, w := range entry.waiters {
+		if !w.abandoned.Load() {
+			live++
+		}
+	}
+	if live == 0 {
+		log.Printf("[router] coalesced turn for %s discarded: all waiters abandoned", entry.userName)
+		return
+	}
+
 	reply := r.pool.Dispatch(r.lifetimeCtx, entry.userName, entry.msg)
 	delivered := false
 	for _, w := range entry.waiters {
