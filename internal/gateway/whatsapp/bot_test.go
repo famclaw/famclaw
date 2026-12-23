@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/famclaw/famclaw/internal/gateway"
+	"github.com/famclaw/famclaw/internal/imageutil"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
@@ -568,4 +569,73 @@ func TestCloseIsNilSafe(t *testing.T) {
 	b := newTestBot(&fakeSession{})
 	b.Close()
 	b.Close()
+}
+
+// TestDeclaredFileLengthSkipsDownload proves oversized media is rejected from
+// its declared length BEFORE any download allocation happens.
+func TestDeclaredFileLengthSkipsDownload(t *testing.T) {
+	f := &fakeSession{imgData: testPNG(t, 64, 64), audData: []byte("opus")}
+	b := newTestBot(f)
+	e := &events.Message{
+		Info: messageInfo(senderJID(), senderJID(), ""),
+		Message: &waE2E.Message{
+			Conversation: proto.String("caption"),
+			ImageMessage: &waE2E.ImageMessage{FileLength: proto.Uint64(imageutil.MaxImageBytes + 1)},
+			AudioMessage: &waE2E.AudioMessage{FileLength: proto.Uint64(maxAudioBytes + 1)},
+		},
+	}
+	var got gateway.Message
+	handleAndWait(b, e, func(_ context.Context, msg gateway.Message) gateway.Reply {
+		got = msg
+		return gateway.Reply{}
+	})
+	if f.downloads != 0 {
+		t.Errorf("downloads = %d, want 0 (declared length exceeds cap)", f.downloads)
+	}
+	if got.Text != "caption" {
+		t.Errorf("text = %q, want caption preserved", got.Text)
+	}
+	if len(got.Attachments) != 0 {
+		t.Errorf("expected no attachments, got %d", len(got.Attachments))
+	}
+}
+
+// TestShutdownDrainsInFlight proves Start waits for an in-progress message
+// handler before Disconnect, so a reply is not cut off mid-flight.
+func TestShutdownDrainsInFlight(t *testing.T) {
+	f := &fakeSession{loggedIn: true}
+	b := newTestBot(f)
+	release := make(chan struct{})
+	started := make(chan struct{})
+	handle := func(context.Context, gateway.Message) gateway.Reply {
+		close(started)
+		<-release
+		return gateway.Reply{Text: "done"}
+	}
+	// Simulate an inbound message whose handler goroutine blocks mid-turn.
+	go b.handleEvent(context.Background(), textEvent("hi"), handle)
+	<-started
+	// Start runs until ctx cancellation; cancel while the handler is in flight.
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = b.Start(ctx, handle)
+	}()
+	time.Sleep(50 * time.Millisecond) // let Start reach <-ctx.Done()
+	cancel()
+	select {
+	case <-done:
+		t.Fatal("Start returned while a message handler was still in flight")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Start never drained in-flight handlers")
+	}
+	if f.disconnects != 1 {
+		t.Errorf("disconnects = %d, want 1 after drain", f.disconnects)
+	}
 }

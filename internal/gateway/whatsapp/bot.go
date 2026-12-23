@@ -14,8 +14,10 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/famclaw/famclaw/internal/gateway"
+	"github.com/famclaw/famclaw/internal/imageutil"
 	"github.com/mdp/qrterminal/v3"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
@@ -152,8 +154,31 @@ func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg
 	log.Printf("[whatsapp] connected")
 	<-ctx.Done()
 	b.removeHandler()
+	b.drainInFlight()
 	b.client.Disconnect()
 	return nil
+}
+
+// shutdownDrainTimeout bounds how long Start waits for in-flight message
+// handlers at shutdown. main.go allows 15s for gateway exit; 10s leaves
+// margin for the rest of the sequence.
+const shutdownDrainTimeout = 10 * time.Second
+
+// drainInFlight waits for per-message handler goroutines spawned by
+// handleEvent so Disconnect does not cut an in-progress turn (media
+// download, policy, LLM, reply send) off mid-flight. Bounded so a wedged
+// handler cannot stall shutdown indefinitely.
+func (b *Bot) drainInFlight() {
+	done := make(chan struct{})
+	go func() {
+		b.inFlight.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(shutdownDrainTimeout):
+		log.Printf("[whatsapp] shutdown drain timed out after %s; disconnecting anyway", shutdownDrainTimeout)
+	}
 }
 
 // pair performs first-run QR pairing: the QR channel must be registered
@@ -283,13 +308,16 @@ func (b *Bot) handleMessage(ctx context.Context, e *events.Message, handleMsg fu
 
 // buildAttachments downloads supported media into base64 attachments: images
 // join the multimodal path, audio is transcribed by the router before the
-// policy gates. Download or size-cap failures drop just that attachment —
-// the text (if any) still flows.
+// policy gates. The declared FileLength (when present) is checked against the
+// cap BEFORE downloading, so an oversized blob is never buffered in memory at
+// all. Download or size-cap failures drop just that attachment — the text
+// (if any) still flows.
 func (b *Bot) buildAttachments(ctx context.Context, m *waE2E.Message) []gateway.Attachment {
 	var attachments []gateway.Attachment
 	if img := m.GetImageMessage(); img != nil {
-		data, err := b.client.Download(ctx, img)
-		if err != nil {
+		if img.GetFileLength() > imageutil.MaxImageBytes {
+			log.Printf("[whatsapp] image declares %d bytes (> %d cap), skipping download", img.GetFileLength(), imageutil.MaxImageBytes)
+		} else if data, err := b.client.Download(ctx, img); err != nil {
 			log.Printf("[whatsapp] image download failed: %v", err)
 		} else if out, mime, ok := prepareImage(data, img.GetMimetype()); ok {
 			attachments = append(attachments, gateway.Attachment{
@@ -302,8 +330,9 @@ func (b *Bot) buildAttachments(ctx context.Context, m *waE2E.Message) []gateway.
 		}
 	}
 	if aud := m.GetAudioMessage(); aud != nil {
-		data, err := b.client.Download(ctx, aud)
-		if err != nil {
+		if aud.GetFileLength() > maxAudioBytes {
+			log.Printf("[whatsapp] audio declares %d bytes (> %d cap), skipping download", aud.GetFileLength(), maxAudioBytes)
+		} else if data, err := b.client.Download(ctx, aud); err != nil {
 			log.Printf("[whatsapp] audio download failed: %v", err)
 		} else if out, mime, ok := prepareAudio(data, aud.GetMimetype()); ok {
 			attachments = append(attachments, gateway.Attachment{
