@@ -236,6 +236,36 @@ func TestDebounceDisabledDispatchesImmediately(t *testing.T) {
 	}
 }
 
+// TestDebounceConcurrentUpdateConfigNoRace exercises the debounce window
+// read against a concurrent config reload — the window must be read under
+// cfgMu (go test -race fails on the unsynchronized variant).
+func TestDebounceConcurrentUpdateConfigNoRace(t *testing.T) {
+	rc := &recordingChat{}
+	router, identStore, m := setupDebounceRouter(t, 2000, rc)
+	identStore.LinkAccount("emma", "telegram", "emma-123")
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 50; i++ {
+			router.UpdateConfig(&config.Config{
+				Users: []config.UserConfig{
+					{Name: "emma", DisplayName: "Emma", Role: "child", AgeGroup: "age_8_12"},
+				},
+				Gateways: config.GatewaysConfig{MessageDebounceMS: msPtr(2000)},
+			})
+		}
+	}()
+
+	replyCh := handleAsync(router, Message{
+		Gateway: "telegram", ExternalID: "emma-123", Text: "hello",
+	})
+	nextFired(t, m)()
+	waitReply(t, replyCh, "echo: hello")
+	wg.Wait()
+}
+
 func TestDebounceDefaultWindowIsConfigured(t *testing.T) {
 	rc := &recordingChat{}
 	router, identStore := setupRouter(t, rc.fn)

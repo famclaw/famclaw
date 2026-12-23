@@ -61,6 +61,12 @@ type Router struct {
 	// afterFn schedules f to run after d; returns a stop function.
 	// Injectable so tests drive the debounce window deterministically.
 	afterFn func(d time.Duration, f func()) (stop func())
+	// lifetimeCtx roots coalesced-turn dispatch: a fired debounce turn
+	// is background work, so it must outlive the inbound request ctx
+	// (the first waiter may time out while later waiters still wait)
+	// yet be cancelled on graceful shutdown — same rule as the session
+	// pool's shutdown context.
+	lifetimeCtx context.Context
 }
 
 // pendingTurn is the coalescing buffer for one (gateway, user, channel)
@@ -125,6 +131,7 @@ func NewRouter(
 		pendingRegs: make(map[string]*pendingRegistration),
 
 		pendingTurns: make(map[string]*pendingTurn),
+		lifetimeCtx:  ctx,
 		afterFn: func(d time.Duration, f func()) func() {
 			timer := time.AfterFunc(d, f)
 			return func() { timer.Stop() }
@@ -154,7 +161,7 @@ func (r *Router) Handle(ctx context.Context, msg Message) Reply {
 		return r.handleUnknownAccount(ctx, msg)
 	}
 
-	userCfg := r.cfg.GetUser(user.Name)
+	userCfg := r.currentConfig().GetUser(user.Name)
 	if userCfg == nil {
 		log.Printf("[router] user %q not in config", user.Name)
 		return Reply{Text: identity.UnknownAccountMessage(), PolicyAction: "onboarding"}
@@ -163,6 +170,21 @@ func (r *Router) Handle(ctx context.Context, msg Message) Reply {
 	// ── Step 2: Dispatch to per-user session (heavy work serialized per user),
 	// coalescing rapid consecutive messages into a single agent turn.
 	return r.dispatchTurn(ctx, user.Name, msg)
+}
+
+// currentConfig snapshots the config pointer under cfgMu. UpdateConfig
+// swaps the pointer, so a snapshot taken under the read lock is safe to
+// use even while a reload is in flight.
+func (r *Router) currentConfig() *config.Config {
+	r.cfgMu.RLock()
+	defer r.cfgMu.RUnlock()
+	return r.cfg
+}
+
+// debounceWindow returns the configured coalescing window, read under
+// cfgMu so a concurrent config reload cannot race with inbound handling.
+func (r *Router) debounceWindow() time.Duration {
+	return r.currentConfig().Gateways.MessageDebounce()
 }
 
 // debounceKey identifies the coalescing unit: one user in one channel.
@@ -196,7 +218,8 @@ func coalescable(msg Message) bool {
 func (r *Router) dispatchTurn(ctx context.Context, userName string, msg Message) Reply {
 	key := debounceKey(msg.Gateway, msg.ExternalID, msg.GroupID)
 
-	if r.cfg.Gateways.MessageDebounce() <= 0 || !coalescable(msg) {
+	window := r.debounceWindow()
+	if window <= 0 || !coalescable(msg) {
 		r.firePending(key)
 		return r.pool.Dispatch(ctx, userName, msg)
 	}
@@ -214,7 +237,7 @@ func (r *Router) dispatchTurn(ctx context.Context, userName string, msg Message)
 	if entry.stop != nil {
 		entry.stop()
 	}
-	entry.stop = r.afterFn(r.cfg.Gateways.MessageDebounce(), func() { r.firePending(key) })
+	entry.stop = r.afterFn(window, func() { r.firePending(key) })
 	r.debounceMu.Unlock()
 
 	select {
@@ -243,7 +266,7 @@ func (r *Router) firePending(key string) {
 		return
 	}
 
-	reply := r.pool.Dispatch(context.Background(), entry.userName, entry.msg)
+	reply := r.pool.Dispatch(r.lifetimeCtx, entry.userName, entry.msg)
 	delivered := false
 	for _, ch := range entry.waiters {
 		if !delivered {
@@ -275,7 +298,7 @@ func (r *Router) process(ctx context.Context, msg Message) Reply {
 	if user == nil {
 		return Reply{Text: identity.OnboardingMessage(), PolicyAction: "onboarding"}
 	}
-	userCfg := r.cfg.GetUser(user.Name)
+	userCfg := r.currentConfig().GetUser(user.Name)
 	if userCfg == nil {
 		return Reply{Text: identity.UnknownAccountMessage(), PolicyAction: "onboarding"}
 	}
@@ -533,11 +556,12 @@ func (r *Router) createApproval(ctx context.Context, user *config.UserConfig, ca
 		if user.Role == "parent" {
 			log.Printf("[router] approval %s from parent %s — skipping notify (kid-only policy)", a.ID, user.Name)
 		} else {
-			baseURL := r.cfg.Server.BaseURL()
+			cfg := r.currentConfig()
+			baseURL := cfg.Server.BaseURL()
 			approveURL := fmt.Sprintf("%s/decide?id=%s&action=approve&token=%s",
-				baseURL, a.ID, notify.GenerateToken(a.ID, "approve", r.cfg.Server.Secret))
+				baseURL, a.ID, notify.GenerateToken(a.ID, "approve", cfg.Server.Secret))
 			denyURL := fmt.Sprintf("%s/decide?id=%s&action=deny&token=%s",
-				baseURL, a.ID, notify.GenerateToken(a.ID, "deny", r.cfg.Server.Secret))
+				baseURL, a.ID, notify.GenerateToken(a.ID, "deny", cfg.Server.Secret))
 			if err := r.notifier.Notify(ctx, a, approveURL, denyURL); err != nil {
 				log.Printf("[router] approval %s: notification delivery had failures (see [notify] logs for per-gateway detail)", a.ID)
 			}
@@ -657,7 +681,7 @@ func (r *Router) handleUnknownAccount(ctx context.Context, msg Message) Reply {
 	// account via auto-link or numbered-list claim — which would grant
 	// settings access. Children can still be hijacked the same way, but
 	// the damage is bounded by child-role policy + no settings access.
-	allUnlinked := r.identStore.UnlinkedUsers(r.cfg, msg.Gateway)
+	allUnlinked := r.identStore.UnlinkedUsers(r.currentConfig(), msg.Gateway)
 	unlinked := make([]config.UserConfig, 0, len(allUnlinked))
 	for _, u := range allUnlinked {
 		if u.Role == "parent" {
