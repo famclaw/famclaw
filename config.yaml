@@ -132,6 +132,9 @@ users:
 #     token: "${DISCORD_BOT_TOKEN}"
 #   whatsapp:
 #     enabled: false  # placeholder — not yet implemented
+#   # Coalesce rapid consecutive messages from the same user in the same
+#   # channel into a single agent turn (milliseconds; default 2000, 0 disables).
+#   message_debounce_ms: 2000
 
 # ── Policy engine (OPA) ───────────────────────────────────────────────────────
 # Default OPA policies are embedded in the binary. To override with custom

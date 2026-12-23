@@ -11,7 +11,7 @@ import (
 
 // handleMCPCommand handles MCP management commands from chat.
 func (r *Router) handleMCPCommand(ctx context.Context, actor string, fields []string) Reply {
-	user := r.cfg.GetUser(actor)
+	user := r.currentConfig().GetUser(actor)
 	if user == nil || user.Role != "parent" {
 		return Reply{PolicyAction: "block", Text: "Only a parent can manage MCP servers."}
 	}

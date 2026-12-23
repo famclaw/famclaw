@@ -11,7 +11,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/famclaw/famclaw/internal/classifier"
 	"github.com/famclaw/famclaw/internal/config"
@@ -52,6 +54,66 @@ type Router struct {
 
 	pendingMu   sync.Mutex
 	pendingRegs map[string]*pendingRegistration
+
+	// Inbound coalescing (issue #535): rapid consecutive plain-text
+	// messages from the same user in the same channel are joined into
+	// a single agent turn. See dispatchTurn.
+	debounceMu   sync.Mutex
+	pendingTurns map[string]*pendingTurn
+	// afterFn schedules f to run after d; returns a stop function.
+	// Injectable so tests drive the debounce window deterministically.
+	afterFn func(d time.Duration, f func()) (stop func())
+	// lifetimeCtx roots coalesced-turn dispatch: a fired debounce turn
+	// is background work, so it must outlive the inbound request ctx
+	// (the first waiter may time out while later waiters still wait)
+	// yet be cancelled on graceful shutdown — same rule as the session
+	// pool's shutdown context.
+	lifetimeCtx context.Context
+	// nowFn supplies the clock for the coalescing-span cap; injectable
+	// so tests exercise the cap deterministically.
+	nowFn func() time.Time
+}
+
+// pendingTurn is the coalescing buffer for one (gateway, user, channel)
+// key. Every inbound Handle that joins the turn blocks on its own waiter;
+// when the debounce window elapses the joined message is dispatched once
+// and the full reply goes to the first live waiter, the rest receive an
+// empty ack (gateways skip empty replies).
+type pendingTurn struct {
+	userName string
+	msg      Message
+	waiters  []*turnWaiter
+	stop     func()
+	// deadline caps the total coalescing span: arrivals at or after it
+	// join the turn but do NOT extend the timer, so a chatterbox cannot
+	// reset the window forever and starve the turn.
+	deadline time.Time
+}
+
+// turnWaiter is one blocked Handle call. abandoned is set when the
+// caller returns via ctx cancellation so firePending can skip it — a
+// buffered channel nobody reads would otherwise swallow the reply.
+type turnWaiter struct {
+	ch        chan Reply
+	abandoned atomic.Bool
+}
+
+// maxCoalesceSpanFactor bounds the total coalescing span as a multiple of
+// the debounce window (default window 2s → at most ~6× window ≈ 12s of
+// joined messages before the turn is guaranteed to fire).
+const maxCoalesceSpanFactor = 5
+
+// maxCoalescedRunes caps the total joined text length so a burst (long
+// pastes in chunks, flaky-client retries) cannot produce one unbounded
+// prompt that risks exceeding the model context and failing the whole
+// turn. Hitting the cap flushes the current turn immediately; the
+// arriving message starts the next one. Comfortably above realistic
+// rapid-fire addenda (platform per-message caps are ≤ 4096 chars).
+const maxCoalescedRunes = 8000
+
+// joinedRunes returns the rune count of joining a and b with a newline.
+func joinedRunes(a, b string) int {
+	return utf8.RuneCountInString(a) + 1 + utf8.RuneCountInString(b)
 }
 
 // UpdateConfig replaces the router's configuration with the provided config.
@@ -102,6 +164,14 @@ func NewRouter(
 		configPath:  configPath,
 		transcriber: transcriber,
 		pendingRegs: make(map[string]*pendingRegistration),
+
+		pendingTurns: make(map[string]*pendingTurn),
+		lifetimeCtx:  ctx,
+		nowFn:        time.Now,
+		afterFn: func(d time.Duration, f func()) func() {
+			timer := time.AfterFunc(d, f)
+			return func() { timer.Stop() }
+		},
 	}
 	// Session pool dispatches heavy work (classify → policy → LLM) per-user
 	r.pool = NewSessionPool(ctx, r.process)
@@ -111,7 +181,40 @@ func NewRouter(
 // Shutdown cancels the session pool, signalling all session goroutines to
 // exit and cancelling in-flight processing.
 func (r *Router) Shutdown() {
+	r.drainPendingTurns()
 	r.pool.Shutdown()
+}
+
+// drainPendingTurns stops every pending coalescing timer and releases its
+// waiters with an error reply. Without this, graceful shutdown would leave
+// blocked Handle calls waiting on debounce windows that fire during
+// teardown, dispatching turns on an already-cancelled lifetime context and
+// doing wasted work. Entries are removed under debounceMu, so a concurrent
+// firePending either drains before or after — never double-delivers.
+func (r *Router) drainPendingTurns() {
+	r.debounceMu.Lock()
+	entries := make([]*pendingTurn, 0, len(r.pendingTurns))
+	for key, entry := range r.pendingTurns {
+		entries = append(entries, entry)
+		if entry.stop != nil {
+			entry.stop()
+			entry.stop = nil
+		}
+		delete(r.pendingTurns, key)
+	}
+	r.debounceMu.Unlock()
+
+	for _, entry := range entries {
+		for _, w := range entry.waiters {
+			if w.abandoned.Load() {
+				continue
+			}
+			select {
+			case w.ch <- Reply{Text: "Request timed out.", PolicyAction: "error"}:
+			default:
+			}
+		}
+	}
 }
 
 // Handle resolves identity (fast), then dispatches to the per-user session pool.
@@ -127,14 +230,195 @@ func (r *Router) Handle(ctx context.Context, msg Message) Reply {
 		return r.handleUnknownAccount(ctx, msg)
 	}
 
-	userCfg := r.cfg.GetUser(user.Name)
+	userCfg := r.currentConfig().GetUser(user.Name)
 	if userCfg == nil {
 		log.Printf("[router] user %q not in config", user.Name)
 		return Reply{Text: identity.UnknownAccountMessage(), PolicyAction: "onboarding"}
 	}
 
-	// ── Step 2: Dispatch to per-user session (heavy work serialized per user)
-	return r.pool.Dispatch(ctx, user.Name, msg)
+	// ── Step 2: Dispatch to per-user session (heavy work serialized per user),
+	// coalescing rapid consecutive messages into a single agent turn.
+	return r.dispatchTurn(ctx, user.Name, msg)
+}
+
+// currentConfig snapshots the config pointer under cfgMu. UpdateConfig
+// swaps the pointer, so a snapshot taken under the read lock is safe to
+// use even while a reload is in flight.
+func (r *Router) currentConfig() *config.Config {
+	r.cfgMu.RLock()
+	defer r.cfgMu.RUnlock()
+	return r.cfg
+}
+
+// debounceWindow returns the configured coalescing window, read under
+// cfgMu so a concurrent config reload cannot race with inbound handling.
+func (r *Router) debounceWindow() time.Duration {
+	return r.currentConfig().Gateways.MessageDebounce()
+}
+
+// debounceKey identifies the coalescing unit: one user in one channel.
+// Different users, gateways, or channels never coalesce.
+func debounceKey(gateway, externalID, groupID string) string {
+	return gateway + "\x00" + externalID + "\x00" + groupID
+}
+
+// coalescable reports whether msg may be joined with a pending turn.
+// Messages with attachments or leading "/" commands (and empty texts)
+// are never coalesced — they dispatch on their own.
+func coalescable(msg Message) bool {
+	if len(msg.Attachments) > 0 {
+		return false
+	}
+	text := strings.TrimSpace(msg.Text)
+	if text == "" {
+		return false
+	}
+	return !strings.HasPrefix(text, "/")
+}
+
+// dispatchTurn delivers msg to the per-user session pool, joining it with
+// any still-pending plain-text message from the same user in the same
+// channel (issue #535). When the configured window (gateways.
+// message_debounce_ms, default 2s, 0 disables) elapses with no newer
+// message, the joined text runs through the pipeline as ONE agent turn;
+// the full reply goes to the first waiter and later waiters receive an
+// empty ack. Non-coalescable messages flush any pending turn first so
+// reply order always matches message order. An arrival that would push
+// the joined text past maxCoalescedRunes flushes the capped turn and
+// starts a new one, bounding the prompt size.
+func (r *Router) dispatchTurn(ctx context.Context, userName string, msg Message) Reply {
+	key := debounceKey(msg.Gateway, msg.ExternalID, msg.GroupID)
+
+	window := r.debounceWindow()
+	if window <= 0 || !coalescable(msg) {
+		r.firePending(key)
+		return r.pool.Dispatch(ctx, userName, msg)
+	}
+
+	// Loop: a cap flush delivers the pipeline OUTSIDE the lock, so on
+	// re-lock a concurrent arrival may have installed a fresh entry for
+	// this key. Overwriting it would orphan that arrival's waiter (its
+	// Handle would block forever), so re-check the map every iteration
+	// and join-or-flush instead of blindly installing.
+	for {
+		r.debounceMu.Lock()
+		entry, ok := r.pendingTurns[key]
+		if ok && joinedRunes(entry.msg.Text, msg.Text) > maxCoalescedRunes {
+			// Length cap reached: flush the capped turn now so a burst
+			// of long messages becomes several bounded turns instead of
+			// one oversized prompt that could exceed the model context.
+			delete(r.pendingTurns, key)
+			if entry.stop != nil {
+				entry.stop()
+				entry.stop = nil
+			}
+			capped := entry
+			r.debounceMu.Unlock()
+			r.deliverTurn(capped)
+			continue
+		}
+		if !ok {
+			entry = &pendingTurn{
+				userName: userName,
+				msg:      msg,
+				deadline: r.nowFn().Add(maxCoalesceSpanFactor * window),
+			}
+			r.pendingTurns[key] = entry
+		} else {
+			entry.msg.Text = entry.msg.Text + "\n" + msg.Text
+		}
+		w := &turnWaiter{ch: make(chan Reply, 1)}
+		entry.waiters = append(entry.waiters, w)
+		// Beyond the span cap, arrivals join the turn but do not extend
+		// the window: the pending timer keeps its existing schedule,
+		// bounding the delay no matter how fast messages keep arriving.
+		if !ok || r.nowFn().Before(entry.deadline) {
+			if entry.stop != nil {
+				entry.stop()
+			}
+			entry.stop = r.afterFn(window, func() { r.firePending(key) })
+		}
+		r.debounceMu.Unlock()
+
+		select {
+		case reply := <-w.ch:
+			return reply
+		case <-ctx.Done():
+			w.abandoned.Store(true)
+			return Reply{Text: "Request timed out.", PolicyAction: "error"}
+		}
+	}
+}
+
+// firePending delivers the pending turn for key (if any) now. Called by
+// the debounce timer and before any non-coalescable message so ordering
+// is preserved.
+func (r *Router) firePending(key string) {
+	if entry := r.takePending(key); entry != nil {
+		r.deliverTurn(entry)
+	}
+}
+
+// takePending removes the pending turn for key from the map and stops its
+// timer, returning it for delivery. Returns nil when no turn is pending.
+func (r *Router) takePending(key string) *pendingTurn {
+	r.debounceMu.Lock()
+	defer r.debounceMu.Unlock()
+	entry, ok := r.pendingTurns[key]
+	if !ok {
+		return nil
+	}
+	delete(r.pendingTurns, key)
+	if entry.stop != nil {
+		entry.stop()
+		entry.stop = nil
+	}
+	return entry
+}
+
+// deliverTurn runs a taken turn through the pipeline and hands the reply
+// to its waiters. The entry must have been taken under debounceMu, and
+// this MUST run without holding it — the pipeline blocks.
+func (r *Router) deliverTurn(entry *pendingTurn) {
+	// If every waiter already gave up, nobody can receive the answer —
+	// skip the pipeline entirely rather than running an invisible LLM
+	// turn (with its tool side effects) whose reply would be discarded.
+	// No new waiters can appear: dispatchTurn only appends while the
+	// entry is still in the map, and it was removed under the lock
+	// before this call.
+	live := 0
+	for _, w := range entry.waiters {
+		if !w.abandoned.Load() {
+			live++
+		}
+	}
+	if live == 0 {
+		log.Printf("[router] coalesced turn for %s discarded: all waiters abandoned", entry.userName)
+		return
+	}
+
+	reply := r.pool.Dispatch(r.lifetimeCtx, entry.userName, entry.msg)
+	delivered := false
+	for _, w := range entry.waiters {
+		if w.abandoned.Load() {
+			// Caller already returned — skip it so the reply never
+			// lands in a buffered channel nobody will read.
+			continue
+		}
+		if !delivered {
+			select {
+			case w.ch <- reply:
+				delivered = true
+			default:
+			}
+			continue
+		}
+		// Later joiners get an empty ack; gateways skip empty replies.
+		select {
+		case w.ch <- Reply{}:
+		default:
+		}
+	}
 }
 
 // process handles the heavy pipeline: classify → policy → LLM.
@@ -149,7 +433,7 @@ func (r *Router) process(ctx context.Context, msg Message) Reply {
 	if user == nil {
 		return Reply{Text: identity.OnboardingMessage(), PolicyAction: "onboarding"}
 	}
-	userCfg := r.cfg.GetUser(user.Name)
+	userCfg := r.currentConfig().GetUser(user.Name)
 	if userCfg == nil {
 		return Reply{Text: identity.UnknownAccountMessage(), PolicyAction: "onboarding"}
 	}
@@ -407,11 +691,12 @@ func (r *Router) createApproval(ctx context.Context, user *config.UserConfig, ca
 		if user.Role == "parent" {
 			log.Printf("[router] approval %s from parent %s — skipping notify (kid-only policy)", a.ID, user.Name)
 		} else {
-			baseURL := r.cfg.Server.BaseURL()
+			cfg := r.currentConfig()
+			baseURL := cfg.Server.BaseURL()
 			approveURL := fmt.Sprintf("%s/decide?id=%s&action=approve&token=%s",
-				baseURL, a.ID, notify.GenerateToken(a.ID, "approve", r.cfg.Server.Secret))
+				baseURL, a.ID, notify.GenerateToken(a.ID, "approve", cfg.Server.Secret))
 			denyURL := fmt.Sprintf("%s/decide?id=%s&action=deny&token=%s",
-				baseURL, a.ID, notify.GenerateToken(a.ID, "deny", r.cfg.Server.Secret))
+				baseURL, a.ID, notify.GenerateToken(a.ID, "deny", cfg.Server.Secret))
 			if err := r.notifier.Notify(ctx, a, approveURL, denyURL); err != nil {
 				log.Printf("[router] approval %s: notification delivery had failures (see [notify] logs for per-gateway detail)", a.ID)
 			}
@@ -531,7 +816,7 @@ func (r *Router) handleUnknownAccount(ctx context.Context, msg Message) Reply {
 	// account via auto-link or numbered-list claim — which would grant
 	// settings access. Children can still be hijacked the same way, but
 	// the damage is bounded by child-role policy + no settings access.
-	allUnlinked := r.identStore.UnlinkedUsers(r.cfg, msg.Gateway)
+	allUnlinked := r.identStore.UnlinkedUsers(r.currentConfig(), msg.Gateway)
 	unlinked := make([]config.UserConfig, 0, len(allUnlinked))
 	for _, u := range allUnlinked {
 		if u.Role == "parent" {
