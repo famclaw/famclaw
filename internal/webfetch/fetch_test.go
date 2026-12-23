@@ -148,6 +148,185 @@ func TestFetch(t *testing.T) {
 	})
 }
 
+// TestFetch_BotBlockedFastFails covers issue #537: anti-bot responses
+// (403/429/503 and 200 JavaScript-only challenge shells) must surface as
+// *BotBlockedError carrying a non-retryable hint, while the Result is still
+// returned so callers can inspect the status (browser fallback).
+func TestFetch_BotBlockedFastFails(t *testing.T) {
+	tests := []struct {
+		name        string
+		status      int
+		contentType string
+		body        string
+		wantStatus  int
+		wantInMsg   []string
+		notAntiBot  bool // true => a plain non-2xx error is expected instead
+		wantSuccess bool // true => no error is expected at all
+	}{
+		{
+			name:        "403 forbidden",
+			status:      http.StatusForbidden,
+			contentType: "text/html",
+			body:        "<html><body>Access denied</body></html>",
+			wantStatus:  http.StatusForbidden,
+			wantInMsg:   []string{"403", "do not retry", "browser tool"},
+		},
+		{
+			name:        "429 rate limited",
+			status:      http.StatusTooManyRequests,
+			contentType: "text/plain",
+			body:        "slow down",
+			wantStatus:  http.StatusTooManyRequests,
+			wantInMsg:   []string{"429", "do not retry", "browser tool"},
+		},
+		{
+			name:        "503 challenge",
+			status:      http.StatusServiceUnavailable,
+			contentType: "text/html",
+			body:        "<html><body>challenge</body></html>",
+			wantStatus:  http.StatusServiceUnavailable,
+			wantInMsg:   []string{"503", "do not retry", "browser tool"},
+		},
+		{
+			name:        "200 JS-only challenge shell",
+			status:      http.StatusOK,
+			contentType: "text/html",
+			body:        "<html><head><script>var cf=1;</script></head><body></body></html>",
+			wantStatus:  http.StatusOK,
+			wantInMsg:   []string{"JavaScript-only challenge", "do not retry", "browser tool"},
+		},
+		{
+			name:        "200 Cloudflare challenge marker",
+			status:      http.StatusOK,
+			contentType: "text/html",
+			body: "<html><head><title>Just a moment...</title></head><body>" +
+				strings.Repeat("<!--pad-->", 300) +
+				"<script src=\"/cdn-cgi/challenge-platform/x.js\"></script></body></html>",
+			wantStatus: http.StatusOK,
+			wantInMsg:  []string{"JavaScript-only challenge", "do not retry", "browser tool"},
+		},
+		{
+			name:        "image-only page stays success",
+			status:      http.StatusOK,
+			contentType: "text/html",
+			body:        "<html><body><img src=\"/photo.png\" alt=\"\"></body></html>",
+			wantStatus:  http.StatusOK,
+			wantSuccess: true,
+		},
+		{
+			name:        "meta-refresh stub stays success",
+			status:      http.StatusOK,
+			contentType: "text/html",
+			body:        "<html><head><meta http-equiv=\"refresh\" content=\"0;url=/new\"></head><body></body></html>",
+			wantStatus:  http.StatusOK,
+			wantSuccess: true,
+		},
+		{
+			name:        "tiny SPA root with analytics script stays success",
+			status:      http.StatusOK,
+			contentType: "text/html",
+			body:        "<!doctype html><html><head><script src=\"/analytics.js\"></script></head><body><div id=\"root\"></div></body></html>",
+			wantStatus:  http.StatusOK,
+			wantSuccess: true,
+		},
+		{
+			name:        "image-only page with script stays success",
+			status:      http.StatusOK,
+			contentType: "text/html",
+			body:        "<html><body><img src=\"/a.png\"><script src=\"/boot.js\"></script></body></html>",
+			wantStatus:  http.StatusOK,
+			wantSuccess: true,
+		},
+		{
+			name:        "tiny meta-refresh stub with script stays success",
+			status:      http.StatusOK,
+			contentType: "text/html",
+			body:        "<html><head><script>location='/new'</script><meta http-equiv=\"refresh\" content=\"0;url=/new\"></head></html>",
+			wantStatus:  http.StatusOK,
+			wantSuccess: true,
+		},
+		{
+			name:        "JS-navigation stub without meta refresh stays success",
+			status:      http.StatusOK,
+			contentType: "text/html",
+			body:        "<html><head><script>window.location='/new'</script></head></html>",
+			wantStatus:  http.StatusOK,
+			wantSuccess: true,
+		},
+		{
+			name:        "other non-2xx keeps generic error",
+			status:      http.StatusNotFound,
+			contentType: "text/plain",
+			body:        "nope",
+			wantStatus:  http.StatusNotFound,
+			wantInMsg:   []string{"non-2xx status 404"},
+			notAntiBot:  true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", tc.contentType)
+				w.WriteHeader(tc.status)
+				w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+
+			res, err := Fetch(context.Background(), srv.URL, localOpts(Options{}))
+			if tc.wantSuccess {
+				if err != nil {
+					t.Fatalf("expected success, got error: %v", err)
+				}
+				if res == nil || res.StatusCode != tc.wantStatus {
+					t.Errorf("res status: got %+v, want %d", res, tc.wantStatus)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("expected error for status %d, got nil", tc.status)
+			}
+			if res == nil || res.StatusCode != tc.wantStatus {
+				t.Errorf("res status: got %+v, want %d", res, tc.wantStatus)
+			}
+			var botErr *BotBlockedError
+			if tc.notAntiBot {
+				if errors.As(err, &botErr) {
+					t.Errorf("expected plain error, got *BotBlockedError: %v", err)
+				}
+			} else if !errors.As(err, &botErr) {
+				t.Fatalf("expected *BotBlockedError, got %T: %v", err, err)
+			}
+			for _, want := range tc.wantInMsg {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error missing %q: %q", want, err.Error())
+				}
+			}
+			if !tc.notAntiBot && (tc.status == http.StatusTooManyRequests || tc.status == http.StatusServiceUnavailable) && strings.Contains(err.Error(), "will keep failing") {
+				t.Errorf("transient status %d must not assert the URL will keep failing: %q", tc.status, err.Error())
+			}
+		})
+	}
+}
+
+func TestFetch_RegularPageNotFlaggedAsBotBlocked(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.Write([]byte("<html><body><p>Real content</p></body></html>"))
+	}))
+	defer srv.Close()
+	res, err := Fetch(context.Background(), srv.URL, localOpts(Options{}))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	var botErr *BotBlockedError
+	if errors.As(err, &botErr) {
+		t.Errorf("regular page must not be a BotBlockedError: %v", err)
+	}
+	if !strings.Contains(res.Text, "Real content") {
+		t.Errorf("text: %q", res.Text)
+	}
+}
+
 func TestFetch_NegativeMaxBytesRejected(t *testing.T) {
 	_, err := Fetch(context.Background(), "https://example.com", Options{MaxBytes: -1})
 	if err == nil {

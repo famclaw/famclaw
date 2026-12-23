@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 )
 
@@ -68,6 +69,97 @@ func (e *HostNotAllowedError) Error() string {
 		// (design §3.3).
 		return fmt.Sprintf(`host %q is not available on this family's FamClaw (blocked by the family's web policy configuration, not by a network failure). If you think it should be available, ask a parent`, e.Host)
 	}
+}
+
+// BotBlockedError is returned when the remote site answered with an
+// anti-bot response (HTTP 403/429/503, or a 200 JavaScript-only challenge
+// shell with no readable text). Retrying the same URL immediately is
+// usually futile, so the message tells the model not to retry and to fall
+// back to the browser tool or search snippets instead (issue #537). For
+// the often-transient 429/503 it avoids asserting that the URL will keep
+// failing. Callers distinguish it from genuine network failures with
+// errors.As.
+type BotBlockedError struct {
+	StatusCode int
+}
+
+func (e *BotBlockedError) Error() string {
+	if e.StatusCode == http.StatusOK {
+		return "site returned a page with no readable text (typically a JavaScript-only challenge shell, but possibly just an empty page): do not retry this URL. Use the browser tool if available, or answer concisely from search snippets"
+	}
+	if e.StatusCode == http.StatusTooManyRequests || e.StatusCode == http.StatusServiceUnavailable {
+		// 429/503 are often transient (rate-limit window, overload, deploy
+		// blip), so do not assert as fact that the URL will keep failing —
+		// just discourage repeated immediate retries.
+		return fmt.Sprintf("site refused the fetch (HTTP %d, often a transient rate-limit or overload response): do not retry repeatedly right now. Use the browser tool if available, or answer concisely from search snippets", e.StatusCode)
+	}
+	return fmt.Sprintf("site blocked the fetch (HTTP %d anti-bot response): do not retry this URL, it will keep failing. Use the browser tool if available, or answer concisely from search snippets", e.StatusCode)
+}
+
+// isAntiBotStatus reports whether an HTTP status is the kind of
+// anti-bot/bot-block response that will not succeed on retry (issue #537).
+// Deliberately distinct from the agent package's browser-fallback predicate:
+// 503 is anti-bot here, but the browser fallback must not fire for 5xx.
+func isAntiBotStatus(status int) bool {
+	return status == http.StatusForbidden ||
+		status == http.StatusTooManyRequests ||
+		status == http.StatusServiceUnavailable
+}
+
+// challengeMarkers are case-insensitive substrings characteristic of common
+// anti-bot / JavaScript challenge pages (Cloudflare and similar). Matching is
+// only done against bodies that yielded no readable text.
+var challengeMarkers = []string{
+	"just a moment",
+	"cf-browser-verification",
+	"challenge-platform",
+	"cdn-cgi/challenge",
+	"checking your browser",
+	"attention required",
+	"ddos-guard",
+}
+
+// challengeShellMaxBytes bounds the script-only-stub heuristic: interstitial
+// shells are tiny, while an ordinary (text-free) page with an analytics
+// script tag is usually larger.
+const challengeShellMaxBytes = 2048
+
+// challengeShellExclusions are markers of ORDINARY tiny pages (client-side
+// rendered SPA roots, image galleries, meta-refresh or JS redirects,
+// noscript fallbacks). A small script-carrying body containing any of them
+// is not classified as a challenge shell, so legitimate text-free pages
+// keep the previous success-with-empty-text behavior.
+var challengeShellExclusions = []string{
+	"<div",
+	"<img",
+	"<noscript",
+	"<meta http-equiv",
+	"location=",
+	"location.href",
+	"location.replace",
+}
+
+// looksLikeChallengeShell reports whether a text-free HTML body is a
+// JavaScript challenge shell rather than an ordinary text-free page (e.g.
+// image-only pages, meta-refresh stubs, SPA roots). It requires either a
+// known challenge marker, or a very small body carrying a <script> tag
+// with no ordinary page markup (see challengeShellExclusions).
+func looksLikeChallengeShell(body []byte) bool {
+	lower := strings.ToLower(string(body))
+	for _, m := range challengeMarkers {
+		if strings.Contains(lower, m) {
+			return true
+		}
+	}
+	if len(body) > challengeShellMaxBytes || !strings.Contains(lower, "<script") {
+		return false
+	}
+	for _, x := range challengeShellExclusions {
+		if strings.Contains(lower, x) {
+			return false
+		}
+	}
+	return true
 }
 
 // NewHostNotAllowedError creates a HostNotAllowedError for the given host
@@ -244,6 +336,13 @@ func Fetch(ctx context.Context, rawURL string, opts Options) (*Result, error) {
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if isAntiBotStatus(resp.StatusCode) {
+			// Non-retryable hint (issue #537): the same URL will keep
+			// failing, so tell the model not to retry it. The Result is
+			// still returned so callers (e.g. the agent's browser
+			// fallback) can inspect the status.
+			return res, &BotBlockedError{StatusCode: resp.StatusCode}
+		}
 		return res, fmt.Errorf("web fetch: non-2xx status %d", resp.StatusCode)
 	}
 
@@ -263,6 +362,15 @@ func Fetch(ctx context.Context, rawURL string, opts Options) (*Result, error) {
 		text, err := ExtractText(body)
 		if err != nil {
 			return res, fmt.Errorf("web fetch: extract: %w", err)
+		}
+		if strings.TrimSpace(text) == "" && looksLikeChallengeShell(body) {
+			// A 2xx HTML page with no readable text whose body carries an
+			// anti-bot challenge marker (or is a tiny script-only stub) is
+			// a JavaScript challenge shell (issue #537). Surface it as the
+			// same non-retryable hint so the model does not burn retries.
+			// Pages that are merely text-free (image-only pages, meta-refresh
+			// stubs) keep returning success with empty text.
+			return res, &BotBlockedError{StatusCode: resp.StatusCode}
 		}
 		res.Text = text
 	case "application/pdf":

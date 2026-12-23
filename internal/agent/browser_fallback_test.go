@@ -333,6 +333,50 @@ func TestHandleWebFetch_BotBlocked403FallbackFailsOriginalError(t *testing.T) {
 	}
 }
 
+// TestHandleWebFetch_EmptyShellBrowserFallback verifies issue #537: a 200
+// JavaScript-only challenge shell (webfetch.BotBlockedError with
+// StatusCode 200) reaches the existing browser fallback when enabled, and
+// the rendered text is returned.
+func TestHandleWebFetch_EmptyShellBrowserFallback(t *testing.T) {
+	const rendered = "Text rendered after the JS challenge was solved"
+	fake := &fakeBrowserPool{
+		bytes: 512,
+		navFn: func(_ context.Context, _, _ string, _ browser.HostValidator) (string, int64, error) {
+			return rendered, 512, nil
+		},
+	}
+	a := newBotBlockAgent(0, true, fake)
+	a.webFetcher = func(context.Context, string, webfetch.Options) (*webfetch.Result, error) {
+		return &webfetch.Result{URL: "https://example.com/x", StatusCode: 200, ContentType: "text/html"},
+			&webfetch.BotBlockedError{StatusCode: 200}
+	}
+	out, err := a.handleWebFetch(context.Background(), map[string]any{"url": "https://example.com/x"})
+	if err != nil {
+		t.Fatalf("want browser-rendered text, got error: %v", err)
+	}
+	if !strings.Contains(out, rendered) {
+		t.Errorf("output missing browser-rendered text: %q", out)
+	}
+	if len(fake.calls) != 1 {
+		t.Errorf("want exactly 1 NavigateAndExtract call, got %d", len(fake.calls))
+	}
+}
+
+// TestHandleWebFetch_EmptyShellNoFallbackKeepsHint verifies that without a
+// browser pool the challenge-shell hint error surfaces unchanged (no panic,
+// no empty success).
+func TestHandleWebFetch_EmptyShellNoFallbackKeepsHint(t *testing.T) {
+	a := newBotBlockAgent(0, true, nil)
+	a.webFetcher = func(context.Context, string, webfetch.Options) (*webfetch.Result, error) {
+		return &webfetch.Result{URL: "https://example.com/x", StatusCode: 200, ContentType: "text/html"},
+			&webfetch.BotBlockedError{StatusCode: 200}
+	}
+	_, err := a.handleWebFetch(context.Background(), map[string]any{"url": "https://example.com/x"})
+	if err == nil || !strings.Contains(err.Error(), "JavaScript-only challenge") {
+		t.Fatalf("want the challenge-shell hint error, got: %v", err)
+	}
+}
+
 // TestHandleWebFetch_BotBlockedShortRenderNotRetried verifies the
 // no-double-render guard: after a 403 fallback produced a (short) non-empty
 // browser render, the thin-fetch fallback must NOT navigate a second time —
