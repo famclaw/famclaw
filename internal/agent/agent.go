@@ -1905,8 +1905,13 @@ func (a *Agent) handleWebFetch(ctx context.Context, args map[string]any) (string
 		// re-validates the host (builtin__browser_navigate re-checks the
 		// final URL after redirects), so no new gate is introduced.
 		// 404/5xx, connection, and allowlist failures keep their original
-		// error: the fallback exists for bot-blocked content only.
-		if result != nil && isBotBlockStatus(result.StatusCode) &&
+		// error: the fallback exists for bot-blocked content only. The
+		// 200-status branch covers JavaScript-only challenge shells
+		// (webfetch.BotBlockedError, issue #537), which previously arrived
+		// as empty text and were absorbed by the thin-text fallback below.
+		var botErr *webfetch.BotBlockedError
+		emptyShell := errors.As(err, &botErr) && botErr.StatusCode == http.StatusOK
+		if result != nil && (isBotBlockStatus(result.StatusCode) || emptyShell) &&
 			cfg.FallbackToBrowser && a.browserPool != nil {
 			directStatus := result.StatusCode
 			log.Printf("[agent] web_fetch: direct fetch got HTTP %d; trying browser fallback", directStatus)

@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 )
 
@@ -68,6 +69,33 @@ func (e *HostNotAllowedError) Error() string {
 		// (design §3.3).
 		return fmt.Sprintf(`host %q is not available on this family's FamClaw (blocked by the family's web policy configuration, not by a network failure). If you think it should be available, ask a parent`, e.Host)
 	}
+}
+
+// BotBlockedError is returned when the remote site answered with an
+// anti-bot response (HTTP 403/429/503, or a 200 JavaScript-only challenge
+// shell with no readable text). Retrying the same URL will keep failing, so
+// the message tells the model not to retry and to fall back to the browser
+// tool or search snippets instead (issue #537). Callers distinguish it from
+// genuine network failures with errors.As.
+type BotBlockedError struct {
+	StatusCode int
+}
+
+func (e *BotBlockedError) Error() string {
+	if e.StatusCode == http.StatusOK {
+		return "site returned a JavaScript-only challenge page with no readable text: do not retry this URL, it will keep failing. Use the browser tool if available, or answer concisely from search snippets"
+	}
+	return fmt.Sprintf("site blocked the fetch (HTTP %d anti-bot response): do not retry this URL, it will keep failing. Use the browser tool if available, or answer concisely from search snippets", e.StatusCode)
+}
+
+// isAntiBotStatus reports whether an HTTP status is the kind of
+// anti-bot/bot-block response that will not succeed on retry (issue #537).
+// Deliberately distinct from the agent package's browser-fallback predicate:
+// 503 is anti-bot here, but the browser fallback must not fire for 5xx.
+func isAntiBotStatus(status int) bool {
+	return status == http.StatusForbidden ||
+		status == http.StatusTooManyRequests ||
+		status == http.StatusServiceUnavailable
 }
 
 // NewHostNotAllowedError creates a HostNotAllowedError for the given host
@@ -244,6 +272,13 @@ func Fetch(ctx context.Context, rawURL string, opts Options) (*Result, error) {
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if isAntiBotStatus(resp.StatusCode) {
+			// Non-retryable hint (issue #537): the same URL will keep
+			// failing, so tell the model not to retry it. The Result is
+			// still returned so callers (e.g. the agent's browser
+			// fallback) can inspect the status.
+			return res, &BotBlockedError{StatusCode: resp.StatusCode}
+		}
 		return res, fmt.Errorf("web fetch: non-2xx status %d", resp.StatusCode)
 	}
 
@@ -263,6 +298,12 @@ func Fetch(ctx context.Context, rawURL string, opts Options) (*Result, error) {
 		text, err := ExtractText(body)
 		if err != nil {
 			return res, fmt.Errorf("web fetch: extract: %w", err)
+		}
+		if strings.TrimSpace(text) == "" {
+			// A 2xx HTML page with no readable text is a JavaScript-only
+			// challenge shell (issue #537). Surface it as the same
+			// non-retryable hint so the model does not burn retries.
+			return res, &BotBlockedError{StatusCode: resp.StatusCode}
 		}
 		res.Text = text
 	case "application/pdf":
