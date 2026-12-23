@@ -48,10 +48,9 @@ type waSession interface {
 // (reminders, approvals) keyed by the "whatsapp" gateway name.
 type Bot struct {
 	client waSession
-	// ctx is the server-lifetime context (cancelled on shutdown). whatsmeow
-	// event handlers receive no context of their own, so media downloads,
-	// sends, and typing indicators root here — never at a per-message ctx.
-	ctx context.Context
+	// container is the whatsmeow session-store handle; Close releases it.
+	// Nil in tests that inject a fake session.
+	container *sqlstore.Container
 
 	// inFlight tracks per-message handler goroutines so handleEvent can hand
 	// each inbound message to its own goroutine without blocking the whatsmeow
@@ -69,12 +68,15 @@ type Bot struct {
 // calls, duplicate replies). The guard is a plain flag, not sync.Once: after
 // a clean shutdown removeHandler clears it, so a later Start re-registers
 // instead of silently connecting with no handler (dropping every message).
-func (b *Bot) registerHandler(handleMsg func(ctx context.Context, msg gateway.Message) gateway.Reply) {
+// The server-lifetime ctx is captured in the handler closure — whatsmeow
+// handlers receive no context, and storing it on the struct would race with
+// in-flight message goroutines when Start is re-entered.
+func (b *Bot) registerHandler(ctx context.Context, handleMsg func(ctx context.Context, msg gateway.Message) gateway.Reply) {
 	if b.registered {
 		return
 	}
 	b.handlerID = b.client.AddEventHandler(whatsmeow.EventHandler(func(evt any) {
-		b.handleEvent(evt, handleMsg)
+		b.handleEvent(ctx, evt, handleMsg)
 	}))
 	b.registered = true
 }
@@ -91,21 +93,39 @@ func (b *Bot) removeHandler() {
 	b.client.RemoveEventHandler(b.handlerID)
 }
 
+// sessionDSN builds the modernc.org/sqlite DSN for the session store. The
+// mattn-style shorthands (_journal/_timeout/_fk) are understood natively by
+// modernc.org/sqlite (see its dsnPick), so no _pragma= translation is needed.
+func sessionDSN(storePath string) string {
+	return storePath + "?_journal=WAL&_timeout=5000&_fk=true"
+}
+
 // New opens (creating if needed) the whatsmeow session store at storePath and
 // builds a client for it. The store holds the paired-device credentials; keep
 // it on durable storage or the family must re-scan the QR code.
 func New(storePath string) (*Bot, error) {
-	dsn := storePath + "?_journal=WAL&_timeout=5000&_fk=true"
-	container, err := sqlstore.New(context.Background(), "sqlite", dsn, stderrLogger{})
+	container, err := sqlstore.New(context.Background(), "sqlite", sessionDSN(storePath), stderrLogger{})
 	if err != nil {
 		return nil, fmt.Errorf("opening WhatsApp session store: %w", err)
 	}
 	device, err := container.GetFirstDevice(context.Background())
 	if err != nil {
+		// The container holds an open SQLite handle; abandoning it here would
+		// leak the connection for the process lifetime.
+		container.Close()
 		return nil, fmt.Errorf("getting WhatsApp device: %w", err)
 	}
 	client := whatsmeow.NewClient(device, stderrLogger{})
-	return &Bot{client: client}, nil
+	return &Bot{client: client, container: container}, nil
+}
+
+// Close releases the session-store SQLite handle. Called on graceful shutdown
+// after the gateway goroutines have exited. Nil-safe (tests inject fakes).
+func (b *Bot) Close() {
+	if b.container != nil {
+		b.container.Close()
+		b.container = nil
+	}
 }
 
 // Name implements gateway.Gateway.
@@ -115,8 +135,7 @@ func (b *Bot) Name() string { return "whatsapp" }
 // Pairing renders a rotating QR code to stderr; a pairing timeout surfaces as
 // an error so the router's backoff loop retries with a fresh code.
 func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg gateway.Message) gateway.Reply) error {
-	b.ctx = ctx
-	b.registerHandler(handleMsg)
+	b.registerHandler(ctx, handleMsg)
 	// Every error return tears the connection down: the router's backoff loop
 	// retries Start on this same Bot, and a live connection would both leak a
 	// websocket per attempt and make GetQRChannel refuse re-registration
@@ -194,19 +213,21 @@ func renderQRCode(code string) {
 	})
 }
 
-// handleEvent dispatches one whatsmeow event. Message events feed the router
-// in their own goroutine — whatsmeow invokes event handlers synchronously
-// under a lock, so a slow router round trip (policy, LLM, tools, media
-// download) handled inline would stall every later event on this connection.
-// Lifecycle events are logged; a replaced stream means the session was opened
-// elsewhere, so we disconnect rather than fight the other device.
-func (b *Bot) handleEvent(evt any, handleMsg func(ctx context.Context, msg gateway.Message) gateway.Reply) {
+// handleEvent dispatches one whatsmeow event. ctx is the server-lifetime
+// context captured at handler registration (whatsmeow handlers receive none).
+// Message events feed the router in their own goroutine — whatsmeow invokes
+// event handlers synchronously under a lock, so a slow router round trip
+// (policy, LLM, tools, media download) handled inline would stall every later
+// event on this connection. Lifecycle events are logged; a replaced stream
+// means the session was opened elsewhere, so we disconnect rather than fight
+// the other device.
+func (b *Bot) handleEvent(ctx context.Context, evt any, handleMsg func(ctx context.Context, msg gateway.Message) gateway.Reply) {
 	switch e := evt.(type) {
 	case *events.Message:
 		b.inFlight.Add(1)
 		go func() {
 			defer b.inFlight.Done()
-			b.handleMessage(e, handleMsg)
+			b.handleMessage(ctx, e, handleMsg)
 		}()
 	case *events.Connected:
 		log.Printf("[whatsapp] websocket connected")
@@ -221,8 +242,7 @@ func (b *Bot) handleEvent(evt any, handleMsg func(ctx context.Context, msg gatew
 // handleMessage converts one inbound WhatsApp message into a gateway.Message,
 // runs it through the router's handler, and delivers the reply back to the
 // originating chat.
-func (b *Bot) handleMessage(e *events.Message, handleMsg func(ctx context.Context, msg gateway.Message) gateway.Reply) {
-	ctx := b.ctx
+func (b *Bot) handleMessage(ctx context.Context, e *events.Message, handleMsg func(ctx context.Context, msg gateway.Message) gateway.Reply) {
 	if e.IsViewOnce {
 		log.Printf("[whatsapp] skipping view-once message from %s", e.Info.Sender.String())
 		return
@@ -246,9 +266,9 @@ func (b *Bot) handleMessage(e *events.Message, handleMsg func(ctx context.Contex
 		msg.IsGroup = true
 		msg.GroupID = e.Info.Chat.String()
 	}
-	b.setTyping(e.Info.Chat, types.ChatPresenceComposing)
+	b.setTyping(ctx, e.Info.Chat, types.ChatPresenceComposing)
 	reply := handleMsg(ctx, msg)
-	b.setTyping(e.Info.Chat, types.ChatPresencePaused)
+	b.setTyping(ctx, e.Info.Chat, types.ChatPresencePaused)
 	if strings.TrimSpace(reply.Text) == "" {
 		return
 	}
@@ -300,8 +320,8 @@ func (b *Bot) buildAttachments(ctx context.Context, m *waE2E.Message) []gateway.
 
 // setTyping shows or hides the composing indicator. Best-effort: a failed
 // presence update is cosmetic and must never fail the message.
-func (b *Bot) setTyping(jid types.JID, state types.ChatPresence) {
-	_ = b.client.SendChatPresence(b.ctx, jid, state, types.ChatPresenceMediaText)
+func (b *Bot) setTyping(ctx context.Context, jid types.JID, state types.ChatPresence) {
+	_ = b.client.SendChatPresence(ctx, jid, state, types.ChatPresenceMediaText)
 }
 
 // Send implements gateway.Sender for proactive delivery (reminders,

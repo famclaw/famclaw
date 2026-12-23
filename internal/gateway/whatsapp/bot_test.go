@@ -2,9 +2,11 @@ package whatsapp
 
 import (
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -76,14 +78,14 @@ func (f *fakeSession) SendChatPresence(_ context.Context, _ types.JID, state typ
 }
 
 func newTestBot(f *fakeSession) *Bot {
-	return &Bot{client: f, ctx: context.Background()}
+	return &Bot{client: f}
 }
 
 // handleAndWait dispatches one event and blocks until any per-message
 // handler goroutine started by handleEvent has finished, so tests can
 // assert on handler-visible state deterministically.
 func handleAndWait(b *Bot, e any, handleMsg func(context.Context, gateway.Message) gateway.Reply) {
-	b.handleEvent(e, handleMsg)
+	b.handleEvent(context.Background(), e, handleMsg)
 	b.inFlight.Wait()
 }
 
@@ -365,7 +367,7 @@ func TestHandleEventDoesNotBlockDispatcher(t *testing.T) {
 	release := make(chan struct{})
 	returned := make(chan struct{})
 	go func() {
-		b.handleEvent(textEvent("hi"), func(context.Context, gateway.Message) gateway.Reply {
+		b.handleEvent(context.Background(), textEvent("hi"), func(context.Context, gateway.Message) gateway.Reply {
 			<-release
 			return gateway.Reply{Text: "done"}
 		})
@@ -526,4 +528,44 @@ func TestHandleMessageMediaFailuresDontDropText(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestSessionDSNPragmasApplied pins that the mattn-style shorthand DSN keys
+// used by sessionDSN (_journal/_timeout/_fk) are actually understood by the
+// pure-Go modernc.org/sqlite driver, so the session store really runs in WAL
+// mode with a busy timeout and foreign keys enforced.
+func TestSessionDSNPragmasApplied(t *testing.T) {
+	cases := []struct {
+		name   string
+		pragma string
+		want   string
+	}{
+		{name: "WAL journal mode", pragma: "journal_mode", want: "wal"},
+		{name: "busy timeout", pragma: "busy_timeout", want: "5000"},
+		{name: "foreign keys on", pragma: "foreign_keys", want: "1"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db, err := sql.Open("sqlite", sessionDSN(filepath.Join(t.TempDir(), "store.db")))
+			if err != nil {
+				t.Fatalf("opening store: %v", err)
+			}
+			defer db.Close()
+			var got string
+			if err := db.QueryRow("PRAGMA " + tc.pragma).Scan(&got); err != nil {
+				t.Fatalf("querying %s: %v", tc.pragma, err)
+			}
+			if got != tc.want {
+				t.Errorf("PRAGMA %s = %q, want %q", tc.pragma, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestCloseIsNilSafe proves Close does not panic when no session-store
+// container is attached (test-injected fake sessions).
+func TestCloseIsNilSafe(t *testing.T) {
+	b := newTestBot(&fakeSession{})
+	b.Close()
+	b.Close()
 }

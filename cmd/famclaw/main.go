@@ -1101,17 +1101,19 @@ func main() {
 		gateways = append(gateways, discord.NewWithSandbox(cfg.Gateways.Discord.Token, sandboxRoot, cfg.Tools.SandboxScope))
 		log.Printf("Gateway: Discord enabled")
 	}
+	var waBot *whatsapp.Bot
 	if cfg.Gateways.WhatsApp.Enabled {
 		storePath := cfg.Gateways.WhatsApp.StorePath
 		if storePath == "" {
 			storePath = filepath.Join(filepath.Dir(cfg.Storage.DBPath), "whatsapp.db")
 		}
-		waBot, err := whatsapp.New(storePath)
+		bot, err := whatsapp.New(storePath)
 		if err != nil {
 			// A broken session store must not take the whole process down;
 			// the gateway is skipped and the error is loud in the log.
 			log.Printf("Gateway: WhatsApp disabled — %v", err)
 		} else {
+			waBot = bot
 			gateways = append(gateways, waBot)
 			log.Printf("Gateway: WhatsApp enabled (session store: %s)", storePath)
 		}
@@ -1478,6 +1480,9 @@ func main() {
 	case <-gwStopped:
 	case <-time.After(15 * time.Second):
 		log.Println("gateway shutdown timed out after 15s")
+	}
+	if waBot != nil {
+		waBot.Close() // release the WhatsApp session-store handle
 	}
 	router.Shutdown()        // cancel in-flight session processing
 	sessionCleanupCancel()   // stop session-cleanup goroutine
