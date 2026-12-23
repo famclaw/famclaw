@@ -131,6 +131,34 @@ func TestHandleMCPCommand(t *testing.T) {
 			wantText:   "MCP server \"non-existent\" removed.",
 			wantPolicy: "mcp",
 		},
+		{
+			name:       "add http server with headers - parent",
+			userName:   "parent",
+			fields:     []string{"mcp", "add", "test-headers", "http", "url=http://example.com", "headers=X-Token=abc,Authorization=bearer xyz"},
+			wantText:   "MCP server \"test-headers\" added.",
+			wantPolicy: "mcp",
+		},
+		{
+			name:       "add http server with malformed header - parent",
+			userName:   "parent",
+			fields:     []string{"mcp", "add", "test-bad-header", "http", "url=http://example.com", "headers=missing-equals"},
+			wantText:   "Invalid header: missing-equals",
+			wantPolicy: "error",
+		},
+		{
+			name:       "add http server with spaced and empty header segments - parent",
+			userName:   "parent",
+			fields:     []string{"mcp", "add", "test-headers-spaced", "http", "url=http://example.com", "headers=X-Token=abc, Authorization=bearer xyz,"},
+			wantText:   "MCP server \"test-headers-spaced\" added.",
+			wantPolicy: "mcp",
+		},
+		{
+			name:       "add http server with empty header key - parent",
+			userName:   "parent",
+			fields:     []string{"mcp", "add", "test-headers-empty-key", "http", "url=http://example.com", "headers==novalue"},
+			wantText:   "Invalid header: =novalue",
+			wantPolicy: "error",
+		},
 	}
 
 	for _, tc := range testCases {
@@ -145,6 +173,15 @@ func TestHandleMCPCommand(t *testing.T) {
 			require.Contains(t, reply.Text, tc.wantText, "unexpected reply text for %s\n got: %q\n want substring: %q", tc.name, reply.Text, tc.wantText)
 		})
 	}
+
+	t.Run("spaced header segments produce trimmed keys", func(t *testing.T) {
+		srv, ok := cfg.Skills.MCPServers["test-headers-spaced"]
+		require.True(t, ok)
+		require.Equal(t, map[string]string{
+			"X-Token":       "abc",
+			"Authorization": "bearer xyz",
+		}, srv.Headers)
+	})
 }
 
 func TestHandleMCPCommand_Persistence(t *testing.T) {

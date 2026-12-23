@@ -48,12 +48,23 @@ func (r *Router) handleMCPCommand(ctx context.Context, actor string, fields []st
 				cfg.URL = value
 			case "headers":
 				// headers are comma-separated key=value pairs
+				if cfg.Headers == nil {
+					cfg.Headers = make(map[string]string)
+				}
 				for _, header := range strings.Split(value, ",") {
-					h := strings.SplitN(header, "=", 2)
+					segment := strings.TrimSpace(header)
+					if segment == "" {
+						continue
+					}
+					h := strings.SplitN(segment, "=", 2)
 					if len(h) != 2 {
 						return Reply{PolicyAction: "error", Text: fmt.Sprintf("Invalid header: %s", header)}
 					}
-					cfg.Headers[h[0]] = h[1]
+					key := strings.TrimSpace(h[0])
+					if key == "" {
+						return Reply{PolicyAction: "error", Text: fmt.Sprintf("Invalid header: %s", header)}
+					}
+					cfg.Headers[key] = strings.TrimSpace(h[1])
 				}
 			case "disabled":
 				if value == "true" {
