@@ -73,10 +73,12 @@ func (e *HostNotAllowedError) Error() string {
 
 // BotBlockedError is returned when the remote site answered with an
 // anti-bot response (HTTP 403/429/503, or a 200 JavaScript-only challenge
-// shell with no readable text). Retrying the same URL will keep failing, so
-// the message tells the model not to retry and to fall back to the browser
-// tool or search snippets instead (issue #537). Callers distinguish it from
-// genuine network failures with errors.As.
+// shell with no readable text). Retrying the same URL immediately is
+// usually futile, so the message tells the model not to retry and to fall
+// back to the browser tool or search snippets instead (issue #537). For
+// the often-transient 429/503 it avoids asserting that the URL will keep
+// failing. Callers distinguish it from genuine network failures with
+// errors.As.
 type BotBlockedError struct {
 	StatusCode int
 }
@@ -84,6 +86,12 @@ type BotBlockedError struct {
 func (e *BotBlockedError) Error() string {
 	if e.StatusCode == http.StatusOK {
 		return "site returned a page with no readable text (typically a JavaScript-only challenge shell, but possibly just an empty page): do not retry this URL. Use the browser tool if available, or answer concisely from search snippets"
+	}
+	if e.StatusCode == http.StatusTooManyRequests || e.StatusCode == http.StatusServiceUnavailable {
+		// 429/503 are often transient (rate-limit window, overload, deploy
+		// blip), so do not assert as fact that the URL will keep failing —
+		// just discourage repeated immediate retries.
+		return fmt.Sprintf("site refused the fetch (HTTP %d, often a transient rate-limit or overload response): do not retry repeatedly right now. Use the browser tool if available, or answer concisely from search snippets", e.StatusCode)
 	}
 	return fmt.Sprintf("site blocked the fetch (HTTP %d anti-bot response): do not retry this URL, it will keep failing. Use the browser tool if available, or answer concisely from search snippets", e.StatusCode)
 }

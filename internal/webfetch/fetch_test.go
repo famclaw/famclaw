@@ -269,6 +269,9 @@ func TestFetch_BotBlockedFastFails(t *testing.T) {
 					t.Errorf("error missing %q: %q", want, err.Error())
 				}
 			}
+			if !tc.notAntiBot && (tc.status == http.StatusTooManyRequests || tc.status == http.StatusServiceUnavailable) && strings.Contains(err.Error(), "will keep failing") {
+				t.Errorf("transient status %d must not assert the URL will keep failing: %q", tc.status, err.Error())
+			}
 		})
 	}
 }
