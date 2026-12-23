@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/famclaw/famclaw/internal/classifier"
 	"github.com/famclaw/famclaw/internal/config"
@@ -101,6 +102,19 @@ type turnWaiter struct {
 // the debounce window (default window 2s → at most ~6× window ≈ 12s of
 // joined messages before the turn is guaranteed to fire).
 const maxCoalesceSpanFactor = 5
+
+// maxCoalescedRunes caps the total joined text length so a burst (long
+// pastes in chunks, flaky-client retries) cannot produce one unbounded
+// prompt that risks exceeding the model context and failing the whole
+// turn. Hitting the cap flushes the current turn immediately; the
+// arriving message starts the next one. Comfortably above realistic
+// rapid-fire addenda (platform per-message caps are ≤ 4096 chars).
+const maxCoalescedRunes = 8000
+
+// joinedRunes returns the rune count of joining a and b with a newline.
+func joinedRunes(a, b string) int {
+	return utf8.RuneCountInString(a) + 1 + utf8.RuneCountInString(b)
+}
 
 // UpdateConfig replaces the router's configuration with the provided config.
 // It locks the config mutex internally, so callers must NOT already hold it.
@@ -269,7 +283,9 @@ func coalescable(msg Message) bool {
 // message, the joined text runs through the pipeline as ONE agent turn;
 // the full reply goes to the first waiter and later waiters receive an
 // empty ack. Non-coalescable messages flush any pending turn first so
-// reply order always matches message order.
+// reply order always matches message order. An arrival that would push
+// the joined text past maxCoalescedRunes flushes the capped turn and
+// starts a new one, bounding the prompt size.
 func (r *Router) dispatchTurn(ctx context.Context, userName string, msg Message) Reply {
 	key := debounceKey(msg.Gateway, msg.ExternalID, msg.GroupID)
 
@@ -281,6 +297,22 @@ func (r *Router) dispatchTurn(ctx context.Context, userName string, msg Message)
 
 	r.debounceMu.Lock()
 	entry, ok := r.pendingTurns[key]
+	if ok && joinedRunes(entry.msg.Text, msg.Text) > maxCoalescedRunes {
+		// Length cap reached: flush the capped turn now so a burst of
+		// long messages becomes several bounded turns instead of one
+		// oversized prompt that could exceed the model context. The
+		// pipeline blocks, so deliver outside the lock.
+		delete(r.pendingTurns, key)
+		if entry.stop != nil {
+			entry.stop()
+			entry.stop = nil
+		}
+		capped := entry
+		r.debounceMu.Unlock()
+		r.deliverTurn(capped)
+		r.debounceMu.Lock()
+		ok = false
+	}
 	if !ok {
 		entry = &pendingTurn{
 			userName: userName,
@@ -317,26 +349,38 @@ func (r *Router) dispatchTurn(ctx context.Context, userName string, msg Message)
 // the debounce timer and before any non-coalescable message so ordering
 // is preserved.
 func (r *Router) firePending(key string) {
-	r.debounceMu.Lock()
-	entry, ok := r.pendingTurns[key]
-	if ok {
-		delete(r.pendingTurns, key)
-		if entry.stop != nil {
-			entry.stop()
-			entry.stop = nil
-		}
+	if entry := r.takePending(key); entry != nil {
+		r.deliverTurn(entry)
 	}
-	r.debounceMu.Unlock()
-	if !ok {
-		return
-	}
+}
 
+// takePending removes the pending turn for key from the map and stops its
+// timer, returning it for delivery. Returns nil when no turn is pending.
+func (r *Router) takePending(key string) *pendingTurn {
+	r.debounceMu.Lock()
+	defer r.debounceMu.Unlock()
+	entry, ok := r.pendingTurns[key]
+	if !ok {
+		return nil
+	}
+	delete(r.pendingTurns, key)
+	if entry.stop != nil {
+		entry.stop()
+		entry.stop = nil
+	}
+	return entry
+}
+
+// deliverTurn runs a taken turn through the pipeline and hands the reply
+// to its waiters. The entry must have been taken under debounceMu, and
+// this MUST run without holding it — the pipeline blocks.
+func (r *Router) deliverTurn(entry *pendingTurn) {
 	// If every waiter already gave up, nobody can receive the answer —
 	// skip the pipeline entirely rather than running an invisible LLM
 	// turn (with its tool side effects) whose reply would be discarded.
 	// No new waiters can appear: dispatchTurn only appends while the
-	// entry is still in the map, and it was removed above under the
-	// same lock.
+	// entry is still in the map, and it was removed under the lock
+	// before this call.
 	live := 0
 	for _, w := range entry.waiters {
 		if !w.abandoned.Load() {

@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -422,6 +423,46 @@ func TestDebounceAllWaitersAbandonedSkipsTurn(t *testing.T) {
 	router.debounceMu.Unlock()
 	if still {
 		t.Fatal("pending turn was not removed after discard")
+	}
+}
+
+// TestDebounceJoinedPromptIsCapped verifies that an arrival which would
+// push the joined text past maxCoalescedRunes flushes the capped turn
+// immediately and starts a new turn with the oversized message, instead
+// of building one unbounded prompt.
+func TestDebounceJoinedPromptIsCapped(t *testing.T) {
+	rc := &recordingChat{}
+	router, identStore, m := setupDebounceRouter(t, 2000, rc)
+	identStore.LinkAccount("emma", "telegram", "emma-123")
+
+	first := handleAsync(router, Message{
+		Gateway: "telegram", ExternalID: "emma-123", Text: "one",
+	})
+	nextFired(t, m) // "one" opened the window (captured, never fired)
+
+	big := strings.Repeat("lorem ipsum dolor sit amet ", 300) // 9000 runes > cap
+	second := handleAsync(router, Message{
+		Gateway: "telegram", ExternalID: "emma-123", Text: big,
+	})
+
+	// The cap flush dispatched "one" synchronously inside second's
+	// Handle before "big" opened its own window — so the new callback
+	// here can only be big's timer.
+	bigFired := nextFired(t, m)
+
+	waitReply(t, first, "echo: one")
+	bigFired()
+	waitReply(t, second, "echo: "+big)
+
+	got := rc.all()
+	if len(got) != 2 {
+		t.Fatalf("chatFn calls = %d, want 2 bounded turns: %v", len(got), got)
+	}
+	if got[0] != "one" {
+		t.Fatalf("first turn = %q, want %q", got[0], "one")
+	}
+	if got[1] != big {
+		t.Fatalf("second turn length = %d, want %d (the oversized message, unjoined)", len(got[1]), len(big))
 	}
 }
 
