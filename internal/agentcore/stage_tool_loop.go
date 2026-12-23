@@ -914,9 +914,9 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 		// the user must know about; the detailed state-machine diagnostics
 		// are logged for audit instead of being dumped on the chat reply.
 		readOnlyIdx := readOnlyCache.get(turn.Tools)
-		warning := outcomeWarningWithIndex(turn.ToolCalls, readOnlyIdx)
-		if internal := outcomeInternalNotes(turn.ToolCalls, readOnlyIdx); internal != "" {
-			log.Printf("[agentcore][%s] tool_outcome_internal: %s", turn.User.Name, internal)
+		warning, internalNotes := classifyOutcomeNotes(turn.ToolCalls, readOnlyIdx)
+		if internalNotes != "" {
+			log.Printf("[agentcore][%s] tool_outcome_internal: %s", turn.User.Name, internalNotes)
 		}
 		// The model's result-bearing answer, captured before any runtime note
 		// is prepended. The outbound provenance gate inspects only this, so the
@@ -1132,6 +1132,11 @@ func classifyOutcomeNotes(calls []ToolResult, readOnly map[string]bool) (userNot
 	if pending {
 		userNotes = append(userNotes, "A tool call is pending approval and was not run.")
 	}
+	if skipped {
+		// The user must still learn the request was not fulfilled; only the
+		// state-machine prose stays internal.
+		userNotes = append(userNotes, "Some requested actions couldn't be run.")
+	}
 
 	if len(readOnlyFailures) > 0 && success {
 		internalNotes = append(internalNotes, fmt.Sprintf("Some tool calls succeeded. %s (marked read-only) reported a failure; its effects are not verified.", formatToolNames(readOnlyFailures)))
@@ -1159,11 +1164,6 @@ func outcomeWarning(calls []ToolResult, registry []Tool) string {
 func outcomeInternalNotes(calls []ToolResult, readOnly map[string]bool) string {
 	_, internal := classifyOutcomeNotes(calls, readOnly)
 	return internal
-}
-
-func outcomeWarningWithIndex(calls []ToolResult, readOnly map[string]bool) string {
-	user, _ := classifyOutcomeNotes(calls, readOnly)
-	return user
 }
 
 // formatToolNames renders a list of tool names as a quoted, human-readable
