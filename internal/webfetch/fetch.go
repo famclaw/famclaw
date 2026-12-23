@@ -98,6 +98,38 @@ func isAntiBotStatus(status int) bool {
 		status == http.StatusServiceUnavailable
 }
 
+// challengeMarkers are case-insensitive substrings characteristic of common
+// anti-bot / JavaScript challenge pages (Cloudflare and similar). Matching is
+// only done against bodies that yielded no readable text.
+var challengeMarkers = []string{
+	"just a moment",
+	"cf-browser-verification",
+	"challenge-platform",
+	"cdn-cgi/challenge",
+	"checking your browser",
+	"attention required",
+	"ddos-guard",
+}
+
+// challengeShellMaxBytes bounds the script-only-stub heuristic: interstitial
+// shells are tiny, while an ordinary (text-free) page with an analytics
+// script tag is usually larger.
+const challengeShellMaxBytes = 2048
+
+// looksLikeChallengeShell reports whether a text-free HTML body is a
+// JavaScript challenge shell rather than an ordinary text-free page (e.g.
+// image-only pages, meta-refresh stubs). It requires either a known challenge
+// marker or a very small body carrying at least one <script> tag.
+func looksLikeChallengeShell(body []byte) bool {
+	lower := strings.ToLower(string(body))
+	for _, m := range challengeMarkers {
+		if strings.Contains(lower, m) {
+			return true
+		}
+	}
+	return len(body) <= challengeShellMaxBytes && strings.Contains(lower, "<script")
+}
+
 // NewHostNotAllowedError creates a HostNotAllowedError for the given host
 // with the legacy allowlist reason (empty Reason preserves the historical
 // message for back-compat with existing errors.As callers and messages).
@@ -299,10 +331,13 @@ func Fetch(ctx context.Context, rawURL string, opts Options) (*Result, error) {
 		if err != nil {
 			return res, fmt.Errorf("web fetch: extract: %w", err)
 		}
-		if strings.TrimSpace(text) == "" {
-			// A 2xx HTML page with no readable text is a JavaScript-only
-			// challenge shell (issue #537). Surface it as the same
-			// non-retryable hint so the model does not burn retries.
+		if strings.TrimSpace(text) == "" && looksLikeChallengeShell(body) {
+			// A 2xx HTML page with no readable text whose body carries an
+			// anti-bot challenge marker (or is a tiny script-only stub) is
+			// a JavaScript challenge shell (issue #537). Surface it as the
+			// same non-retryable hint so the model does not burn retries.
+			// Pages that are merely text-free (image-only pages, meta-refresh
+			// stubs) keep returning success with empty text.
 			return res, &BotBlockedError{StatusCode: resp.StatusCode}
 		}
 		res.Text = text

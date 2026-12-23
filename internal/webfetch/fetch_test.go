@@ -161,6 +161,7 @@ func TestFetch_BotBlockedFastFails(t *testing.T) {
 		wantStatus  int
 		wantInMsg   []string
 		notAntiBot  bool // true => a plain non-2xx error is expected instead
+		wantSuccess bool // true => no error is expected at all
 	}{
 		{
 			name:        "403 forbidden",
@@ -195,6 +196,32 @@ func TestFetch_BotBlockedFastFails(t *testing.T) {
 			wantInMsg:   []string{"JavaScript-only challenge", "do not retry", "browser tool"},
 		},
 		{
+			name:        "200 Cloudflare challenge marker",
+			status:      http.StatusOK,
+			contentType: "text/html",
+			body: "<html><head><title>Just a moment...</title></head><body>" +
+				strings.Repeat("<!--pad-->", 300) +
+				"<script src=\"/cdn-cgi/challenge-platform/x.js\"></script></body></html>",
+			wantStatus: http.StatusOK,
+			wantInMsg:  []string{"JavaScript-only challenge", "do not retry", "browser tool"},
+		},
+		{
+			name:        "image-only page stays success",
+			status:      http.StatusOK,
+			contentType: "text/html",
+			body:        "<html><body><img src=\"/photo.png\" alt=\"\"></body></html>",
+			wantStatus:  http.StatusOK,
+			wantSuccess: true,
+		},
+		{
+			name:        "meta-refresh stub stays success",
+			status:      http.StatusOK,
+			contentType: "text/html",
+			body:        "<html><head><meta http-equiv=\"refresh\" content=\"0;url=/new\"></head><body></body></html>",
+			wantStatus:  http.StatusOK,
+			wantSuccess: true,
+		},
+		{
 			name:        "other non-2xx keeps generic error",
 			status:      http.StatusNotFound,
 			contentType: "text/plain",
@@ -214,6 +241,15 @@ func TestFetch_BotBlockedFastFails(t *testing.T) {
 			defer srv.Close()
 
 			res, err := Fetch(context.Background(), srv.URL, localOpts(Options{}))
+			if tc.wantSuccess {
+				if err != nil {
+					t.Fatalf("expected success, got error: %v", err)
+				}
+				if res == nil || res.StatusCode != tc.wantStatus {
+					t.Errorf("res status: got %+v, want %d", res, tc.wantStatus)
+				}
+				return
+			}
 			if err == nil {
 				t.Fatalf("expected error for status %d, got nil", tc.status)
 			}
