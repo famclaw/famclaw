@@ -88,6 +88,7 @@ func (d *DB) migrate() error {
 		category        TEXT,
 		policy_action   TEXT,           -- allow | block | request_approval | pending
 		gateway         TEXT NOT NULL DEFAULT 'unknown',  -- telegram | discord | whatsapp | web
+		channel_key     TEXT NOT NULL DEFAULT '',  -- platform group/channel ID; '' for DMs
 		created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 	);
 
@@ -594,6 +595,18 @@ func (d *DB) migrate() error {
 	if _, err := d.sql.ExecContext(context.Background(), `ALTER TABLE conversations ADD COLUMN channel_key TEXT NOT NULL DEFAULT ''`); err != nil {
 		if !strings.Contains(err.Error(), "duplicate column name") {
 			return fmt.Errorf("migrate add conversations channel_key: %w", err)
+		}
+	}
+
+	// Same guard for the messages-level channel_key. Carry-over isolation is
+	// enforced per MESSAGE (not per conversation anchor): a conversation_id
+	// is per-user and can legitimately span DM and group messages within one
+	// idle window, so each message row records its own channel identity and
+	// the carry-over query matches it strictly. Legacy rows keep '', which
+	// matches DM semantics.
+	if _, err := d.sql.ExecContext(context.Background(), `ALTER TABLE messages ADD COLUMN channel_key TEXT NOT NULL DEFAULT ''`); err != nil {
+		if !strings.Contains(err.Error(), "duplicate column name") {
+			return fmt.Errorf("migrate add messages channel_key: %w", err)
 		}
 	}
 	// One-time data migration: rows already marked dispatched=1 on old
@@ -1114,11 +1127,14 @@ type Message struct {
 	CreatedAt      time.Time
 }
 
-// channelKey is optional: the channel identity of the conversation (platform
-// group/channel ID; empty for direct messages). The first message that
-// creates the conversation anchors its channel_key; later messages on other
-// channels within the same live conversation do not re-anchor it. Carry-over
-// lookups match channel_key strictly so a DM tail never seeds a group prompt.
+// channelKey is optional: the channel identity of the message (platform
+// group/channel ID; empty for direct messages). Every message row records
+// its own channel_key, so carry-over isolation is enforced per message by
+// the query — not by conversation anchoring or by callers passing the right
+// value: a conversation_id is per-user and can span DM and group messages
+// within one idle window, and each message still matches only its own
+// channel's lookups. The conversations row also anchors the channel of its
+// first message for reference.
 func (d *DB) SaveMessage(convID, userName, role, content, category, policyAction, gateway string, channelKey ...string) error {
 	chKey := ""
 	if len(channelKey) > 0 {
@@ -1128,9 +1144,9 @@ func (d *DB) SaveMessage(convID, userName, role, content, category, policyAction
 	d.sql.Exec(`INSERT OR IGNORE INTO conversations (id, user_name, channel_key) VALUES (?, ?, ?)`, convID, userName, chKey) //nolint:errcheck
 
 	_, err := d.sql.Exec(`
-		INSERT INTO messages (conversation_id, role, content, category, policy_action, gateway)
-		VALUES (?, ?, ?, ?, ?, ?)`,
-		convID, role, content, category, policyAction, gateway)
+		INSERT INTO messages (conversation_id, role, content, category, policy_action, gateway, channel_key)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		convID, role, content, category, policyAction, gateway, chKey)
 	return err
 }
 
@@ -1143,6 +1159,16 @@ func (d *DB) GetConversationHistory(convID string, limit int) ([]*Message, error
 // after that time are considered (the tail is still the MOST RECENT ones
 // within the window).
 func (d *DB) getConversationMessages(convID string, since *time.Time, limit int) ([]*Message, error) {
+	return d.getFilteredConversationMessages(convID, since, limit, nil, false)
+}
+
+// getFilteredConversationMessages is getConversationMessages plus optional
+// carry-over filters: when channelKey is non-nil, only messages whose
+// channel_key equals it are returned ('' matches DMs); when allowOnly is
+// true, only messages with an allow-or-empty policy_action are returned, so
+// blocked / pending / request_approval / error turns never re-enter a later
+// conversation as background context.
+func (d *DB) getFilteredConversationMessages(convID string, since *time.Time, limit int, channelKey *string, allowOnly bool) ([]*Message, error) {
 	q := `
 		SELECT id, conversation_id, role, content, gateway, COALESCE(category,''), COALESCE(policy_action,''), created_at
 		FROM messages WHERE conversation_id=?`
@@ -1153,6 +1179,13 @@ func (d *DB) getConversationMessages(convID string, since *time.Time, limit int)
 		// (UTC). Normalize to UTC before formatting so the comparison is
 		// not shifted by the host or the caller's time zone.
 		args = append(args, since.UTC().Format("2006-01-02 15:04:05"))
+	}
+	if channelKey != nil {
+		q += ` AND channel_key = ?`
+		args = append(args, *channelKey)
+	}
+	if allowOnly {
+		q += ` AND COALESCE(policy_action,'') IN ('', 'allow')`
 	}
 	q += ` ORDER BY created_at DESC, id DESC LIMIT ?`
 	args = append(args, limit)
@@ -1180,15 +1213,20 @@ func (d *DB) getConversationMessages(convID string, since *time.Time, limit int)
 }
 
 // PreviousConversationTail returns a bounded, chronological tail of the most
-// recent messages from the user's immediately preceding conversation on the
-// the same gateway AND channel (same user_name + gateway + channel_key,
+// recent ALLOWED messages from the user's immediately preceding conversation
+// on the same gateway AND channel (same user_name + gateway + channel_key,
 // different conversation_id), considering only messages created at or after
 // since. channel_key is the platform group/channel ID (empty for DMs); it
 // keeps carry-over within one channel so a private DM tail never seeds a
-// group prompt. It powers the conversation-rollover carry-over (issue #534):
-// when the idle-gap rule starts a fresh conversation, a short follow-up like
-// "you didn't open any of the links" still has the previous night's turns as
-// read-only context.
+// group prompt. Isolation is enforced per MESSAGE by this query: every
+// message row carries its own channel_key (SaveMessage), so neither the
+// conversation anchor nor callers can defeat it. Messages recorded under a
+// non-allow policy_action (block / pending / request_approval / error) are
+// never carried over either — a policy decision stays in force across the
+// rollover instead of being re-seeded as background context. It powers the
+// conversation-rollover carry-over (issue #534): when the idle-gap rule
+// starts a fresh conversation, a short follow-up like "you didn't open any
+// of the links" still has the previous night's turns as read-only context.
 //
 // Returns (nil, nil) when the user has no prior message in that channel or
 // nothing within the window. Messages from other users, other gateways, or
@@ -1199,7 +1237,7 @@ func (d *DB) PreviousConversationTail(ctx context.Context, userName, gateway, ch
 	err := d.sql.QueryRowContext(ctx, `
 		SELECT m.conversation_id FROM messages m
 		JOIN conversations c ON c.id = m.conversation_id
-		WHERE c.user_name = ? AND m.gateway = ? AND c.channel_key = ? AND m.conversation_id != ?
+		WHERE c.user_name = ? AND m.gateway = ? AND m.channel_key = ? AND m.conversation_id != ?
 		ORDER BY m.created_at DESC, m.id DESC LIMIT 1`,
 		userName, gateway, channelKey, currentConvID).Scan(&prevConvID)
 	if err != nil {
@@ -1208,7 +1246,7 @@ func (d *DB) PreviousConversationTail(ctx context.Context, userName, gateway, ch
 		}
 		return nil, fmt.Errorf("querying previous conversation for %q: %w", userName, err)
 	}
-	return d.getConversationMessages(prevConvID, &since, limit)
+	return d.getFilteredConversationMessages(prevConvID, &since, limit, &channelKey, true)
 }
 
 // RecentMessagesByUser returns the most recent messages for a specific user across all conversations.

@@ -47,10 +47,10 @@ func carryoverTestAgent(t *testing.T, msgCtx gateway.MsgContext) *Agent {
 	return a
 }
 
-func seedConversation(t *testing.T, db *store.DB, convID, userName, gatewayName string, msgs [][2]string, createdAt *time.Time) {
+func seedConversation(t *testing.T, db *store.DB, convID, userName, gatewayName, channelKey string, msgs [][2]string, createdAt *time.Time) {
 	t.Helper()
 	for _, m := range msgs {
-		if err := db.SaveMessage(convID, userName, m[0], m[1], "", "allow", gatewayName); err != nil {
+		if err := db.SaveMessage(convID, userName, m[0], m[1], "", "allow", gatewayName, channelKey); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -81,24 +81,21 @@ func TestPreviousConversationTail(t *testing.T) {
 		{"user", "open the second one"},
 		{"assistant", "I could not open it — it required a login"},
 	}
-	seedConversation(t, db, "conv-old", "parent", "telegram", tailMsgs, nil)
-	seedConversation(t, db, "conv-old-discord", "parent", "discord", [][2]string{
+	seedConversation(t, db, "conv-old", "parent", "telegram", "", tailMsgs, nil)
+	seedConversation(t, db, "conv-old-discord", "parent", "discord", "", [][2]string{
 		{"user", "discord secret question"}, {"assistant", "discord answer"},
 	}, nil)
-	seedConversation(t, db, "conv-old-bob", "bob", "telegram", [][2]string{
+	seedConversation(t, db, "conv-old-bob", "bob", "telegram", "", [][2]string{
 		{"user", "bob question"}, {"assistant", "bob answer"},
 	}, nil)
-	seedConversation(t, db, "conv-stale", "parent", "telegram", [][2]string{
+	seedConversation(t, db, "conv-stale", "parent", "telegram", "", [][2]string{
 		{"user", "stale question"}, {"assistant", "stale answer"},
 	}, &old)
 	// Group conversation on telegram: channel_key anchors the group channel
 	// so DM-scoped queries can never pick it up (cross-channel bleed guard).
-	seedConversation(t, db, "conv-old-group", "carol", "telegram", [][2]string{
+	seedConversation(t, db, "conv-old-group", "carol", "telegram", "grp-1", [][2]string{
 		{"user", "group secret question"}, {"assistant", "group secret answer"},
 	}, nil)
-	if _, err := db.SQL().Exec(`UPDATE conversations SET channel_key = ? WHERE id = ?`, "grp-1", "conv-old-group"); err != nil {
-		t.Fatal(err)
-	}
 
 	tests := []struct {
 		name        string
@@ -178,7 +175,7 @@ func TestPreviousConversationTail(t *testing.T) {
 					t.Fatal(err)
 				}
 				t.Cleanup(func() { _ = fdb.Close() })
-				seedConversation(t, fdb, "conv-stale-only", "parent", "telegram", [][2]string{
+				seedConversation(t, fdb, "conv-stale-only", "parent", "telegram", "", [][2]string{
 					{"user", "stale question"}, {"assistant", "stale answer"},
 				}, &old)
 				got, err = fdb.PreviousConversationTail(ctx, "parent", "telegram", "", "conv-new", now.Add(-24*time.Hour), 8)
@@ -201,6 +198,118 @@ func TestPreviousConversationTail(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestPreviousConversationTailSkipsBlockedTurns ensures the carry-over tail
+// excludes messages recorded under non-allow policy actions: block/pending/
+// request_approval/error turns (including the policy Reason text and the
+// refusal reply) must never re-enter a later conversation as background
+// context after an idle rollover — the policy gate's decision stays in
+// force across the rollover.
+func TestPreviousConversationTailSkipsBlockedTurns(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "blocked.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	// An allowed exchange followed by withheld-topic exchanges, saved by
+	// the router exactly as production does for each decision kind.
+	pairs := []struct{ role, content, action string }{
+		{"user", "what links did you find last night", "allow"},
+		{"assistant", "I found three links about the science fair", "allow"},
+		{"user", "tell me about the forbidden topic", "block"},
+		{"assistant", "I can't help with that.", "block"},
+		{"user", "and the pending one", "pending"},
+		{"assistant", "Waiting for approval.", "pending"},
+		{"user", "please approve this", "request_approval"},
+		{"assistant", "Sent to a parent for approval.", "request_approval"},
+	}
+	for _, p := range pairs {
+		if err := db.SaveMessage("conv-old", "parent", p.role, p.content, "", p.action, "telegram"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got, err := db.PreviousConversationTail(context.Background(), "parent", "telegram", "", "conv-new",
+		time.Now().Add(-24*time.Hour), 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("got %d messages, want only the 2 allow-action ones", len(got))
+	}
+	for _, m := range got {
+		if strings.Contains(m.Content, "forbidden") || strings.Contains(m.Content, "Waiting for approval") ||
+			strings.Contains(m.Content, "Sent to a parent") {
+			t.Errorf("non-allow turn carried over: %q", m.Content)
+		}
+	}
+	if got[0].Content != "what links did you find last night" {
+		t.Errorf("chronological order broken: %q", got[0].Content)
+	}
+}
+
+// TestPreviousConversationTailMixedChannelConversation pins per-MESSAGE
+// channel isolation: a conversation_id is per-user, so one live conversation
+// can legitimately span DM and group messages within one idle window. The
+// carry-over query must match each message's own channel_key — never the
+// conversation-row anchor — so a group lookup can never see DM content and a
+// DM lookup can never see group content, regardless of how the conversation
+// row was anchored or which call sites supplied the key.
+func TestPreviousConversationTailMixedChannelConversation(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "mixed.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	// One conversation_id, mixed channels: the conversation row is anchored
+	// with '' (the first message is a DM), then group messages follow.
+	dmMsgs := [][2]string{
+		{"user", "dm secret question"}, {"assistant", "dm secret answer"},
+	}
+	grpMsgs := [][2]string{
+		{"user", "group secret question"}, {"assistant", "group secret answer"},
+	}
+	for _, m := range dmMsgs {
+		if err := db.SaveMessage("conv-old", "parent", m[0], m[1], "", "allow", "telegram"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, m := range grpMsgs {
+		if err := db.SaveMessage("conv-old", "parent", m[0], m[1], "", "allow", "telegram", "grp-1"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got, err := db.PreviousConversationTail(context.Background(), "parent", "telegram", "grp-1", "conv-new",
+		time.Now().Add(-24*time.Hour), 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("group lookup got %d messages, want 2", len(got))
+	}
+	for _, m := range got {
+		if strings.Contains(m.Content, "dm secret") {
+			t.Errorf("group carry-over saw DM content: %q", m.Content)
+		}
+	}
+
+	got, err = db.PreviousConversationTail(context.Background(), "parent", "telegram", "", "conv-new",
+		time.Now().Add(-24*time.Hour), 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("DM lookup got %d messages, want 2", len(got))
+	}
+	for _, m := range got {
+		if strings.Contains(m.Content, "group secret") {
+			t.Errorf("DM carry-over saw group content: %q", m.Content)
+		}
 	}
 }
 
@@ -265,7 +374,7 @@ func TestChatSeedsRolloverConversation(t *testing.T) {
 	a.llmClient = llm.NewClient(srv.URL, "test", "")
 
 	db := a.db
-	seedConversation(t, db, "conv-old", "parent", "telegram", [][2]string{
+	seedConversation(t, db, "conv-old", "parent", "telegram", "", [][2]string{
 		{"user", "what links did you find last night"},
 		{"assistant", "I found three links about the science fair"},
 	}, nil)
@@ -305,13 +414,10 @@ func TestChatSeedsRolloverConversation(t *testing.T) {
 	// own temp DB, so seed through the agent's own handle.
 	g := carryoverTestAgent(t, gateway.MsgContext{Gateway: "telegram", ConvID: "conv-new-g", GroupID: "grp-1"})
 	g.llmClient = llm.NewClient(srv.URL, "test", "")
-	seedConversation(t, g.db, "conv-old-g", "parent", "telegram", [][2]string{
+	seedConversation(t, g.db, "conv-old-g", "parent", "telegram", "grp-1", [][2]string{
 		{"user", "group-only secret question"},
 		{"assistant", "group-only secret answer about the family budget"},
 	}, nil)
-	if _, err := g.db.SQL().Exec(`UPDATE conversations SET channel_key = ? WHERE id = ?`, "grp-1", "conv-old-g"); err != nil {
-		t.Fatal(err)
-	}
 	gotBodies = nil
 	if _, err := g.Chat(context.Background(), "summarize what we discussed", nil); err != nil {
 		t.Fatal(err)
@@ -323,13 +429,10 @@ func TestChatSeedsRolloverConversation(t *testing.T) {
 	gotBodies = nil
 	dm := carryoverTestAgent(t, gateway.MsgContext{Gateway: "telegram", ConvID: "conv-new-dm2"})
 	dm.llmClient = llm.NewClient(srv.URL, "test", "")
-	seedConversation(t, dm.db, "conv-old-g-dm", "parent", "telegram", [][2]string{
+	seedConversation(t, dm.db, "conv-old-g-dm", "parent", "telegram", "grp-1", [][2]string{
 		{"user", "group-only secret question"},
 		{"assistant", "group-only secret answer about the family budget"},
 	}, nil)
-	if _, err := dm.db.SQL().Exec(`UPDATE conversations SET channel_key = ? WHERE id = ?`, "grp-1", "conv-old-g-dm"); err != nil {
-		t.Fatal(err)
-	}
 	if _, err := dm.Chat(context.Background(), "hello", nil); err != nil {
 		t.Fatal(err)
 	}
@@ -391,7 +494,7 @@ func TestPreviousConversationTailWindowIsUTCNormalized(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = db.Close() })
 
-	seedConversation(t, db, "conv-old", "parent", "telegram", [][2]string{
+	seedConversation(t, db, "conv-old", "parent", "telegram", "", [][2]string{
 		{"user", "question 23h ago"}, {"assistant", "answer 23h ago"},
 	}, ptrTime(time.Now().UTC().Add(-23*time.Hour)))
 
@@ -479,11 +582,11 @@ func TestChatNoCarryoverWhenConversationHasHistory(t *testing.T) {
 	a := carryoverTestAgent(t, gateway.MsgContext{Gateway: "telegram", ConvID: "conv-live"})
 	a.llmClient = llm.NewClient(srv.URL, "test", "")
 
-	seedConversation(t, a.db, "conv-old", "parent", "telegram", [][2]string{
+	seedConversation(t, a.db, "conv-old", "parent", "telegram", "", [][2]string{
 		{"user", "old topic"}, {"assistant", "old answer"},
 	}, nil)
 	// Establish conversation history in the CURRENT conversation first.
-	seedConversation(t, a.db, "conv-live", "parent", "telegram", [][2]string{
+	seedConversation(t, a.db, "conv-live", "parent", "telegram", "", [][2]string{
 		{"user", "first message here"}, {"assistant", "reply here"},
 	}, nil)
 

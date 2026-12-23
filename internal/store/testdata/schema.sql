@@ -178,6 +178,7 @@ CREATE TABLE messages (
 		category        TEXT,
 		policy_action   TEXT,           -- allow | block | request_approval | pending
 		gateway         TEXT NOT NULL DEFAULT 'unknown',  -- telegram | discord | whatsapp | web
+		channel_key     TEXT NOT NULL DEFAULT '',  -- platform group/channel ID; '' for DMs
 		created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 	);
 
