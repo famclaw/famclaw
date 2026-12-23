@@ -1,8 +1,10 @@
 package agentcore
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log"
 	"strings"
 	"testing"
 
@@ -63,9 +65,14 @@ func TestTurnReadOnlyLookupBothForms(t *testing.T) {
 // runReadOnlyFailureLoop drives one tool-loop iteration in which a single
 // builtin tool call fails, using the given name form for the incoming call
 // (registry always holds the namespaced form). It returns the per-call
-// display recorded on the ToolResult and the final turn output.
-func runReadOnlyFailureLoop(t *testing.T, callName string) (string, string) {
+// display recorded on the ToolResult, the final turn output, and the
+// captured log output (where the read-only diagnostic now lives).
+func runReadOnlyFailureLoop(t *testing.T, callName string) (string, string, string) {
 	t.Helper()
+	var logs bytes.Buffer
+	oldLog := log.Writer()
+	log.SetOutput(&logs)
+	defer log.SetOutput(oldLog)
 	deps := ToolLoopDeps{
 		MaxIterations: 1,
 		BuiltinHandler: func(ctx context.Context, name string, args map[string]any) (string, error) {
@@ -91,7 +98,7 @@ func runReadOnlyFailureLoop(t *testing.T, callName string) (string, string) {
 	if len(turn.ToolCalls) == 0 {
 		t.Fatalf("no ToolResult recorded; call %q did not execute", callName)
 	}
-	return turn.ToolCalls[0].Output, turn.Output
+	return turn.ToolCalls[0].Output, turn.Output, logs.String()
 }
 
 // bareNameMockChatter returns canned responses and never emits tool calls.
@@ -154,15 +161,18 @@ func TestStageToolLoop_ReadOnlyBareNameEndToEnd(t *testing.T) {
 		{"namespaced registry form", "builtin__web_search"},
 	} {
 		t.Run(form.name, func(t *testing.T) {
-			display, output := runReadOnlyFailureLoop(t, form.callName)
+			display, output, logs := runReadOnlyFailureLoop(t, form.callName)
 			if display != perCallReadOnly {
 				t.Errorf("per-call display for %q = %q, want %q", form.callName, display, perCallReadOnly)
 			}
 			if strings.Contains(output, "changes may") {
 				t.Errorf("final output uses the mutation warning for read-only tool %q: %q", form.callName, output)
 			}
-			if !strings.Contains(output, readOnlyNote) {
-				t.Errorf("final output does not contain %q: %q", readOnlyNote, output)
+			if strings.Contains(output, readOnlyNote) {
+				t.Errorf("read-only jargon leaked to user output for %q: %q", form.callName, output)
+			}
+			if !strings.Contains(logs, readOnlyNote) {
+				t.Errorf("internal notes for %q do not contain %q: %q", form.callName, readOnlyNote, logs)
 			}
 		})
 	}

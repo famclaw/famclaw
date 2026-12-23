@@ -1,8 +1,10 @@
 package agentcore
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log"
 	"strings"
 	"testing"
 
@@ -208,6 +210,13 @@ func TestToolLoopBreaker(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			// The detailed break summary is a diagnostic: it is logged, not
+			// shown. Capture logs so wantOutputHas can assert on either the
+			// user output or the audit log.
+			var logs bytes.Buffer
+			oldLog := log.Writer()
+			log.SetOutput(&logs)
+			defer log.SetOutput(oldLog)
 			chatter := &dedupChatter{responses: tc.responses}
 			var handlerCalls int
 			deps := ToolLoopDeps{
@@ -255,14 +264,17 @@ func TestToolLoopBreaker(t *testing.T) {
 				}
 			}
 			for _, want := range tc.wantOutputHas {
-				if !strings.Contains(turn.Output, want) {
-					t.Errorf("output missing %q; output = %q", want, turn.Output)
+				if !strings.Contains(turn.Output, want) && !strings.Contains(logs.String(), want) {
+					t.Errorf("output/log missing %q; output = %q logs = %q", want, turn.Output, logs.String())
 				}
 			}
 			for _, absent := range tc.wantOutputNot {
 				if strings.Contains(turn.Output, absent) {
 					t.Errorf("output must not contain %q; output = %q", absent, turn.Output)
 				}
+			}
+			if strings.Contains(turn.Output, "Stopped calling") {
+				t.Errorf("break summary jargon leaked to user output: %q", turn.Output)
 			}
 			var fails int
 			var skipErrs []error

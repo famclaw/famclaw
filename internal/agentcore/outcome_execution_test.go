@@ -214,7 +214,7 @@ func TestOutcomeCapPendingCalls(t *testing.T) {
 			if execs != 1 {
 				t.Fatalf("got %d executions; want 1", execs)
 			}
-			if tc.cap && (!strings.Contains(strings.ToLower(turn.Output), "not run") || !strings.Contains(strings.ToLower(turn.Output), "limit")) {
+			if tc.cap && !strings.Contains(strings.ToLower(turn.Output), "wasn't able to finish") {
 				t.Error("cap response failed to disclose unexecuted request")
 			}
 			if tc.cap && !strings.Contains(strings.ToLower(turn.Output), "everything is complete.") {
@@ -354,14 +354,18 @@ func TestReadOnlyOutcomeDoesNotAssertUnverifiedEffects(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := strings.ToLower(outcomeWarning(tc.calls, registry))
+			user, internal := classifyOutcomeNotes(tc.calls, buildReadOnlyIndex(registry))
+			got := strings.ToLower(user + " " + internal)
 			for _, want := range tc.want {
 				if !strings.Contains(got, want) {
-					t.Errorf("warning %q lacks %q", got, want)
+					t.Errorf("notes %q lack %q", got, want)
 				}
 			}
-			if strings.Contains(got, "no changes") {
-				t.Errorf("warning asserts unverified absence of changes: %q", got)
+			if strings.Contains(strings.ToLower(user), "no changes") {
+				t.Errorf("user warning asserts unverified absence of changes: %q", user)
+			}
+			if strings.Contains(strings.ToLower(user), "marked read-only") {
+				t.Errorf("read-only jargon leaked to user warning: %q", user)
 			}
 		})
 	}
@@ -381,23 +385,29 @@ func TestOutcomeWarning_BothFailureCategories(t *testing.T) {
 		{ToolName: "builtin__web_search", Disposition: DispositionAttempted, Outcome: OutcomeFailure},
 		{ToolName: "builtin__file_write", Disposition: DispositionAttempted, Outcome: OutcomeFailure},
 	}
-	s := strings.ToLower(outcomeWarning(calls, registry))
-	const mutNote = "some changes may still have occurred"
-	const roNote = "marked read-only"
-	if iMut, iRO := strings.Index(s, mutNote), strings.Index(s, roNote); iMut < 0 || iRO < 0 {
-		t.Fatalf("warning must contain both the mutation note (%q) and the read-only note (%q), got: %q", mutNote, roNote, s)
+	// The mutation note reaches the user; the read-only diagnostic is logged
+	// internally but must never appear in the user-facing warning.
+	user := strings.ToLower(outcomeWarning(calls, registry))
+	if !strings.Contains(user, "some changes may still have occurred") {
+		t.Errorf("user warning must contain the mutation note, got: %q", user)
 	}
-	if iMut, iRO := strings.Index(s, mutNote), strings.Index(s, roNote); iMut > iRO {
-		t.Errorf("mutation note must come before the read-only note, got: %q", s)
+	if strings.Contains(user, "marked read-only") {
+		t.Errorf("read-only jargon leaked to user warning: %q", user)
+	}
+	internal := strings.ToLower(outcomeInternalNotes(calls, buildReadOnlyIndex(registry)))
+	if !strings.Contains(internal, "marked read-only") {
+		t.Errorf("internal notes must retain the read-only diagnostic, got: %q", internal)
 	}
 	// Same assertion with a co-occurring success in the turn: both notes are
 	// re-worded for the success case, so check the success-qualified forms.
 	calls = append([]ToolResult{{ToolName: "builtin__web_fetch", Disposition: DispositionAttempted, Outcome: OutcomeSuccess}}, calls...)
-	s = strings.ToLower(outcomeWarning(calls, registry))
-	const mutNoteSuccess = "reported a failure; some changes may have occurred"
-	const roNoteSuccess = "(marked read-only) reported a failure"
-	if iMut, iRO := strings.Index(s, mutNoteSuccess), strings.Index(s, roNoteSuccess); iMut < 0 || iRO < 0 {
-		t.Errorf("with a success present the warning must still contain both notes, got: %q", s)
+	user = strings.ToLower(outcomeWarning(calls, registry))
+	if !strings.Contains(user, "reported a failure; some changes may have occurred") {
+		t.Errorf("with a success present the user warning must still contain the mutation note, got: %q", user)
+	}
+	internal = strings.ToLower(outcomeInternalNotes(calls, buildReadOnlyIndex(registry)))
+	if !strings.Contains(internal, "(marked read-only) reported a failure") {
+		t.Errorf("with a success present the internal notes must retain the read-only diagnostic, got: %q", internal)
 	}
 }
 
@@ -491,15 +501,22 @@ func TestOutcomeWarningStates(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := strings.ToLower(outcomeWarning(tc.calls, tc.tools))
+			// Both renderings are checked together (the read-only diagnostic
+			// is internal, the mutation warning is user-facing); the user
+			// warning must never carry read-only jargon.
+			user := strings.ToLower(outcomeWarning(tc.calls, tc.tools))
+			s := strings.ToLower(user + " " + outcomeInternalNotes(tc.calls, buildReadOnlyIndex(tc.tools)))
+			if strings.Contains(user, "marked read-only") || strings.Contains(user, "was not run") && !strings.Contains(user, "denied") && !strings.Contains(user, "pending") {
+				t.Errorf("state-machine jargon leaked to user warning: %q", user)
+			}
 			for _, w := range tc.want {
 				if !strings.Contains(s, w) {
-					t.Errorf("warning lacks %q", w)
+					t.Errorf("notes lack %q", w)
 				}
 			}
 			for _, w := range tc.absent {
 				if strings.Contains(s, w) {
-					t.Errorf("warning incorrectly contains %q", w)
+					t.Errorf("notes incorrectly contain %q", w)
 				}
 			}
 		})
@@ -617,7 +634,9 @@ func TestOutcomeWarningNamesSpecificTools(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := outcomeWarning(tc.calls, tc.tools)
+			// Read-only diagnostics are internal; check both renderings so the
+			// tool-naming invariant is verified regardless of audience.
+			s := outcomeWarning(tc.calls, tc.tools) + " " + outcomeInternalNotes(tc.calls, buildReadOnlyIndex(tc.tools))
 			for _, p := range tc.present {
 				if !strings.Contains(s, p) {
 					t.Errorf("warning missing %q: %q", p, s)

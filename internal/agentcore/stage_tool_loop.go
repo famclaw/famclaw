@@ -927,7 +927,14 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 
 		// Summarize attempted outcomes separately from policy and skipped
 		// dispositions, including turns that exhaust the iteration budget.
-		warning := outcomeWarningWithIndex(turn.ToolCalls, readOnlyCache.get(turn.Tools))
+		// The user-facing warning is plain English and covers only outcomes
+		// the user must know about; the detailed state-machine diagnostics
+		// are logged for audit instead of being dumped on the chat reply.
+		readOnlyIdx := readOnlyCache.get(turn.Tools)
+		warning, internalNotes := classifyOutcomeNotes(turn.ToolCalls, readOnlyIdx)
+		if internalNotes != "" {
+			log.Printf("[agentcore][%s] tool_outcome_internal: %s", turn.User.Name, internalNotes)
+		}
 		// The model's result-bearing answer, captured before any runtime note
 		// is prepended. The outbound provenance gate inspects only this, so the
 		// gate is independent of the per-tool outcome warnings above it.
@@ -935,36 +942,35 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 		if breaker.brokeOut {
 			// The turn ended because the breaker stopped a failing tool-call
 			// loop, not because the iteration budget ran out: disclose the
-			// break honestly and suppress the misleading iteration-limit note.
+			// break honestly in plain English (the detailed breakSummary is
+			// logged by the breaker) and suppress the misleading
+			// iteration-limit note.
+			log.Printf("[agentcore][%s] tool_loop_break: %s", breaker.userName, breaker.breakSummary)
 			pendingCalls = nil
 			if turn.Output == "" {
-				turn.Output = breaker.breakSummary
+				turn.Output = userBreakNote
 			} else {
-				turn.Output = breaker.breakSummary + "\n\n" + turn.Output
+				turn.Output = userBreakNote + "\n\n" + turn.Output
 			}
 		}
 		if len(pendingCalls) > 0 {
 			// The model's last text is an intermediate report, not a completed
 			// answer: it still requests calls the budget prevented us from
-			// executing. Lead with the disclosure notes and preserve the
-			// intermediate text rather than replacing it.
+			// executing. The detailed cap diagnostic is logged, not shown;
+			// the user keeps the intermediate text plus the plain-English
+			// warning for any mutating-tool outcomes.
 			var capNames []string
 			for _, pc := range pendingCalls {
 				capNames = append(capNames, pc.Function.Name)
 			}
-			var capNote string
-			if len(capNames) == 1 {
-				capNote = fmt.Sprintf("Tool iteration limit reached; %s was not run.", formatToolNames(capNames))
-			} else {
-				capNote = fmt.Sprintf("Tool iteration limit reached; %d requested calls were not run: %s.", len(capNames), formatToolNames(capNames))
-			}
+			log.Printf("[agentcore][%s] tool_iteration_cap: %s not run", turn.User.Name, formatToolNames(capNames))
 			if warning != "" {
-				capNote = warning + " " + capNote
+				warning += " "
 			}
 			if turn.Output != "" {
-				turn.Output = capNote + "\n\n" + turn.Output
+				turn.Output = warning + userCapNote + "\n\n" + turn.Output
 			} else {
-				turn.Output = capNote
+				turn.Output = warning + userCapNote
 			}
 		} else {
 			// The model stopped (no further tool calls requested).
@@ -997,6 +1003,14 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 		return nil
 	}
 }
+
+// Natural plain-English fallbacks shown to the user when the turn ends
+// without a model-authored answer. Detailed state-machine diagnostics go to
+// the logs instead (see classifyOutcomeNotes and tool_loop_breaker.go).
+const (
+	userBreakNote = "I ran into repeated errors and couldn't finish that."
+	userCapNote   = "I wasn't able to finish that this time."
+)
 
 type readOnlyIndexEntry struct {
 	name     string
@@ -1061,15 +1075,22 @@ func turnReadOnlyLookup(set map[string]bool, name string) bool {
 	return set[name]
 }
 
-// outcomeWarning makes no claim that a failed or uncertain call had no effects,
-// and never treats an unexecuted policy or duplicate disposition as execution.
-// ReadOnly identifies a declaration, not proof of the effects of a call.
+// classifyOutcomeNotes splits a turn's tool outcomes into two renderings:
+//
+//   - userNote: the plain-English disclosure prepended to the chat reply.
+//     It only covers outcomes the user must know about — mutating-tool
+//     failures or uncertain outcomes (which may have partially taken
+//     effect), denials, and pending approvals. Read-only and skipped
+//     dispositions are internal diagnostics, never user-facing jargon.
+//   - internalNote: the detailed state-machine prose (read-only effects,
+//     skips) that is logged and audited, and fed back to the model through
+//     the loop's tool-role messages — but never shown to the end user.
+//
+// Neither rendering claims that a failed or uncertain call had no effects,
+// and neither treats an unexecuted policy or duplicate disposition as
+// execution. ReadOnly identifies a declaration, not proof of effects.
 // Tools absent from the registry remain potentially mutating.
-func outcomeWarning(calls []ToolResult, registry []Tool) string {
-	return outcomeWarningWithIndex(calls, buildReadOnlyIndex(registry))
-}
-
-func outcomeWarningWithIndex(calls []ToolResult, readOnly map[string]bool) string {
+func classifyOutcomeNotes(calls []ToolResult, readOnly map[string]bool) (userNote, internalNote string) {
 	isReadOnly := func(name string) bool {
 		return turnReadOnlyLookup(readOnly, name)
 	}
@@ -1105,41 +1126,61 @@ func outcomeWarningWithIndex(calls []ToolResult, readOnly map[string]bool) strin
 			skipped = true
 		}
 	}
-	var notes []string
-	// Every applicable attempted-category note is emitted, not just the
-	// first: a turn can contain both a mutating-tool failure and a
-	// read-only failure (likewise both uncertain outcomes), and silently
-	// dropping a category would hide it from the warning. Mutation notes
-	// come first — they are the more important ones.
+
+	// Mutation notes come first — they are the safety-relevant ones: a
+	// mutating action may have partially succeeded, so the user is warned
+	// in plain English. Every applicable category is emitted, not just the
+	// first, so no category is silently dropped.
+	var userNotes, internalNotes []string
 	if len(mutationFailures) > 0 && success {
-		notes = append(notes, fmt.Sprintf("Some tool calls succeeded, but %s reported a failure; some changes may have occurred. Verify before trying again.", formatToolNames(mutationFailures)))
+		userNotes = append(userNotes, fmt.Sprintf("Some tool calls succeeded, but %s reported a failure; some changes may have occurred. Verify before trying again.", formatToolNames(mutationFailures)))
 	} else if len(mutationFailures) > 0 {
-		notes = append(notes, fmt.Sprintf("%s reported a failure; some changes may still have occurred. Verify before trying again.", formatToolNames(mutationFailures)))
-	}
-	if len(readOnlyFailures) > 0 && success {
-		notes = append(notes, fmt.Sprintf("Some tool calls succeeded. %s (marked read-only) reported a failure; its effects are not verified.", formatToolNames(readOnlyFailures)))
-	} else if len(readOnlyFailures) > 0 {
-		notes = append(notes, fmt.Sprintf("%s (marked read-only) reported a failure; its effects are not verified.", formatToolNames(readOnlyFailures)))
+		userNotes = append(userNotes, fmt.Sprintf("%s reported a failure; some changes may still have occurred. Verify before trying again.", formatToolNames(mutationFailures)))
 	}
 	if success && (len(mutationUnknowns) > 0 || len(readOnlyUnknowns) > 0) && len(mutationFailures) == 0 && len(readOnlyFailures) == 0 {
-		notes = append(notes, "Some tool calls succeeded.")
+		userNotes = append(userNotes, "Some tool calls succeeded.")
 	}
 	if len(mutationUnknowns) > 0 {
-		notes = append(notes, fmt.Sprintf("%s outcome is uncertain; some changes may have occurred. Verify before trying again.", formatToolNames(mutationUnknowns)))
-	}
-	if len(readOnlyUnknowns) > 0 {
-		notes = append(notes, fmt.Sprintf("%s (marked read-only) outcome is uncertain; its effects are not verified.", formatToolNames(readOnlyUnknowns)))
+		userNotes = append(userNotes, fmt.Sprintf("%s outcome is uncertain; some changes may have occurred. Verify before trying again.", formatToolNames(mutationUnknowns)))
 	}
 	if denied {
-		notes = append(notes, "A tool call was denied and was not run.")
+		userNotes = append(userNotes, "A tool call was denied and was not run.")
 	}
 	if pending {
-		notes = append(notes, "A tool call is pending approval and was not run.")
+		userNotes = append(userNotes, "A tool call is pending approval and was not run.")
 	}
 	if skipped {
-		notes = append(notes, "A tool call was skipped and was not run.")
+		// The user must still learn the request was not fulfilled; only the
+		// state-machine prose stays internal.
+		userNotes = append(userNotes, "Some requested actions couldn't be run.")
 	}
-	return strings.Join(notes, " ")
+
+	if len(readOnlyFailures) > 0 && success {
+		internalNotes = append(internalNotes, fmt.Sprintf("Some tool calls succeeded. %s (marked read-only) reported a failure; its effects are not verified.", formatToolNames(readOnlyFailures)))
+	} else if len(readOnlyFailures) > 0 {
+		internalNotes = append(internalNotes, fmt.Sprintf("%s (marked read-only) reported a failure; its effects are not verified.", formatToolNames(readOnlyFailures)))
+	}
+	if len(readOnlyUnknowns) > 0 {
+		internalNotes = append(internalNotes, fmt.Sprintf("%s (marked read-only) outcome is uncertain; its effects are not verified.", formatToolNames(readOnlyUnknowns)))
+	}
+	if skipped {
+		internalNotes = append(internalNotes, "A tool call was skipped and was not run.")
+	}
+	return strings.Join(userNotes, " "), strings.Join(internalNotes, " ")
+}
+
+// outcomeWarning renders the user-facing plain-English disclosure for a
+// turn's tool outcomes (see classifyOutcomeNotes).
+func outcomeWarning(calls []ToolResult, registry []Tool) string {
+	user, _ := classifyOutcomeNotes(calls, buildReadOnlyIndex(registry))
+	return user
+}
+
+// outcomeInternalNotes renders the detailed diagnostic prose for a turn's
+// tool outcomes. It is logged and audited, never shown to the end user.
+func outcomeInternalNotes(calls []ToolResult, readOnly map[string]bool) string {
+	_, internal := classifyOutcomeNotes(calls, readOnly)
+	return internal
 }
 
 // formatToolNames renders a list of tool names as a quoted, human-readable

@@ -142,9 +142,10 @@ func HasReceipt(ctx context.Context, store Store, userName, convID, toolName str
 // the unverified result described BELOW the note. It is applied when the turn
 // requested at least one tool interaction but no call returned evidence —
 // a success whose evidence was empty counts as none — so a result-bearing
-// claim cannot pass unflagged. The wording describes the evidence condition
-// the ledger actually checks, never a claim about call success itself.
-const UnverifiedResultNote = "No tool call this turn returned a verifiable result, so any result described below was not actually obtained and is unverified."
+// claim cannot pass unflagged. The wording is plain, natural English for the
+// end user; the detailed machine-readable diagnostics are logged and fed back
+// to the model inside the tool loop instead of being shown verbatim.
+const UnverifiedResultNote = "I couldn't verify that result, so I can't confirm those details."
 
 // ClaimLedger tracks, within a single turn, which tool interactions actually
 // completed with a real tool_ok receipt AND returned evidence to the model.
