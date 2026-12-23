@@ -112,8 +112,10 @@ http://<your-pi-ip>:8080
 ```
 
 > mDNS (`famclaw.local`) was removed in v0.5.x because it didn't resolve
-> reliably on Windows or many home routers. Use the device's IP address
-> from your router's DHCP leases page or `ip addr` on the Pi.
+> reliably on Windows or many home routers (#110). The boot banner now
+> prints ready-to-open URLs with the device's detected LAN IP
+> (`📱 http://<ip>:8080`), so no manual IP lookup is needed; if detection
+> finds nothing, use your router's DHCP leases page or `ip addr` on the Pi.
 
 ### Mac / Linux (macOS: developer terminal only)
 Download the binary for your platform from the [latest release](https://github.com/famclaw/famclaw/releases/latest):
