@@ -271,6 +271,55 @@ func TestChatSeedsRolloverConversation(t *testing.T) {
 	}
 }
 
+// TestCarryoverBlockSurvivesCompression pins the intent that the
+// <earlier_conversation> block is NOT prunable: under a tight context budget
+// the large history messages are evicted while the carryover block and the
+// current user message survive verbatim (review finding on PR #543).
+func TestCarryoverBlockSurvivesCompression(t *testing.T) {
+	a := carryoverTestAgent(t, gateway.MsgContext{Gateway: "telegram", ConvID: "conv-new"})
+	a.cfg.LLM.MaxContextTokens = 400
+	a.cfg.LLM.MaxResponseTokens = 40
+
+	carryover := []*store.Message{
+		{Role: "user", Content: "what links did you find last night"},
+		{Role: "assistant", Content: "I found three links about the science fair"},
+	}
+	// Large OLD prunable history pair that must be evicted under the budget.
+	// Two filler pairs keep OLD outside the compression-protected last-3
+	// window, so its eviction also proves the prunable-index mapping still
+	// lines up with the right messages after the carryover block shifted
+	// positions.
+	history := []*store.Message{
+		{Role: "user", Content: strings.Repeat("OLD", 3000), PolicyAction: "allow"},
+		{Role: "assistant", Content: strings.Repeat("AUX", 3000), PolicyAction: "allow"},
+		{Role: "user", Content: "filler one", PolicyAction: "allow"},
+		{Role: "assistant", Content: "filler answer one", PolicyAction: "allow"},
+	}
+	msgs := a.buildMessages(context.Background(), history, carryover, "you didn't open any of the links")
+
+	sawCarryover, sawCurrent, sawOld := false, false, false
+	for _, m := range msgs {
+		if strings.Contains(m.Content, "science fair") {
+			sawCarryover = true
+		}
+		if m.Role == "user" && m.Content == "you didn't open any of the links" {
+			sawCurrent = true
+		}
+		if m.Content == strings.Repeat("OLD", 3000) {
+			sawOld = true
+		}
+	}
+	if !sawCarryover {
+		t.Error("carryover block was dropped by compression — it must be non-prunable")
+	}
+	if !sawCurrent {
+		t.Error("current user message was dropped by compression")
+	}
+	if sawOld {
+		t.Error("large prunable history message survived — budget should evict it")
+	}
+}
+
 // TestChatNoCarryoverWhenConversationHasHistory guards the rollover
 // trigger: an established conversation (more than the just-saved current
 // message) must not re-seed the previous tail.

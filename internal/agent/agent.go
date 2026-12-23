@@ -456,8 +456,14 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 	history, _ := a.db.GetConversationHistory(a.convID, 20)
 	var carryover []*store.Message
 	if len(history) <= 1 {
-		carryover, _ = a.db.PreviousConversationTail(ctx, a.user.Name, a.gatewayForSave(), a.convID,
+		// Soft-fail by design: a carry-over lookup failure must never break
+		// the turn; the conversation simply starts without seeded context.
+		var err error
+		carryover, err = a.db.PreviousConversationTail(ctx, a.user.Name, a.gatewayForSave(), a.convID,
 			a.now().Add(-carryoverWindow), carryoverTailMessages)
+		if err != nil {
+			log.Printf("[agent][%s] carry-over tail lookup: %v", a.user.Name, err)
+		}
 	}
 	messages := a.buildMessages(ctx, history, carryover, userMessage)
 
@@ -2746,7 +2752,9 @@ func (a *Agent) buildMessages(ctx context.Context, history, carryover []*store.M
 	// same channel is injected as clearly-labeled read-only context. It is
 	// NOT marked prunable, so context compression cannot drop it before the
 	// model ever sees it, and it never overrides the current user message.
+	carryoverIdx := -1
 	if block := renderCarryoverContext(carryover); block != "" {
+		carryoverIdx = len(msgs)
 		msgs = append(msgs, llm.Message{Role: "system", Content: block})
 	}
 
@@ -2818,7 +2826,13 @@ func (a *Agent) buildMessages(ctx context.Context, history, carryover []*store.M
 		if budget <= 0 {
 			budget = a.cfg.LLM.MaxContextTokens
 		}
-		idx := compress.CompressIndices(agentcore.LLMToCompress(msgs, prunableIdx), compress.Options{ContextWindow: budget})
+		cms := agentcore.LLMToCompress(msgs, prunableIdx)
+		if carryoverIdx >= 0 && carryoverIdx < len(cms) {
+			// Pin the carry-over block so even Pass-2 eviction cannot drop
+			// it: it is small, bounded, and the whole point of the seed.
+			cms[carryoverIdx].Pinned = true
+		}
+		idx := compress.CompressIndices(cms, compress.Options{ContextWindow: budget})
 		msgs = agentcore.CompressToLLM(msgs, idx)
 	}
 
