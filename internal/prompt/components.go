@@ -279,8 +279,11 @@ func gatewayComponent(c BuildContext) (string, bool) {
 
 // outputComponent — always-on length/tone guidance.
 func outputComponent(_ BuildContext) (string, bool) {
-	return "Keep replies concise unless the user asks for detail. " +
-		"Match the user's energy — short questions get short answers.", true
+	return "Converse, don't report: default to 2-6 lines of short, direct prose; " +
+		"use headings or structured sections only when the user asks for a " +
+		"breakdown, comparison, or report. Match the user's energy. No " +
+		"unprompted tool-offer sign-offs (e.g. \"Want me to add this to " +
+		"Trello?\") unless they're managing tasks, and no TL;DR repeats at the end.", true
 }
 
 // memoryComponent renders the always-injected family-state safety block,

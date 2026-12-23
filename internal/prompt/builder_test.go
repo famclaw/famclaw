@@ -464,8 +464,9 @@ func TestBuild_ChildTokenBudget_MCPOnly(t *testing.T) {
 		MCPTools:    []string{"add_event", "list_events"},
 	})
 	tokens := approxTokens(out)
-	if tokens > 1000 {
-		t.Fatalf("child prompt with MCP-only tools over budget: %d tokens (limit 1000)\n---\n%s", tokens, out)
+	// Budget raised from 1000 to 1060 for the anti-essay style guidance (#536).
+	if tokens > 1060 {
+		t.Fatalf("child prompt with MCP-only tools over budget: %d tokens (limit 1060)\n---\n%s", tokens, out)
 	}
 	t.Logf("child prompt (mcp-only): %d tokens, %d chars", tokens, len(out))
 }
@@ -715,9 +716,10 @@ func TestBuild_TokenBudget_WithBuiltinTools(t *testing.T) {
 	tokens := approxTokens(out)
 	// The DEP-145 closed-world capability statement is injected on every
 	// turn that offers tools, so the with-tools prompt sits a little above
-	// the toolless 900-token budget. Keep the headroom bounded.
-	if tokens > 1000 {
-		t.Fatalf("parent prompt with builtin tools over budget: %d tokens (limit 1000)\n---\n%s", tokens, out)
+	// the toolless 900-token budget. Budget raised from 1000 to 1060 for
+	// the anti-essay style guidance (#536). Keep the headroom bounded.
+	if tokens > 1060 {
+		t.Fatalf("parent prompt with builtin tools over budget: %d tokens (limit 1060)\n---\n%s", tokens, out)
 	}
 	t.Logf("parent prompt with builtin tools: %d tokens, %d chars", tokens, len(out))
 }
