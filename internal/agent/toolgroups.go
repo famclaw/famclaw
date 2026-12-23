@@ -146,33 +146,48 @@ func renderToolCatalog(deferred []agentcore.Tool) string {
 	return b.String()
 }
 
-// roleAllowedDeferredTools returns the deferred tools this agent's user
-// may access: builtin tools carrying a Group plus every pool tool (each
-// MCP server is one group), all after the role gate. Shared by the turn
-// partition (Chat) and the system-prompt catalog (buildMessages) so the
-// two can never drift.
-func (a *Agent) roleAllowedDeferredTools() []agentcore.Tool {
-	var deferred []agentcore.Tool
+// roleAllowedTools returns the FULL, role-allowed tool set for this
+// agent's user: builtin tools (as registered) plus every pool tool built
+// from its authoritative definition (each MCP server is one deferred
+// group). This is the single construction source — the turn partition
+// (Chat), the activation handler, and the prompt catalog all derive from
+// it, so no lossy second reconstruction can drift from the real
+// definitions.
+func (a *Agent) roleAllowedTools() []agentcore.Tool {
+	var tools []agentcore.Tool
 	for _, t := range a.builtinTools {
-		if t.Group != "" && t.AllowedForRole(a.user.Role) {
-			deferred = append(deferred, t)
+		if t.AllowedForRole(a.user.Role) {
+			tools = append(tools, t)
 		}
 	}
 	if a.pool != nil {
 		for _, info := range a.pool.ListToolInfos() {
-			if info.ServerName == "" {
-				continue
-			}
 			t := agentcore.Tool{
-				Name:       info.Name,
-				Group:      mcpGroupFor(info.ServerName),
-				Roles:      nil, // pool MCP tools carry no per-role restriction
-				ReadOnly:   info.ReadOnly,
-				ScanTarget: info.ScanTarget,
+				Name:        info.Name,
+				Description: info.Description,
+				InputSchema: info.InputSchema,
+				Source:      "mcp",
+				ServerName:  info.ServerName,
+				Group:       mcpGroupFor(info.ServerName),
+				Roles:       nil, // pool MCP tools carry no per-role restriction
+				ReadOnly:    info.ReadOnly,
+				ScanTarget:  info.ScanTarget,
 			}
 			if t.AllowedForRole(a.user.Role) {
-				deferred = append(deferred, t)
+				tools = append(tools, t)
 			}
+		}
+	}
+	return tools
+}
+
+// roleAllowedDeferredTools returns the subset of roleAllowedTools that
+// carries a Group — the tools activation can load on demand.
+func (a *Agent) roleAllowedDeferredTools() []agentcore.Tool {
+	var deferred []agentcore.Tool
+	for _, t := range a.roleAllowedTools() {
+		if t.Group != "" {
+			deferred = append(deferred, t)
 		}
 	}
 	return deferred

@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"path/filepath"
 	"strings"
@@ -12,8 +13,11 @@ import (
 	"github.com/famclaw/famclaw/internal/classifier"
 	"github.com/famclaw/famclaw/internal/config"
 	"github.com/famclaw/famclaw/internal/llm"
+	"github.com/famclaw/famclaw/internal/mcp"
 	"github.com/famclaw/famclaw/internal/policy"
 	"github.com/famclaw/famclaw/internal/store"
+	mcpgo "github.com/mark3labs/mcp-go/mcp"
+	mcpserver "github.com/mark3labs/mcp-go/server"
 )
 
 // defTool is a test tool constructor with an explicit group.
@@ -343,6 +347,56 @@ func TestChatProgressiveDisclosure(t *testing.T) {
 
 	if len(mock.prompts) == 0 || !strings.Contains(mock.prompts[0], "Deferred groups") {
 		t.Errorf("system prompt missing deferred-group catalog; prompt[0] len=%d", len(mock.prompts))
+	}
+}
+
+// TestActivatedMCPToolKeepsSchema is the regression for the PR #545
+// review finding: activation must append the FULL pool definition
+// (description + input schema), never a schema-stripped reconstruction —
+// otherwise the model gets no parameter information for the very tool it
+// just activated.
+func TestActivatedMCPToolKeepsSchema(t *testing.T) {
+	t.Parallel()
+	a := newDisclosureAgent(t, "parent", []agentcore.Tool{
+		{Name: "builtin__get_family_state", Description: "d", InputSchema: map[string]any{"type": "object"}, Source: "builtin"},
+	}, nil)
+	pool := mcp.NewPool("", false, false)
+	t.Cleanup(pool.StopAll)
+	server := mcpserver.NewMCPServer("records", "1")
+	server.AddTool(mcpgo.NewTool("record_lookup",
+		mcpgo.WithDescription("look up records"),
+		mcpgo.WithString("query", mcpgo.Required(), mcpgo.Description("search query")),
+	), func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+		return mcpgo.NewToolResultText("ok"), nil
+	})
+	if err := pool.RegisterInProcessServer("records", server); err != nil {
+		t.Fatal(err)
+	}
+	a.pool = pool
+
+	turn := &agentcore.Turn{User: a.user}
+	if _, err := a.handleActivateTools(turn, map[string]any{"groups": []any{"mcp:records"}}); err != nil {
+		t.Fatalf("handleActivateTools: %v", err)
+	}
+	var found bool
+	for _, tl := range turn.Tools {
+		if tl.Name != "record_lookup" {
+			continue
+		}
+		found = true
+		if tl.Description == "" {
+			t.Error("activated MCP tool has empty description")
+		}
+		raw, err := json.Marshal(tl.InputSchema)
+		if err != nil || !strings.Contains(string(raw), "query") {
+			t.Errorf("activated MCP tool input schema = %s (err=%v), want a schema carrying the 'query' parameter", raw, err)
+		}
+		if tl.Source != "mcp" || tl.ServerName != "records" {
+			t.Errorf("activated MCP tool source/server = %q/%q, want mcp/records", tl.Source, tl.ServerName)
+		}
+	}
+	if !found {
+		t.Fatal("record_lookup was not activated")
 	}
 }
 

@@ -487,37 +487,16 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 	// set instead of ~60 schemas. Role filtering happens BEFORE the split,
 	// so activation can never widen what a role may call; the per-call OPA
 	// tool_policy gate is unchanged.
+	// Single source of truth for role-allowed tools: roleAllowedDeferredTools
+	// (builtins + pool) also feeds the activation handler and the prompt
+	// catalog, so the turn partition and activation can never drift.
 	addTool := func(t agentcore.Tool) {
-		if !t.AllowedForRole(a.user.Role) {
-			return
-		}
 		if t.Group != "" {
 			return // deferred; loaded on demand via activate_tools
 		}
 		turn.Tools = append(turn.Tools, t)
 	}
-	// MCP tools — each server is one deferred group.
-	if a.pool != nil {
-		for _, info := range a.pool.ListToolInfos() {
-			t := agentcore.Tool{
-				Name:        info.Name,
-				Description: info.Description,
-				InputSchema: info.InputSchema,
-				Source:      "mcp",
-				ServerName:  info.ServerName,
-				ScanTarget:  info.ScanTarget,
-				Group:       mcpGroupFor(info.ServerName),
-				// Propagate the server's readOnlyHint so the loop's
-				// turnReadOnly / outcomeWarning classification covers MCP
-				// tools too; without it a read-only MCP failure degrades to
-				// the conservative "changes may have occurred" display.
-				ReadOnly: info.ReadOnly,
-			}
-			addTool(t)
-		}
-	}
-	// Builtin tools (spawn_agent, web_fetch, etc.)
-	for _, t := range a.builtinTools {
+	for _, t := range a.roleAllowedTools() {
 		addTool(t)
 	}
 	// When any group is deferred for this user, offer the lightweight
