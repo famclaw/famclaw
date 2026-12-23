@@ -230,6 +230,33 @@ func TestHandleActivateTools(t *testing.T) {
 		}
 	})
 
+	t.Run("mixed valid+unknown group fails atomically", func(t *testing.T) {
+		turn := &agentcore.Turn{User: a.user}
+		_, err := a.handleActivateTools(turn, deferredFor(a, turn), map[string]any{"groups": []any{"admin", "nope"}})
+		if err == nil || !strings.Contains(err.Error(), "unknown tool group") {
+			t.Fatalf("err = %v, want unknown tool group", err)
+		}
+		for _, tl := range turn.Tools {
+			if tl.Name == "builtin__approve_request" {
+				t.Error("valid group was appended before the unknown-group error; activation is not atomic")
+			}
+		}
+	})
+
+	t.Run("all branch reports only groups that changed", func(t *testing.T) {
+		turn := &agentcore.Turn{User: a.user}
+		if _, err := a.handleActivateTools(turn, deferredFor(a, turn), map[string]any{"groups": []any{"admin"}}); err != nil {
+			t.Fatalf("first activation: %v", err)
+		}
+		out, err := a.handleActivateTools(turn, deferredFor(a, turn), map[string]any{"groups": []any{ActivateAllGroups}})
+		if err != nil {
+			t.Fatalf("all activation: %v", err)
+		}
+		if !strings.Contains(out, "browser") || strings.Contains(out, "admin") {
+			t.Errorf("out = %q, want only the newly changed group (browser)", out)
+		}
+	})
+
 	t.Run("nil turn refuses", func(t *testing.T) {
 		if _, err := a.handleActivateTools(nil, nil, map[string]any{"groups": []any{"admin"}}); err == nil {
 			t.Fatal("expected error for nil turn")

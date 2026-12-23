@@ -219,30 +219,41 @@ func (a *Agent) handleActivateTools(turn *agentcore.Turn, deferred []agentcore.T
 	var activated []string
 	if len(groups) == 1 && groups[0] == ActivateAllGroups {
 		for _, name := range sortedGroupNames(available) {
+			changed := false
 			for _, t := range available[name] {
 				if !already[t.Name] {
 					already[t.Name] = true
 					offer(t)
 					offered++
+					changed = true
 				}
 			}
-			activated = append(activated, name)
+			if changed {
+				activated = append(activated, name)
+			}
 		}
 	} else {
+		// Validate ALL requested names before mutating turn.Tools so a
+		// request mixing a valid and an unknown group fails atomically.
 		for _, g := range groups {
-			tools, ok := available[g]
-			if !ok {
+			if _, ok := available[g]; !ok {
 				return "", fmt.Errorf("unknown tool group %q; available groups: %s",
 					g, strings.Join(sortedGroupNames(available), ", "))
 			}
-			for _, t := range tools {
+		}
+		for _, g := range groups {
+			changed := false
+			for _, t := range available[g] {
 				if !already[t.Name] {
 					already[t.Name] = true
 					offer(t)
 					offered++
+					changed = true
 				}
 			}
-			activated = append(activated, g)
+			if changed {
+				activated = append(activated, g)
+			}
 		}
 	}
 	if offered == 0 {
