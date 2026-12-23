@@ -295,53 +295,58 @@ func (r *Router) dispatchTurn(ctx context.Context, userName string, msg Message)
 		return r.pool.Dispatch(ctx, userName, msg)
 	}
 
-	r.debounceMu.Lock()
-	entry, ok := r.pendingTurns[key]
-	if ok && joinedRunes(entry.msg.Text, msg.Text) > maxCoalescedRunes {
-		// Length cap reached: flush the capped turn now so a burst of
-		// long messages becomes several bounded turns instead of one
-		// oversized prompt that could exceed the model context. The
-		// pipeline blocks, so deliver outside the lock.
-		delete(r.pendingTurns, key)
-		if entry.stop != nil {
-			entry.stop()
-			entry.stop = nil
-		}
-		capped := entry
-		r.debounceMu.Unlock()
-		r.deliverTurn(capped)
+	// Loop: a cap flush delivers the pipeline OUTSIDE the lock, so on
+	// re-lock a concurrent arrival may have installed a fresh entry for
+	// this key. Overwriting it would orphan that arrival's waiter (its
+	// Handle would block forever), so re-check the map every iteration
+	// and join-or-flush instead of blindly installing.
+	for {
 		r.debounceMu.Lock()
-		ok = false
-	}
-	if !ok {
-		entry = &pendingTurn{
-			userName: userName,
-			msg:      msg,
-			deadline: r.nowFn().Add(maxCoalesceSpanFactor * window),
+		entry, ok := r.pendingTurns[key]
+		if ok && joinedRunes(entry.msg.Text, msg.Text) > maxCoalescedRunes {
+			// Length cap reached: flush the capped turn now so a burst
+			// of long messages becomes several bounded turns instead of
+			// one oversized prompt that could exceed the model context.
+			delete(r.pendingTurns, key)
+			if entry.stop != nil {
+				entry.stop()
+				entry.stop = nil
+			}
+			capped := entry
+			r.debounceMu.Unlock()
+			r.deliverTurn(capped)
+			continue
 		}
-		r.pendingTurns[key] = entry
-	} else {
-		entry.msg.Text = entry.msg.Text + "\n" + msg.Text
-	}
-	w := &turnWaiter{ch: make(chan Reply, 1)}
-	entry.waiters = append(entry.waiters, w)
-	// Beyond the span cap, arrivals join the turn but do not extend the
-	// window: the pending timer keeps its existing schedule, bounding the
-	// delay no matter how fast messages keep arriving.
-	if !ok || r.nowFn().Before(entry.deadline) {
-		if entry.stop != nil {
-			entry.stop()
+		if !ok {
+			entry = &pendingTurn{
+				userName: userName,
+				msg:      msg,
+				deadline: r.nowFn().Add(maxCoalesceSpanFactor * window),
+			}
+			r.pendingTurns[key] = entry
+		} else {
+			entry.msg.Text = entry.msg.Text + "\n" + msg.Text
 		}
-		entry.stop = r.afterFn(window, func() { r.firePending(key) })
-	}
-	r.debounceMu.Unlock()
+		w := &turnWaiter{ch: make(chan Reply, 1)}
+		entry.waiters = append(entry.waiters, w)
+		// Beyond the span cap, arrivals join the turn but do not extend
+		// the window: the pending timer keeps its existing schedule,
+		// bounding the delay no matter how fast messages keep arriving.
+		if !ok || r.nowFn().Before(entry.deadline) {
+			if entry.stop != nil {
+				entry.stop()
+			}
+			entry.stop = r.afterFn(window, func() { r.firePending(key) })
+		}
+		r.debounceMu.Unlock()
 
-	select {
-	case reply := <-w.ch:
-		return reply
-	case <-ctx.Done():
-		w.abandoned.Store(true)
-		return Reply{Text: "Request timed out.", PolicyAction: "error"}
+		select {
+		case reply := <-w.ch:
+			return reply
+		case <-ctx.Done():
+			w.abandoned.Store(true)
+			return Reply{Text: "Request timed out.", PolicyAction: "error"}
+		}
 	}
 }
 

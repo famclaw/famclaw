@@ -466,6 +466,77 @@ func TestDebounceJoinedPromptIsCapped(t *testing.T) {
 	}
 }
 
+// TestDebounceCapFlushDoesNotOrphanConcurrentEntry reproduces the race in
+// the length-cap flush path: msg2's flush delivers the pipeline OUTSIDE
+// debounceMu; while that runs, msg3 arrives and installs its own entry.
+// On re-lock msg2 must join-or-flush msg3's entry — overwriting it would
+// orphan msg3's waiter and hang its Handle forever.
+func TestDebounceCapFlushDoesNotOrphanConcurrentEntry(t *testing.T) {
+	var mu sync.Mutex
+	var texts []string
+	blocked := make(chan struct{})
+	release := make(chan struct{})
+	chatFn := func(ctx context.Context, user *config.UserConfig, text string, msgCtx MsgContext) (string, error) {
+		mu.Lock()
+		texts = append(texts, text)
+		first := len(texts) == 1
+		mu.Unlock()
+		if first {
+			// Hold the flushed turn's pipeline open so msg3 can arrive
+			// while msg2's Handle sits in the unlocked delivery window.
+			close(blocked)
+			<-release
+		}
+		return "echo: " + text, nil
+	}
+
+	router, identStore := setupRouter(t, chatFn)
+	router.cfg.Gateways.MessageDebounceMS = msPtr(2000)
+	m := &manualDebounce{scheduled: make(chan func(), 8)}
+	router.afterFn = m.afterFn
+	identStore.LinkAccount("emma", "telegram", "emma-123")
+
+	msg1 := handleAsync(router, Message{
+		Gateway: "telegram", ExternalID: "emma-123", Text: "one",
+	})
+	nextFired(t, m) // "one" opened its window (captured, never fired)
+
+	big := strings.Repeat("lorem ipsum dolor sit amet ", 300) // 9000 runes > cap
+	msg2 := handleAsync(router, Message{
+		Gateway: "telegram", ExternalID: "emma-123", Text: big,
+	})
+	<-blocked // cap flush started; msg2's Handle is inside deliverTurn, lock released
+
+	msg3 := handleAsync(router, Message{
+		Gateway: "telegram", ExternalID: "emma-123", Text: "three",
+	})
+	nextFired(t, m) // msg3 installed its own entry with a timer
+
+	close(release) // "one" pipeline completes; msg2 re-locks
+	waitReply(t, msg1, "echo: one")
+
+	// msg2 re-locks: joining "three"+big would exceed the cap, so it
+	// flushes msg3's entry ("three" runs as its own turn) and installs
+	// big as a fresh single-message turn with its own timer.
+	waitReply(t, msg3, "echo: three")
+
+	bigFired := nextFired(t, m) // timer for the fresh big turn
+	bigFired()
+	waitReply(t, msg2, "echo: "+big)
+
+	mu.Lock()
+	defer mu.Unlock()
+	want := []string{"one", "three", big}
+	if len(texts) != len(want) {
+		t.Fatalf("chatFn calls = %d, want %d turns: %v", len(texts), len(want), texts)
+	}
+	for i := range want {
+		if texts[i] != want[i] {
+			t.Fatalf("chatFn call %d mismatch (len %d vs %d)", i, len(texts[i]), len(want[i]))
+		}
+	}
+}
+
 // TestDebounceShutdownReleasesWaiters verifies graceful shutdown drains
 // pending coalescing turns: blocked waiters get an immediate error reply
 // and the joined turn never runs on a cancelled lifetime context.
