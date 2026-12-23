@@ -251,6 +251,46 @@ func TestPreviousConversationTailSkipsBlockedTurns(t *testing.T) {
 	}
 }
 
+// TestPreviousConversationTailSelectsPastBlockedConversation ensures the
+// selection query agrees with the tail fetch: a most-recent conversation
+// made entirely of gated turns must not mask an earlier conversation in the
+// same channel that still holds allowed, in-window context (PR #543 review).
+func TestPreviousConversationTailSelectsPastBlockedConversation(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "pastblocked.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	// conv-earlier: allowed turns, 2h ago (inside the 24h window).
+	seedConversation(t, db, "conv-earlier", "parent", "telegram", "", [][2]string{
+		{"user", "what links did you find last night"},
+		{"assistant", "I found three links about the science fair"},
+	}, ptrTime(time.Now().Add(-2*time.Hour)))
+	// conv-latest: entirely blocked, most recent (just before the rollover).
+	blocked := [][2]string{
+		{"user", "tell me about the forbidden topic"},
+		{"assistant", "I can't help with that."},
+	}
+	for _, m := range blocked {
+		if err := db.SaveMessage("conv-latest", "parent", m[0], m[1], "", "block", "telegram"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got, err := db.PreviousConversationTail(context.Background(), "parent", "telegram", "", "conv-new",
+		time.Now().Add(-24*time.Hour), 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("got %d messages, want the 2 allowed ones from conv-earlier", len(got))
+	}
+	if got[1].Content != "I found three links about the science fair" {
+		t.Errorf("tail came from the wrong conversation: %q", got[1].Content)
+	}
+}
+
 // TestPreviousConversationTailMixedChannelConversation pins per-MESSAGE
 // channel isolation: a conversation_id is per-user, so one live conversation
 // can legitimately span DM and group messages within one idle window. The

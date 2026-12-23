@@ -1228,6 +1228,11 @@ func (d *DB) getFilteredConversationMessages(convID string, since *time.Time, li
 // starts a fresh conversation, a short follow-up like "you didn't open any
 // of the links" still has the previous night's turns as read-only context.
 //
+// Conversation selection applies the SAME filters as the tail fetch (since
+// bound + allow-only), so a most-recent conversation made entirely of
+// gated or out-of-window turns can never mask an earlier conversation in
+// the same channel that still holds usable context.
+//
 // Returns (nil, nil) when the user has no prior message in that channel or
 // nothing within the window. Messages from other users, other gateways, or
 // other channels are never returned — isolation is enforced by the query,
@@ -1238,8 +1243,10 @@ func (d *DB) PreviousConversationTail(ctx context.Context, userName, gateway, ch
 		SELECT m.conversation_id FROM messages m
 		JOIN conversations c ON c.id = m.conversation_id
 		WHERE c.user_name = ? AND m.gateway = ? AND m.channel_key = ? AND m.conversation_id != ?
+		  AND m.created_at >= ?
+		  AND COALESCE(m.policy_action,'') IN ('', 'allow')
 		ORDER BY m.created_at DESC, m.id DESC LIMIT 1`,
-		userName, gateway, channelKey, currentConvID).Scan(&prevConvID)
+		userName, gateway, channelKey, currentConvID, since.UTC().Format("2006-01-02 15:04:05")).Scan(&prevConvID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
