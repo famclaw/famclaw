@@ -203,6 +203,20 @@ func TestHandleActivateTools(t *testing.T) {
 		}
 	})
 
+	t.Run("already-active group is reported honestly", func(t *testing.T) {
+		turn := &agentcore.Turn{User: a.user}
+		if _, err := a.handleActivateTools(turn, map[string]any{"groups": []any{"admin"}}); err != nil {
+			t.Fatalf("first activation: %v", err)
+		}
+		out, err := a.handleActivateTools(turn, map[string]any{"groups": []any{"admin"}})
+		if err != nil {
+			t.Fatalf("second activation: %v", err)
+		}
+		if out != "all requested groups are already active this turn" {
+			t.Errorf("out = %q, want the already-active notice", out)
+		}
+	})
+
 	t.Run("unknown group is an honest error", func(t *testing.T) {
 		turn := &agentcore.Turn{User: a.user}
 		_, err := a.handleActivateTools(turn, map[string]any{"groups": []any{"nope"}})

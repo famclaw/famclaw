@@ -229,6 +229,9 @@ func (a *Agent) handleActivateTools(turn *agentcore.Turn, args map[string]any) (
 		already[t.Name] = true
 	}
 
+	// offered counts only newly appended tools: the activation reply must
+	// be honest about what actually changed this turn.
+	offered := 0
 	var activated []string
 	if len(groups) == 1 && groups[0] == ActivateAllGroups {
 		for _, name := range sortedGroupNames(available) {
@@ -236,6 +239,7 @@ func (a *Agent) handleActivateTools(turn *agentcore.Turn, args map[string]any) (
 				if !already[t.Name] {
 					already[t.Name] = true
 					offer(t)
+					offered++
 				}
 			}
 			activated = append(activated, name)
@@ -251,12 +255,13 @@ func (a *Agent) handleActivateTools(turn *agentcore.Turn, args map[string]any) (
 				if !already[t.Name] {
 					already[t.Name] = true
 					offer(t)
+					offered++
 				}
 			}
 			activated = append(activated, g)
 		}
 	}
-	if len(activated) == 0 {
+	if offered == 0 {
 		return "all requested groups are already active this turn", nil
 	}
 	return fmt.Sprintf("Activated group(s): %s. The tools are now callable for the rest of this turn.",
@@ -279,8 +284,10 @@ func (a *Agent) activateDeferredByName(turn *agentcore.Turn, name string) (strin
 	for _, t := range turn.Tools {
 		already[t.Name] = true
 	}
+	// One pool walk per call, not per candidate spelling.
+	deferred := a.roleAllowedDeferredTools()
 	for _, candidate := range []string{name, "builtin__" + name} {
-		for _, t := range a.roleAllowedDeferredTools() {
+		for _, t := range deferred {
 			if t.Name != candidate || already[t.Name] {
 				continue
 			}
