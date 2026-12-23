@@ -125,15 +125,18 @@ var challengeMarkers = []string{
 const challengeShellMaxBytes = 2048
 
 // challengeShellExclusions are markers of ORDINARY tiny pages (client-side
-// rendered SPA roots, image galleries, meta-refresh redirects, noscript
-// fallbacks). A small script-carrying body containing any of them is not
-// classified as a challenge shell, so legitimate text-free pages keep the
-// previous success-with-empty-text behavior.
+// rendered SPA roots, image galleries, meta-refresh or JS redirects,
+// noscript fallbacks). A small script-carrying body containing any of them
+// is not classified as a challenge shell, so legitimate text-free pages
+// keep the previous success-with-empty-text behavior.
 var challengeShellExclusions = []string{
 	"<div",
 	"<img",
 	"<noscript",
 	"<meta http-equiv",
+	"location=",
+	"location.href",
+	"location.replace",
 }
 
 // looksLikeChallengeShell reports whether a text-free HTML body is a

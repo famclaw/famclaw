@@ -246,6 +246,14 @@ func TestFetch_BotBlockedFastFails(t *testing.T) {
 			wantSuccess: true,
 		},
 		{
+			name:        "JS-navigation stub without meta refresh stays success",
+			status:      http.StatusOK,
+			contentType: "text/html",
+			body:        "<html><head><script>window.location='/new'</script></head></html>",
+			wantStatus:  http.StatusOK,
+			wantSuccess: true,
+		},
+		{
 			name:        "other non-2xx keeps generic error",
 			status:      http.StatusNotFound,
 			contentType: "text/plain",
