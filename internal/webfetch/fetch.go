@@ -83,7 +83,7 @@ type BotBlockedError struct {
 
 func (e *BotBlockedError) Error() string {
 	if e.StatusCode == http.StatusOK {
-		return "site returned a JavaScript-only challenge page with no readable text: do not retry this URL, it will keep failing. Use the browser tool if available, or answer concisely from search snippets"
+		return "site returned a page with no readable text (typically a JavaScript-only challenge shell, but possibly just an empty page): do not retry this URL. Use the browser tool if available, or answer concisely from search snippets"
 	}
 	return fmt.Sprintf("site blocked the fetch (HTTP %d anti-bot response): do not retry this URL, it will keep failing. Use the browser tool if available, or answer concisely from search snippets", e.StatusCode)
 }
