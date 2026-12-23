@@ -349,6 +349,10 @@ jobs:
       - name: Build binary
         run: CGO_ENABLED=0 go build -o famclaw ./cmd/famclaw
 
+      # Boot-failure diagnostics (#211): capture the server log and fail this
+      # step loudly — with the log dumped — if the process dies or never
+      # becomes healthy, instead of surfacing an opaque "connection refused"
+      # or a non-307 status with no explanation.
       - name: Start server and smoke test root redirect
         run: |
           cat > /tmp/smoke-config.yaml << 'CFG'
@@ -362,16 +366,31 @@ jobs:
           storage:
             db_path: /tmp/famclaw-smoke.db
           CFG
-          ./famclaw --config /tmp/smoke-config.yaml &
+          ./famclaw --config /tmp/smoke-config.yaml > /tmp/famclaw-smoke.log 2>&1 &
           SRV=$!
+          ready=0
           for i in $(seq 1 15); do
-            curl -s http://localhost:8080/ > /dev/null 2>&1 && break
+            if ! kill -0 "$SRV" 2>/dev/null; then
+              echo "FAIL: server process exited during startup:"
+              cat /tmp/famclaw-smoke.log
+              exit 1
+            fi
+            if curl -sf --max-time 2 http://localhost:8080/api/health > /dev/null 2>&1; then
+              ready=1
+              break
+            fi
             sleep 1
           done
+          if [ "$ready" -ne 1 ]; then
+            echo "FAIL: server not healthy on port 8080 after 15s:"
+            cat /tmp/famclaw-smoke.log
+            kill $SRV 2>/dev/null || true
+            exit 1
+          fi
           status=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8080/)
           echo "Root: HTTP $status"
           kill $SRV 2>/dev/null || true
-          [ "$status" = "307" ] || { echo "FAIL: fresh-install boot regression - root did not 307 to /setup (got $status)"; exit 1; }
+          [ "$status" = "307" ] || { echo "FAIL: fresh-install boot regression - root did not 307 to /setup (got $status)"; cat /tmp/famclaw-smoke.log; exit 1; }
   ci-pass:
     name: CI Pass
     if: always()
