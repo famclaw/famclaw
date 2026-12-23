@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"strings"
@@ -41,7 +42,7 @@ type waSession interface {
 	RemoveEventHandler(id uint32) bool
 	GetQRChannel(ctx context.Context) (<-chan whatsmeow.QRChannelItem, error)
 	SendMessage(ctx context.Context, to types.JID, msg *waE2E.Message, extra ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error)
-	Download(ctx context.Context, msg whatsmeow.DownloadableMessage) ([]byte, error)
+	DownloadToFile(ctx context.Context, msg whatsmeow.DownloadableMessage, file whatsmeow.File) error
 	SendChatPresence(ctx context.Context, jid types.JID, state types.ChatPresence, media types.ChatPresenceMedia) error
 }
 
@@ -164,10 +165,17 @@ func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg
 // margin for the rest of the sequence.
 const shutdownDrainTimeout = 10 * time.Second
 
+// messageTurnTimeout bounds a single inbound message turn (media download,
+// policy, LLM, reply send) so a wedged download or router call cannot park a
+// handler goroutine indefinitely.
+const messageTurnTimeout = 5 * time.Minute
+
 // drainInFlight waits for per-message handler goroutines spawned by
 // handleEvent so Disconnect does not cut an in-progress turn (media
-// download, policy, LLM, reply send) off mid-flight. Bounded so a wedged
-// handler cannot stall shutdown indefinitely.
+// download, policy, LLM, reply send) off mid-flight. Handler contexts are
+// detached from the shutdown signal (see handleEvent) and bounded by
+// messageTurnTimeout; the drain wait itself is bounded by
+// shutdownDrainTimeout so a wedged handler cannot stall shutdown.
 func (b *Bot) drainInFlight() {
 	done := make(chan struct{})
 	go func() {
@@ -252,7 +260,13 @@ func (b *Bot) handleEvent(ctx context.Context, evt any, handleMsg func(ctx conte
 		b.inFlight.Add(1)
 		go func() {
 			defer b.inFlight.Done()
-			b.handleMessage(ctx, e, handleMsg)
+			// WithoutCancel: the server-lifetime ctx is cancelled at shutdown,
+			// but an in-progress turn must survive the signal so drainInFlight
+			// can let it finish and deliver its reply. The per-message deadline
+			// bounds a wedged handler independently of shutdown.
+			msgCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), messageTurnTimeout)
+			defer cancel()
+			b.handleMessage(msgCtx, e, handleMsg)
 		}()
 	case *events.Connected:
 		log.Printf("[whatsapp] websocket connected")
@@ -309,15 +323,16 @@ func (b *Bot) handleMessage(ctx context.Context, e *events.Message, handleMsg fu
 // buildAttachments downloads supported media into base64 attachments: images
 // join the multimodal path, audio is transcribed by the router before the
 // policy gates. The declared FileLength (when present) is checked against the
-// cap BEFORE downloading, so an oversized blob is never buffered in memory at
-// all. Download or size-cap failures drop just that attachment — the text
-// (if any) still flows.
+// cap BEFORE downloading, and downloadCapped re-checks the actual size before
+// any blob is read into memory, so an oversized message can neither stall the
+// download nor be buffered. Download or size-cap failures drop just that
+// attachment — the text (if any) still flows.
 func (b *Bot) buildAttachments(ctx context.Context, m *waE2E.Message) []gateway.Attachment {
 	var attachments []gateway.Attachment
 	if img := m.GetImageMessage(); img != nil {
 		if img.GetFileLength() > imageutil.MaxImageBytes {
 			log.Printf("[whatsapp] image declares %d bytes (> %d cap), skipping download", img.GetFileLength(), imageutil.MaxImageBytes)
-		} else if data, err := b.client.Download(ctx, img); err != nil {
+		} else if data, err := b.downloadCapped(ctx, img, imageutil.MaxImageBytes, "image"); err != nil {
 			log.Printf("[whatsapp] image download failed: %v", err)
 		} else if out, mime, ok := prepareImage(data, img.GetMimetype()); ok {
 			attachments = append(attachments, gateway.Attachment{
@@ -332,7 +347,7 @@ func (b *Bot) buildAttachments(ctx context.Context, m *waE2E.Message) []gateway.
 	if aud := m.GetAudioMessage(); aud != nil {
 		if aud.GetFileLength() > maxAudioBytes {
 			log.Printf("[whatsapp] audio declares %d bytes (> %d cap), skipping download", aud.GetFileLength(), maxAudioBytes)
-		} else if data, err := b.client.Download(ctx, aud); err != nil {
+		} else if data, err := b.downloadCapped(ctx, aud, maxAudioBytes, "audio"); err != nil {
 			log.Printf("[whatsapp] audio download failed: %v", err)
 		} else if out, mime, ok := prepareAudio(data, aud.GetMimetype()); ok {
 			attachments = append(attachments, gateway.Attachment{
@@ -345,6 +360,41 @@ func (b *Bot) buildAttachments(ctx context.Context, m *waE2E.Message) []gateway.
 		}
 	}
 	return attachments
+}
+
+// downloadCapped downloads media to a temp file and reads it into memory only
+// when the ACTUAL size is within capBytes. whatsmeow's Download buffers the
+// whole response body, and the declared FileLength is frequently absent for
+// relayed messages, so the cap cannot rely on the declared length alone: the
+// file is checked on disk first and a LimitReader guards the read.
+func (b *Bot) downloadCapped(ctx context.Context, msg whatsmeow.DownloadableMessage, capBytes uint64, kind string) ([]byte, error) {
+	tmp, err := os.CreateTemp("", "famclaw-wa-*")
+	if err != nil {
+		return nil, fmt.Errorf("creating temp file for %s download: %w", kind, err)
+	}
+	defer os.Remove(tmp.Name())
+	defer tmp.Close()
+	if err := b.client.DownloadToFile(ctx, msg, tmp); err != nil {
+		return nil, fmt.Errorf("downloading %s: %w", kind, err)
+	}
+	st, err := tmp.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat %s temp file: %w", kind, err)
+	}
+	if uint64(st.Size()) > capBytes {
+		return nil, fmt.Errorf("%s is %d bytes (> %d byte cap)", kind, st.Size(), capBytes)
+	}
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		return nil, fmt.Errorf("seeking %s temp file: %w", kind, err)
+	}
+	data, err := io.ReadAll(io.LimitReader(tmp, int64(capBytes)+1))
+	if err != nil {
+		return nil, fmt.Errorf("reading %s temp file: %w", kind, err)
+	}
+	if uint64(len(data)) > capBytes {
+		return nil, fmt.Errorf("%s exceeds %d byte cap", kind, capBytes)
+	}
+	return data, nil
 }
 
 // setTyping shows or hides the composing indicator. Best-effort: a failed

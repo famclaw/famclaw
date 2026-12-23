@@ -60,18 +60,22 @@ func (f *fakeSession) SendMessage(_ context.Context, to types.JID, msg *waE2E.Me
 	f.sentTexts = append(f.sentTexts, msg.GetConversation())
 	return whatsmeow.SendResponse{}, nil
 }
-func (f *fakeSession) Download(_ context.Context, msg whatsmeow.DownloadableMessage) ([]byte, error) {
+func (f *fakeSession) DownloadToFile(_ context.Context, msg whatsmeow.DownloadableMessage, file whatsmeow.File) error {
 	f.downloads++
 	if f.dlErr != nil {
-		return nil, f.dlErr
+		return f.dlErr
 	}
+	var data []byte
 	switch msg.(type) {
 	case *waE2E.ImageMessage:
-		return f.imgData, nil
+		data = f.imgData
 	case *waE2E.AudioMessage:
-		return f.audData, nil
+		data = f.audData
+	default:
+		return fmt.Errorf("unexpected downloadable message %T", msg)
 	}
-	return nil, fmt.Errorf("unexpected downloadable message %T", msg)
+	_, err := file.Write(data)
+	return err
 }
 func (f *fakeSession) SendChatPresence(_ context.Context, _ types.JID, state types.ChatPresence, _ types.ChatPresenceMedia) error {
 	f.presences = append(f.presences, state)
@@ -637,5 +641,67 @@ func TestShutdownDrainsInFlight(t *testing.T) {
 	}
 	if f.disconnects != 1 {
 		t.Errorf("disconnects = %d, want 1 after drain", f.disconnects)
+	}
+}
+
+// TestPerMessageDeadline proves each handler goroutine runs under a bounded
+// context (a wedged download or router turn cannot park forever), and that
+// cancelling the server-lifetime ctx does NOT abort an in-flight turn — the
+// handler keeps its own deadline so drainInFlight can deliver the reply.
+func TestPerMessageDeadline(t *testing.T) {
+	f := &fakeSession{loggedIn: true}
+	b := newTestBot(f)
+	release := make(chan struct{})
+	started := make(chan struct{})
+	var handlerCtx context.Context
+	handle := func(ctx context.Context, msg gateway.Message) gateway.Reply {
+		handlerCtx = ctx
+		close(started)
+		<-release
+		return gateway.Reply{Text: "done"}
+	}
+	serverCtx, cancelServer := context.WithCancel(context.Background())
+	defer cancelServer()
+	go b.handleEvent(serverCtx, textEvent("hi"), handle)
+	<-started
+	// Shutdown signal fires while the handler is mid-turn.
+	cancelServer()
+	close(release)
+	b.inFlight.Wait()
+	if _, ok := handlerCtx.Deadline(); !ok {
+		t.Error("handler ctx has no deadline; a wedged turn would run forever")
+	}
+	if len(f.sentTexts) != 1 || f.sentTexts[0] != "done" {
+		t.Errorf("sentTexts = %v, want the reply delivered despite server-ctx cancellation", f.sentTexts)
+	}
+}
+
+// TestUndeclaredOversizeDroppedAfterDownload proves media WITHOUT a declared
+// FileLength is still capped: the actual downloaded size is enforced before
+// the blob reaches the attachment path.
+func TestUndeclaredOversizeDroppedAfterDownload(t *testing.T) {
+	f := &fakeSession{imgData: make([]byte, imageutil.MaxImageBytes+1), audData: make([]byte, maxAudioBytes+1)}
+	b := newTestBot(f)
+	e := &events.Message{
+		Info: messageInfo(senderJID(), senderJID(), ""),
+		Message: &waE2E.Message{
+			Conversation: proto.String("look"),
+			ImageMessage: &waE2E.ImageMessage{Mimetype: proto.String("image/png")},
+			AudioMessage: &waE2E.AudioMessage{Mimetype: proto.String("audio/ogg")},
+		},
+	}
+	var got gateway.Message
+	handleAndWait(b, e, func(_ context.Context, msg gateway.Message) gateway.Reply {
+		got = msg
+		return gateway.Reply{}
+	})
+	if f.downloads != 2 {
+		t.Errorf("downloads = %d, want 2 (download happens, cap enforced on actual size)", f.downloads)
+	}
+	if len(got.Attachments) != 0 {
+		t.Errorf("attachments = %d, want 0 (actual size exceeds cap)", len(got.Attachments))
+	}
+	if got.Text != "look" {
+		t.Errorf("text = %q, want caption preserved", got.Text)
 	}
 }
