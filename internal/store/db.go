@@ -584,6 +584,18 @@ func (d *DB) migrate() error {
 			return fmt.Errorf("migrate add reminders undelivered_reason: %w", err)
 		}
 	}
+
+	// Guard for existing deployments that predate the conversations
+	// channel_key column. channel_key holds the channel identity within a
+	// gateway (the platform group/channel ID; empty for direct messages) so
+	// conversation carry-over never crosses channels: a private DM tail must
+	// never be seeded into a group prompt (and vice versa). Legacy rows keep
+	// '', which matches DM semantics.
+	if _, err := d.sql.ExecContext(context.Background(), `ALTER TABLE conversations ADD COLUMN channel_key TEXT NOT NULL DEFAULT ''`); err != nil {
+		if !strings.Contains(err.Error(), "duplicate column name") {
+			return fmt.Errorf("migrate add conversations channel_key: %w", err)
+		}
+	}
 	// One-time data migration: rows already marked dispatched=1 on old
 	// deployments keep the legacy semantics (delivered to target, or
 	// closed-out). They must not re-enter the delivery queue, and the new
@@ -1102,9 +1114,18 @@ type Message struct {
 	CreatedAt      time.Time
 }
 
-func (d *DB) SaveMessage(convID, userName, role, content, category, policyAction, gateway string) error {
+// channelKey is optional: the channel identity of the conversation (platform
+// group/channel ID; empty for direct messages). The first message that
+// creates the conversation anchors its channel_key; later messages on other
+// channels within the same live conversation do not re-anchor it. Carry-over
+// lookups match channel_key strictly so a DM tail never seeds a group prompt.
+func (d *DB) SaveMessage(convID, userName, role, content, category, policyAction, gateway string, channelKey ...string) error {
+	chKey := ""
+	if len(channelKey) > 0 {
+		chKey = channelKey[0]
+	}
 	// Ensure conversation exists
-	d.sql.Exec(`INSERT OR IGNORE INTO conversations (id, user_name) VALUES (?, ?)`, convID, userName) //nolint:errcheck
+	d.sql.Exec(`INSERT OR IGNORE INTO conversations (id, user_name, channel_key) VALUES (?, ?, ?)`, convID, userName, chKey) //nolint:errcheck
 
 	_, err := d.sql.Exec(`
 		INSERT INTO messages (conversation_id, role, content, category, policy_action, gateway)
@@ -1157,23 +1178,27 @@ func (d *DB) getConversationMessages(convID string, since *time.Time, limit int)
 
 // PreviousConversationTail returns a bounded, chronological tail of the most
 // recent messages from the user's immediately preceding conversation on the
-// same gateway channel (same user_name + gateway, different conversation_id),
-// considering only messages created at or after since. It powers the
-// conversation-rollover carry-over (issue #534): when the idle-gap rule
-// starts a fresh conversation, a short follow-up like "you didn't open any
-// of the links" still has the previous night's turns as read-only context.
+// the same gateway AND channel (same user_name + gateway + channel_key,
+// different conversation_id), considering only messages created at or after
+// since. channel_key is the platform group/channel ID (empty for DMs); it
+// keeps carry-over within one channel so a private DM tail never seeds a
+// group prompt. It powers the conversation-rollover carry-over (issue #534):
+// when the idle-gap rule starts a fresh conversation, a short follow-up like
+// "you didn't open any of the links" still has the previous night's turns as
+// read-only context.
 //
-// Returns (nil, nil) when the user has no prior message on that gateway or
-// nothing within the window. Messages from other users or other gateways are
-// never returned — isolation is enforced by the query, not by callers.
-func (d *DB) PreviousConversationTail(ctx context.Context, userName, gateway, currentConvID string, since time.Time, limit int) ([]*Message, error) {
+// Returns (nil, nil) when the user has no prior message in that channel or
+// nothing within the window. Messages from other users, other gateways, or
+// other channels are never returned — isolation is enforced by the query,
+// not by callers.
+func (d *DB) PreviousConversationTail(ctx context.Context, userName, gateway, channelKey, currentConvID string, since time.Time, limit int) ([]*Message, error) {
 	var prevConvID string
 	err := d.sql.QueryRowContext(ctx, `
 		SELECT m.conversation_id FROM messages m
 		JOIN conversations c ON c.id = m.conversation_id
-		WHERE c.user_name = ? AND m.gateway = ? AND m.conversation_id != ?
+		WHERE c.user_name = ? AND m.gateway = ? AND c.channel_key = ? AND m.conversation_id != ?
 		ORDER BY m.created_at DESC, m.id DESC LIMIT 1`,
-		userName, gateway, currentConvID).Scan(&prevConvID)
+		userName, gateway, channelKey, currentConvID).Scan(&prevConvID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil

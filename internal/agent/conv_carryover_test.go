@@ -88,11 +88,20 @@ func TestPreviousConversationTail(t *testing.T) {
 	seedConversation(t, db, "conv-stale", "parent", "telegram", [][2]string{
 		{"user", "stale question"}, {"assistant", "stale answer"},
 	}, &old)
+	// Group conversation on telegram: channel_key anchors the group channel
+	// so DM-scoped queries can never pick it up (cross-channel bleed guard).
+	seedConversation(t, db, "conv-old-group", "carol", "telegram", [][2]string{
+		{"user", "group secret question"}, {"assistant", "group secret answer"},
+	}, nil)
+	if _, err := db.SQL().Exec(`UPDATE conversations SET channel_key = ? WHERE id = ?`, "grp-1", "conv-old-group"); err != nil {
+		t.Fatal(err)
+	}
 
 	tests := []struct {
 		name        string
 		userName    string
 		gatewayName string
+		channelKey  string
 		currentConv string
 		since       time.Time
 		wantCount   int
@@ -123,6 +132,24 @@ func TestPreviousConversationTail(t *testing.T) {
 			wantCount: 0,
 		},
 		{
+			name: "same channel rollover within a group carries the tail",
+			userName: "carol", gatewayName: "telegram", channelKey: "grp-1",
+			currentConv: "conv-new-g", since: now.Add(-24 * time.Hour),
+			wantCount: 2, wantContent: "group secret answer",
+		},
+		{
+			name: "never bleeds across channels within a gateway",
+			userName: "carol", gatewayName: "telegram", channelKey: "",
+			currentConv: "conv-new-dm", since: now.Add(-24 * time.Hour),
+			wantCount: 0,
+		},
+		{
+			name: "other group channel yields nothing",
+			userName: "carol", gatewayName: "telegram", channelKey: "grp-2",
+			currentConv: "conv-new-g2", since: now.Add(-24 * time.Hour),
+			wantCount: 0,
+		},
+		{
 			name: "tail older than 24h expires",
 			userName: "parent", gatewayName: "telegram",
 			currentConv: "conv-new", since: now.Add(-24 * time.Hour),
@@ -137,7 +164,7 @@ func TestPreviousConversationTail(t *testing.T) {
 			// view: exclude conv-old by querying with a currentConv that is
 			// itself the stale one's neighbor is not possible — instead the
 			// expiry case is covered by a dedicated fresh DB below.
-			got, err := db.PreviousConversationTail(ctx, tc.userName, tc.gatewayName, tc.currentConv, tc.since, 8)
+			got, err := db.PreviousConversationTail(ctx, tc.userName, tc.gatewayName, tc.channelKey, tc.currentConv, tc.since, 8)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -151,7 +178,7 @@ func TestPreviousConversationTail(t *testing.T) {
 				seedConversation(t, fdb, "conv-stale-only", "parent", "telegram", [][2]string{
 					{"user", "stale question"}, {"assistant", "stale answer"},
 				}, &old)
-				got, err = fdb.PreviousConversationTail(ctx, "parent", "telegram", "conv-new", now.Add(-24*time.Hour), 8)
+				got, err = fdb.PreviousConversationTail(ctx, "parent", "telegram", "", "conv-new", now.Add(-24*time.Hour), 8)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -268,6 +295,44 @@ func TestChatSeedsRolloverConversation(t *testing.T) {
 	}
 	if len(gotBodies) > 0 && strings.Contains(gotBodies[0], "science fair") {
 		t.Error("carryover bled across gateways")
+	}
+
+	// A group conversation must see the tail of the SAME group's previous
+	// conversation, and a DM rollover must never surface group content
+	// (cross-channel bleed guard, PR #543 review). Each test agent owns its
+	// own temp DB, so seed through the agent's own handle.
+	g := carryoverTestAgent(t, gateway.MsgContext{Gateway: "telegram", ConvID: "conv-new-g", GroupID: "grp-1"})
+	g.llmClient = llm.NewClient(srv.URL, "test", "")
+	seedConversation(t, g.db, "conv-old-g", "parent", "telegram", [][2]string{
+		{"user", "group-only secret question"},
+		{"assistant", "group-only secret answer about the family budget"},
+	}, nil)
+	if _, err := g.db.SQL().Exec(`UPDATE conversations SET channel_key = ? WHERE id = ?`, "grp-1", "conv-old-g"); err != nil {
+		t.Fatal(err)
+	}
+	gotBodies = nil
+	if _, err := g.Chat(context.Background(), "summarize what we discussed", nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(gotBodies) == 0 || !strings.Contains(gotBodies[0], "family budget") {
+		t.Error("same-channel group rollover did not carry its own tail")
+	}
+
+	gotBodies = nil
+	dm := carryoverTestAgent(t, gateway.MsgContext{Gateway: "telegram", ConvID: "conv-new-dm2"})
+	dm.llmClient = llm.NewClient(srv.URL, "test", "")
+	seedConversation(t, dm.db, "conv-old-g-dm", "parent", "telegram", [][2]string{
+		{"user", "group-only secret question"},
+		{"assistant", "group-only secret answer about the family budget"},
+	}, nil)
+	if _, err := dm.db.SQL().Exec(`UPDATE conversations SET channel_key = ? WHERE id = ?`, "grp-1", "conv-old-g-dm"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dm.Chat(context.Background(), "hello", nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(gotBodies) > 0 && strings.Contains(gotBodies[0], "family budget") {
+		t.Error("DM rollover surfaced a group conversation's tail — cross-channel bleed")
 	}
 }
 

@@ -35,7 +35,7 @@ func TestSaveMessageRegistersConversation(t *testing.T) {
 
 	// The registered row is what makes the carry-over join resolve: a fresh
 	// conversation on the same gateway finds the tail with no extra setup.
-	got, err := db.PreviousConversationTail(context.Background(), "parent", "telegram", "conv-new", time.Now().Add(-24*time.Hour), 8)
+	got, err := db.PreviousConversationTail(context.Background(), "parent", "telegram", "", "conv-new", time.Now().Add(-24*time.Hour), 8)
 	if err != nil {
 		t.Fatal(err)
 	}

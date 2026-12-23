@@ -154,7 +154,7 @@ func (a *Agent) gateOutput(ctx context.Context, turn *agentcore.Turn) (*Response
 			log.Printf("[agent][%s] output gate error (treating as block): %v", a.user.Name, gateErr)
 		}
 		blocked := "I'm unable to send this response right now."
-		if dbErr := a.db.SaveMessage(a.convID, a.user.Name, "assistant", blocked, string(turn.Category), "block", a.gatewayForSave()); dbErr != nil {
+		if dbErr := a.db.SaveMessage(a.convID, a.user.Name, "assistant", blocked, string(turn.Category), "block", a.gatewayForSave(), a.msgContext.GroupID); dbErr != nil {
 			log.Printf("[agent][%s] save output-gated response: %v", a.user.Name, dbErr)
 		}
 		return &Response{

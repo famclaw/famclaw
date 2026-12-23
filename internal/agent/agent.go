@@ -443,23 +443,24 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 	}
 
 	// Save user message before processing
-	if err := a.db.SaveMessage(a.convID, a.user.Name, "user", userMessage, "", "", a.gatewayForSave()); err != nil {
+	if err := a.db.SaveMessage(a.convID, a.user.Name, "user", userMessage, "", "", a.gatewayForSave(), a.msgContext.GroupID); err != nil {
 		log.Printf("[agent][%s] save user message: %v", a.user.Name, err)
 	}
 
 	// Build conversation context. The current user message was just saved,
 	// so a brand-new conversation (idle-gap rollover) has exactly one
 	// message in history. In that case seed read-only context from the tail
-	// of the immediately preceding conversation on the same gateway channel
-	// (issue #534) so short follow-ups like "you didn't open any of the
-	// links" keep continuity across the rollover.
+	// of the immediately preceding conversation in the SAME channel (issue
+	// #534) so short follow-ups like "you didn't open any of the links" keep
+	// continuity across the rollover — without ever crossing channels (a DM
+	// tail must not leak into a group prompt).
 	history, _ := a.db.GetConversationHistory(a.convID, 20)
 	var carryover []*store.Message
 	if len(history) <= 1 {
 		// Soft-fail by design: a carry-over lookup failure must never break
 		// the turn; the conversation simply starts without seeded context.
 		var err error
-		carryover, err = a.db.PreviousConversationTail(ctx, a.user.Name, a.gatewayForSave(), a.convID,
+		carryover, err = a.db.PreviousConversationTail(ctx, a.user.Name, a.gatewayForSave(), a.msgContext.GroupID, a.convID,
 			a.now().Add(-carryoverWindow), carryoverTailMessages)
 		if err != nil {
 			log.Printf("[agent][%s] carry-over tail lookup: %v", a.user.Name, err)
@@ -618,7 +619,7 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 	// Handle policy blocks (not a real error — just a non-allow decision)
 	if errors.Is(err, agentcore.ErrPolicyBlock) {
 		log.Printf("[agent][%s] cat=%s action=%s", a.user.Name, turn.Category, turn.Policy.Action)
-		if err := a.db.SaveMessage(a.convID, a.user.Name, "assistant", turn.Output, string(turn.Category), turn.Policy.Action, a.gatewayForSave()); err != nil {
+		if err := a.db.SaveMessage(a.convID, a.user.Name, "assistant", turn.Output, string(turn.Category), turn.Policy.Action, a.gatewayForSave(), a.msgContext.GroupID); err != nil {
 			log.Printf("[agent][%s] save policy-blocked response: %v", a.user.Name, err)
 		}
 		return &Response{
@@ -888,7 +889,7 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 	log.Printf("[agent][%s] cat=%s action=allow", a.user.Name, turn.Category)
 
 	// Save assistant response
-	if err := a.db.SaveMessage(a.convID, a.user.Name, "assistant", turn.Output, string(turn.Category), "allow", a.gatewayForSave()); err != nil {
+	if err := a.db.SaveMessage(a.convID, a.user.Name, "assistant", turn.Output, string(turn.Category), "allow", a.gatewayForSave(), a.msgContext.GroupID); err != nil {
 		log.Printf("[agent][%s] save assistant response: %v", a.user.Name, err)
 	}
 

@@ -189,10 +189,10 @@ func (r *Router) process(ctx context.Context, msg Message) Reply {
 			// error reply, then return. The original msg.Text (likely
 			// empty for a pure voice note) is saved as the user turn.
 			log.Printf("[router] %s: voice transcription failed: %v", user.Name, err)
-			if err := r.db.SaveMessage(convID, user.Name, "user", msg.Text, "", "error", msg.Gateway); err != nil {
+			if err := r.db.SaveMessage(convID, user.Name, "user", msg.Text, "", "error", msg.Gateway, msg.GroupID); err != nil {
 				log.Printf("[gateway][%s] save voice-fail user message: %v", user.Name, err)
 			}
-			if err := r.db.SaveMessage(convID, user.Name, "assistant", VoiceUnavailableMsg, "", "error", msg.Gateway); err != nil {
+			if err := r.db.SaveMessage(convID, user.Name, "assistant", VoiceUnavailableMsg, "", "error", msg.Gateway, msg.GroupID); err != nil {
 				log.Printf("[gateway][%s] save voice-fail assistant response: %v", user.Name, err)
 			}
 			return Reply{Text: VoiceUnavailableMsg, PolicyAction: "error"}
@@ -248,10 +248,10 @@ func (r *Router) process(ctx context.Context, msg Message) Reply {
 	switch decision.Action {
 	case "block":
 		text := fmt.Sprintf("I'm sorry, I can't help with that topic. %s", decision.Reason)
-		if err := r.db.SaveMessage(convID, user.Name, "user", msg.Text, string(cat), "block", msg.Gateway); err != nil {
+		if err := r.db.SaveMessage(convID, user.Name, "user", msg.Text, string(cat), "block", msg.Gateway, msg.GroupID); err != nil {
 			log.Printf("[gateway][%s] save blocked user message: %v", user.Name, err)
 		}
-		if err := r.db.SaveMessage(convID, user.Name, "assistant", text, string(cat), "block", msg.Gateway); err != nil {
+		if err := r.db.SaveMessage(convID, user.Name, "assistant", text, string(cat), "block", msg.Gateway, msg.GroupID); err != nil {
 			log.Printf("[gateway][%s] save blocked assistant response: %v", user.Name, err)
 		}
 		return Reply{Text: text, PolicyAction: "block"}
@@ -262,20 +262,20 @@ func (r *Router) process(ctx context.Context, msg Message) Reply {
 			return Reply{Text: "I was unable to submit your request for approval. Please try again.", PolicyAction: "error"}
 		}
 		text := "I've asked a parent to approve this topic for you. They'll get a notification — once they approve, just ask me again!"
-		if err := r.db.SaveMessage(convID, user.Name, "user", msg.Text, string(cat), "request_approval", msg.Gateway); err != nil {
+		if err := r.db.SaveMessage(convID, user.Name, "user", msg.Text, string(cat), "request_approval", msg.Gateway, msg.GroupID); err != nil {
 			log.Printf("[gateway][%s] save approval-pending user message: %v", user.Name, err)
 		}
-		if err := r.db.SaveMessage(convID, user.Name, "assistant", text, string(cat), "request_approval", msg.Gateway); err != nil {
+		if err := r.db.SaveMessage(convID, user.Name, "assistant", text, string(cat), "request_approval", msg.Gateway, msg.GroupID); err != nil {
 			log.Printf("[gateway][%s] save approval-pending assistant response: %v", user.Name, err)
 		}
 		return Reply{Text: text, PolicyAction: "request_approval"}
 
 	case "pending":
 		text := "A parent has already been notified about this request. Once they approve, you can ask me!"
-		if err := r.db.SaveMessage(convID, user.Name, "user", msg.Text, string(cat), "pending", msg.Gateway); err != nil {
+		if err := r.db.SaveMessage(convID, user.Name, "user", msg.Text, string(cat), "pending", msg.Gateway, msg.GroupID); err != nil {
 			log.Printf("[gateway][%s] save pending user message: %v", user.Name, err)
 		}
-		if err := r.db.SaveMessage(convID, user.Name, "assistant", text, string(cat), "pending", msg.Gateway); err != nil {
+		if err := r.db.SaveMessage(convID, user.Name, "assistant", text, string(cat), "pending", msg.Gateway, msg.GroupID); err != nil {
 			log.Printf("[gateway][%s] save pending assistant response: %v", user.Name, err)
 		}
 		return Reply{Text: text, PolicyAction: "pending"}

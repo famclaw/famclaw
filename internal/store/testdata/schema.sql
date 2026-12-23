@@ -118,7 +118,7 @@ CREATE TABLE conversations (
 		user_name   TEXT NOT NULL,
 		created_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
 		updated_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
-	);
+	, channel_key TEXT NOT NULL DEFAULT '');
 
 CREATE TABLE family_fact_categories (
 		name          TEXT PRIMARY KEY,
