@@ -84,7 +84,7 @@ func TestBuildMessagesReusesSharedOpaqueBridge(t *testing.T) {
 	}
 
 	history, _ := db.GetConversationHistory(convID, 20)
-	msgs := a.buildMessages(context.Background(), history, currentUser, nil)
+	msgs := a.buildMessages(context.Background(), history, nil, currentUser, nil)
 
 	// System prompt always retained (index 0).
 	if msgs[0].Role != "system" {

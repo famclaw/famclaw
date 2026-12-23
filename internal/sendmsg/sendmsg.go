@@ -59,7 +59,7 @@ func Tool() agentcore.Tool {
 type DB interface {
 	GatewayAccountsByUserWithLastMsg(ctx context.Context, userName string) ([]store.GatewayAccount, error)
 	LogAudit(ctx context.Context, actorName, gateway, toolName string, args []byte) error
-	SaveMessage(convID, userName, role, content, category, policyAction, gateway string) error
+	SaveMessage(convID, userName, role, content, category, policyAction, gateway string, channelKey ...string) error
 }
 
 // Handle resolves the target family member's most recent gateway and

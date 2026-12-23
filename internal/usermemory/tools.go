@@ -160,6 +160,7 @@ func HandleRecall(ctx context.Context, store *Store, userName, category, query s
 	}
 
 	var b strings.Builder
+	b.WriteString("Older background memories — the current and recent conversation takes precedence over these.\n")
 	if category != "" {
 		fmt.Fprintf(&b, "Memories in %q:\n", category)
 	} else {

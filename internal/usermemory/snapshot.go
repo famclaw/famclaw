@@ -67,6 +67,7 @@ func (s *Snapshot) Render() string {
 
 	var b strings.Builder
 	b.WriteString("<user_memory>\n")
+	b.WriteString("Older background memories — the current and recent conversation takes precedence over these.\n")
 	for _, c := range cats {
 		rows := s.MemoriesByCategory[c]
 		sort.SliceStable(rows, func(i, j int) bool {
