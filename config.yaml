@@ -131,7 +131,8 @@ users:
 #     enabled: true
 #     token: "${DISCORD_BOT_TOKEN}"
 #   whatsapp:
-#     enabled: false  # placeholder — not yet implemented
+#     enabled: true
+#     # store_path: ""  # optional: paired-session SQLite file; defaults to whatsapp.db next to the main database
 #   # Coalesce rapid consecutive messages from the same user in the same
 #   # channel into a single agent turn (milliseconds; default 2000, 0 disables).
 #   message_debounce_ms: 2000
