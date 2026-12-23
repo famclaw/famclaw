@@ -750,7 +750,10 @@ func TestWrapInvalidChat(t *testing.T) {
 		wantInvalid bool
 	}{
 		{"404 rest error", rest404, true},
-		{"404 wrapped by the retry path", fmt.Errorf("reopening discord DM for 42: %w", rest404), true},
+		// Wrap via the error interface like the production retry path does:
+		// Go 1.27 vet rejects %w on a concrete pointer whose value type
+		// implements error ("defeats errors.Is").
+		{"404 wrapped by the retry path", fmt.Errorf("reopening discord DM for 42: %w", error(rest404)), true},
 		{"500 rest error", rest500, false},
 		{"plain transport error", fmt.Errorf("sending discord message: connection reset by peer"), false},
 		{"rest error without response", &discordgo.RESTError{}, false},

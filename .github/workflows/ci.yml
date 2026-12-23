@@ -247,11 +247,13 @@ jobs:
 
       - name: gosec
         run: |
-          # Pinned: gosec v2.31.0 requires go >= 1.26.7 but the runner toolchain
-          # is 1.26.0 with GOTOOLCHAIN=local, so @latest fails to install.
-          # Bump together with the runner Go version.
-          go install github.com/securego/gosec/v2/cmd/gosec@v2.30.0
-          gosec -severity medium -quiet ./... || true
+          # gosec is warn-only. Prefer @latest, but fall back to the
+          # last-known-good pin if the newest release requires a newer Go
+          # toolchain than this job provides, so the scan still runs.
+          go install github.com/securego/gosec/v2/cmd/gosec@latest ||
+            go install github.com/securego/gosec/v2/cmd/gosec@v2.30.0
+          gosec -severity medium -quiet ./... ||
+            echo "::warning::gosec scan did not run — see output above"
         # gosec warns but does not block — too many false positives on new codebases
 
   dependency-review:

@@ -4,7 +4,7 @@ This document provides a step-by-step guide for coding agents (Claude Code, Open
 
 ## Prerequisites
 
-1. **Go Version**: FamClaw requires Go 1.26.0 or higher (see `go.mod`)
+1. **Go Version**: FamClaw requires Go 1.27.5 or higher (see `go.mod`)
 2. **Platform Support**: Linux, macOS, and Raspberry Pi (ARM64/ARMv7) 
 3. **Dependencies**: Git, make, and a working Go toolchain
 
