@@ -31,7 +31,10 @@ func Tools(allowedRoles []string) []agentcore.Tool {
 			Name:        "builtin__browser_" + name,
 			Source:      "builtin",
 			Description: desc,
-			Roles:       allowedRoles,
+			// Deferred group (issue #540): browser tools load on demand via
+			// activate_tools instead of riding every casual turn.
+			Group: "browser",
+			Roles: allowedRoles,
 			InputSchema: map[string]any{
 				"type":       "object",
 				"properties": props,

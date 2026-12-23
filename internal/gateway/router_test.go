@@ -70,6 +70,9 @@ func setupRouter(t *testing.T, chatFn ChatFunc) (*Router, *identity.Store) {
 			{Name: "lucas", DisplayName: "Lucas", Role: "child", AgeGroup: "under_8"},
 			{Name: "sofia", DisplayName: "Sofia", Role: "child", AgeGroup: "age_13_17"},
 		},
+		// Debounce off by default in router tests so replies are
+		// synchronous; router_debounce_test.go opts in explicitly.
+		Gateways: config.GatewaysConfig{MessageDebounceMS: disabledDebounce()},
 	}
 
 	identStore := identity.NewStore(db)

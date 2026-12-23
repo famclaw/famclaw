@@ -47,6 +47,11 @@ type FamilyPipelineDeps struct {
 	// tool loop records a receipt after each attempted mutation and suppresses
 	// replays of already-recorded mutations.
 	ReceiptStore receipt.Store
+
+	// ActivateDeferred forwards to the tool loop so a direct call to a
+	// deferred tool (progressive disclosure, issue #540) can implicitly
+	// activate it on the live turn instead of being denied.
+	ActivateDeferred func(name string) (string, bool)
 }
 
 // FamilyPipeline assembles the full family chat pipeline:
@@ -82,15 +87,16 @@ func FamilyPipeline(deps FamilyPipelineDeps) Pipeline {
 			approvalStore = deps.DB
 		}
 		stages = stages.Append(NewStageToolLoop(ToolLoopDeps{
-			Pool:            deps.Pool,
-			ClientFactory:   deps.ClientFactory,
-			Temperature:     deps.Temperature,
-			MaxTokens:       deps.MaxTokens,
-			ContextWindow:   deps.ContextWindow,
-			BuiltinHandler:  deps.BuiltinHandler,
-			PolicyEvaluator: deps.Evaluator,
-			ApprovalStore:   approvalStore,
-			ReceiptStore:    deps.ReceiptStore,
+			Pool:             deps.Pool,
+			ClientFactory:    deps.ClientFactory,
+			Temperature:      deps.Temperature,
+			MaxTokens:        deps.MaxTokens,
+			ContextWindow:    deps.ContextWindow,
+			BuiltinHandler:   deps.BuiltinHandler,
+			PolicyEvaluator:  deps.Evaluator,
+			ApprovalStore:    approvalStore,
+			ReceiptStore:     deps.ReceiptStore,
+			ActivateDeferred: deps.ActivateDeferred,
 		}))
 	}
 

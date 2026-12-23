@@ -99,6 +99,24 @@ The same family member can be linked to multiple gateways. Emma's Telegram and D
 
 ---
 
+## Rapid-fire messages (debounce)
+
+When someone sends several short messages back-to-back (e.g. a thought
+followed seconds later by "And also..."), FamClaw waits a short window and
+joins them into a single prompt, so you get one coherent reply instead of
+two overlapping ones:
+
+```yaml
+gateways:
+  message_debounce_ms: 2000  # default; 0 disables coalescing
+```
+
+Coalescing only joins plain-text messages from the same user in the same
+chat. Messages with attachments or a leading `/` command are never joined,
+and messages from different users or channels are always separate turns.
+
+---
+
 ## Security notes
 
 - Bot tokens are secrets — never commit them to git

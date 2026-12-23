@@ -15,6 +15,13 @@ type Tool struct {
 	// A declaration does not verify the effects of a call. Unset tools are
 	// conservatively treated as potentially mutating.
 	ReadOnly bool
+	// Group names a deferred tool group (issue #540). Tools with a non-empty
+	// Group are withheld from the turn's tool set until the model calls
+	// builtin__activate_tools for that group, keeping casual turns cheap on
+	// local models. Empty Group means the tool is always-on (core). The
+	// grouping is structural (owning package / MCP server), never a
+	// tool-name-based business routing decision.
+	Group string
 }
 
 // ExecutionOutcome reports only what the tool protocol establishes. Its zero

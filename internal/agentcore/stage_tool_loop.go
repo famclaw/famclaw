@@ -128,6 +128,13 @@ type ToolLoopDeps struct {
 	// and suppresses cross-turn replays of an already-recorded mutation.
 	// Provider-neutral: the receipt stores the tool name and args opaquely.
 	ReceiptStore receipt.Store
+	// ActivateDeferred, when set, gives a direct call to a deferred tool
+	// (progressive tool disclosure, issue #540) a chance to implicitly
+	// activate it on the live turn instead of being denied as "not
+	// available". It returns the canonical tool name that was activated.
+	// Authorization stays with the hook: a tool the caller's role may not
+	// use simply is not activated, and the standard denial path runs.
+	ActivateDeferred func(name string) (string, bool)
 }
 
 // NewStageToolLoop returns a stage that executes MCP tool calls from LLM responses.
@@ -367,6 +374,16 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 
 				// Reject tools not in the turn's allowlist (prevents
 				// hallucinated/injected calls from bypassing role filtering).
+				// A deferred tool (progressive disclosure, issue #540) called
+				// directly gets one implicit-activation chance via the hook;
+				// anything the hook cannot authorize still takes the denial.
+				if len(turnAllowed) > 0 && !turnAllowed[tc.Function.Name] && deps.ActivateDeferred != nil {
+					if canonical, ok := deps.ActivateDeferred(tc.Function.Name); ok {
+						log.Printf("[agentcore][%s] deferred tool implicitly activated: %s", turn.User.Name, canonical)
+						tc.Function.Name = canonical
+						turnAllowed[canonical] = true
+					}
+				}
 				if len(turnAllowed) > 0 && !turnAllowed[tc.Function.Name] {
 					llmMsgs = append(llmMsgs, llm.Message{
 						Role:       "tool",

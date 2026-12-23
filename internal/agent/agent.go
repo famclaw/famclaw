@@ -447,6 +447,18 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 		log.Printf("[agent][%s] save user message: %v", a.user.Name, err)
 	}
 
+	// Progressive tool disclosure (issue #540): compute the role-allowed
+	// tool set ONCE per turn and partition it — core tools ride the turn,
+	// grouped tools (admin, browser, MCP server toolsets) are deferred
+	// until the model calls builtin__activate_tools. The same slice feeds
+	// the prompt catalog and both activation paths, so there is exactly
+	// one pool walk per turn and no construction can drift.
+	// Role filtering happens BEFORE the split, so activation can never
+	// widen what a role may call; the per-call OPA tool_policy gate is
+	// unchanged.
+	allowedTools := a.roleAllowedTools()
+	coreTools, deferredTools := partitionTools(allowedTools)
+
 	// Build conversation context. The current user message was just saved,
 	// so a brand-new conversation (idle-gap rollover) has exactly one
 	// message in history. In that case seed read-only context from the tail
@@ -466,7 +478,7 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 			log.Printf("[agent][%s] carry-over tail lookup: %v", a.user.Name, err)
 		}
 	}
-	messages := a.buildMessages(ctx, history, carryover, userMessage)
+	messages := a.buildMessages(ctx, history, carryover, userMessage, deferredTools)
 
 	// Build the pipeline turn
 	turn := &agentcore.Turn{
@@ -497,33 +509,11 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 		return llm.NewClient(ep.BaseURL, ep.Model, ep.APIKey).WithTimeout(ep.Timeout).WithReasoningCache(a.reasoningCache)
 	}
 
-	// Populate available tools on the Turn
-	// MCP tools
-	if a.pool != nil {
-		for _, info := range a.pool.ListToolInfos() {
-			t := agentcore.Tool{
-				Name:        info.Name,
-				Description: info.Description,
-				InputSchema: info.InputSchema,
-				Source:      "mcp",
-				ServerName:  info.ServerName,
-				ScanTarget:  info.ScanTarget,
-				// Propagate the server's readOnlyHint so the loop's
-				// turnReadOnly / outcomeWarning classification covers MCP
-				// tools too; without it a read-only MCP failure degrades to
-				// the conservative "changes may have occurred" display.
-				ReadOnly: info.ReadOnly,
-			}
-			if t.AllowedForRole(a.user.Role) {
-				turn.Tools = append(turn.Tools, t)
-			}
-		}
-	}
-	// Builtin tools (spawn_agent, web_fetch, etc.)
-	for _, t := range a.builtinTools {
-		if t.AllowedForRole(a.user.Role) {
-			turn.Tools = append(turn.Tools, t)
-		}
+	// Populate the turn with the core tool set; deferred groups load on
+	// demand via activate_tools (or implicit activation on a direct call).
+	turn.Tools = append(turn.Tools, coreTools...)
+	if len(deferredTools) > 0 {
+		turn.Tools = append(turn.Tools, activateToolsDefinition())
 	}
 
 	// Buffer tokens during streaming so the output gate can evaluate the
@@ -550,9 +540,16 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 		}
 	}
 
-	// Wire builtin tool handler (spawn_agent, web_fetch, etc.)
-	if len(a.builtinTools) > 0 {
-		deps.BuiltinHandler = a.makeBuiltinHandler()
+	// Wire builtin tool handler (spawn_agent, web_fetch, etc.), bound to
+	// this turn so builtin__activate_tools can extend turn.Tools mid-turn.
+	if len(a.builtinTools) > 0 || len(turn.Tools) > 0 {
+		deps.BuiltinHandler = a.makeBuiltinHandlerFor(turn, deferredTools)
+	}
+	// A direct call to a deferred tool (the model read its name in the
+	// catalog and skipped activate_tools) implicitly activates it for this
+	// turn instead of being denied — but only when the role may use it.
+	deps.ActivateDeferred = func(name string) (string, bool) {
+		return a.activateDeferredByName(turn, deferredTools, name)
 	}
 
 	// Wire runtime scanning if configured
@@ -902,8 +899,20 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 }
 
 func (a *Agent) makeBuiltinHandler() func(ctx context.Context, name string, args map[string]any) (string, error) {
+	return a.makeBuiltinHandlerFor(nil, nil)
+}
+
+// makeBuiltinHandlerFor builds the builtin dispatch closure bound to a
+// live turn and its per-turn deferred tool set (issue #540). The binding
+// exists solely for builtin__activate_tools, which appends the requested
+// deferred groups to turn.Tools so the tool loop's next iteration offers
+// them within the same turn. A nil turn (e.g. the subagent dispatch path)
+// makes activation refuse honestly.
+func (a *Agent) makeBuiltinHandlerFor(turn *agentcore.Turn, deferred []agentcore.Tool) func(ctx context.Context, name string, args map[string]any) (string, error) {
 	return func(ctx context.Context, name string, args map[string]any) (string, error) {
 		switch name {
+		case ActivateToolsName:
+			return a.handleActivateTools(turn, deferred, args)
 		case "builtin__spawn_agent":
 			return a.handleSpawnAgent(ctx, args)
 		case "builtin__research_status":
@@ -2602,7 +2611,7 @@ func renderCarryoverContext(carryover []*store.Message) string {
 	return b.String()
 }
 
-func (a *Agent) buildMessages(ctx context.Context, history, carryover []*store.Message, currentMessage string) []llm.Message {
+func (a *Agent) buildMessages(ctx context.Context, history, carryover []*store.Message, currentMessage string, deferredTools []agentcore.Tool) []llm.Message {
 	var msgs []llm.Message
 
 	// Build always-inject family-state and per-user memory snapshots once,
@@ -2763,6 +2772,13 @@ func (a *Agent) buildMessages(ctx context.Context, history, carryover []*store.M
 			// Gateway and HardBlocked left empty for now — wired by future PRs
 			// that thread gateway and policy info through Agent.
 		})
+	}
+
+	// Progressive tool disclosure (issue #540): append the compact catalog
+	// of deferred tool groups so the model knows activate_tools can load
+	// them. No schemas ride in the prompt — only group names + tool names.
+	if cat := renderToolCatalog(deferredTools); cat != "" {
+		systemPrompt += "\n\n" + cat
 	}
 
 	msgs = append(msgs, llm.Message{Role: "system", Content: systemPrompt})
