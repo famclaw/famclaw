@@ -52,6 +52,27 @@ type Router struct {
 
 	pendingMu   sync.Mutex
 	pendingRegs map[string]*pendingRegistration
+
+	// Inbound coalescing (issue #535): rapid consecutive plain-text
+	// messages from the same user in the same channel are joined into
+	// a single agent turn. See dispatchTurn.
+	debounceMu   sync.Mutex
+	pendingTurns map[string]*pendingTurn
+	// afterFn schedules f to run after d; returns a stop function.
+	// Injectable so tests drive the debounce window deterministically.
+	afterFn func(d time.Duration, f func()) (stop func())
+}
+
+// pendingTurn is the coalescing buffer for one (gateway, user, channel)
+// key. Every inbound Handle that joins the turn blocks on its own waiter
+// channel; when the debounce window elapses the joined message is
+// dispatched once and the full reply goes to the first waiter, the rest
+// receive an empty ack (gateways skip empty replies).
+type pendingTurn struct {
+	userName string
+	msg      Message
+	waiters  []chan Reply
+	stop     func()
 }
 
 // UpdateConfig replaces the router's configuration with the provided config.
@@ -102,6 +123,12 @@ func NewRouter(
 		configPath:  configPath,
 		transcriber: transcriber,
 		pendingRegs: make(map[string]*pendingRegistration),
+
+		pendingTurns: make(map[string]*pendingTurn),
+		afterFn: func(d time.Duration, f func()) func() {
+			timer := time.AfterFunc(d, f)
+			return func() { timer.Stop() }
+		},
 	}
 	// Session pool dispatches heavy work (classify → policy → LLM) per-user
 	r.pool = NewSessionPool(ctx, r.process)
@@ -133,8 +160,107 @@ func (r *Router) Handle(ctx context.Context, msg Message) Reply {
 		return Reply{Text: identity.UnknownAccountMessage(), PolicyAction: "onboarding"}
 	}
 
-	// ── Step 2: Dispatch to per-user session (heavy work serialized per user)
-	return r.pool.Dispatch(ctx, user.Name, msg)
+	// ── Step 2: Dispatch to per-user session (heavy work serialized per user),
+	// coalescing rapid consecutive messages into a single agent turn.
+	return r.dispatchTurn(ctx, user.Name, msg)
+}
+
+// debounceKey identifies the coalescing unit: one user in one channel.
+// Different users, gateways, or channels never coalesce.
+func debounceKey(gateway, externalID, groupID string) string {
+	return gateway + "\x00" + externalID + "\x00" + groupID
+}
+
+// coalescable reports whether msg may be joined with a pending turn.
+// Messages with attachments or leading "/" commands (and empty texts)
+// are never coalesced — they dispatch on their own.
+func coalescable(msg Message) bool {
+	if len(msg.Attachments) > 0 {
+		return false
+	}
+	text := strings.TrimSpace(msg.Text)
+	if text == "" {
+		return false
+	}
+	return !strings.HasPrefix(text, "/")
+}
+
+// dispatchTurn delivers msg to the per-user session pool, joining it with
+// any still-pending plain-text message from the same user in the same
+// channel (issue #535). When the configured window (gateways.
+// message_debounce_ms, default 2s, 0 disables) elapses with no newer
+// message, the joined text runs through the pipeline as ONE agent turn;
+// the full reply goes to the first waiter and later waiters receive an
+// empty ack. Non-coalescable messages flush any pending turn first so
+// reply order always matches message order.
+func (r *Router) dispatchTurn(ctx context.Context, userName string, msg Message) Reply {
+	key := debounceKey(msg.Gateway, msg.ExternalID, msg.GroupID)
+
+	if r.cfg.Gateways.MessageDebounce() <= 0 || !coalescable(msg) {
+		r.firePending(key)
+		return r.pool.Dispatch(ctx, userName, msg)
+	}
+
+	r.debounceMu.Lock()
+	entry, ok := r.pendingTurns[key]
+	if !ok {
+		entry = &pendingTurn{userName: userName, msg: msg}
+		r.pendingTurns[key] = entry
+	} else {
+		entry.msg.Text = entry.msg.Text + "\n" + msg.Text
+	}
+	replyCh := make(chan Reply, 1)
+	entry.waiters = append(entry.waiters, replyCh)
+	if entry.stop != nil {
+		entry.stop()
+	}
+	entry.stop = r.afterFn(r.cfg.Gateways.MessageDebounce(), func() { r.firePending(key) })
+	r.debounceMu.Unlock()
+
+	select {
+	case reply := <-replyCh:
+		return reply
+	case <-ctx.Done():
+		return Reply{Text: "Request timed out.", PolicyAction: "error"}
+	}
+}
+
+// firePending delivers the pending turn for key (if any) now. Called by
+// the debounce timer and before any non-coalescable message so ordering
+// is preserved.
+func (r *Router) firePending(key string) {
+	r.debounceMu.Lock()
+	entry, ok := r.pendingTurns[key]
+	if ok {
+		delete(r.pendingTurns, key)
+		if entry.stop != nil {
+			entry.stop()
+			entry.stop = nil
+		}
+	}
+	r.debounceMu.Unlock()
+	if !ok {
+		return
+	}
+
+	reply := r.pool.Dispatch(context.Background(), entry.userName, entry.msg)
+	delivered := false
+	for _, ch := range entry.waiters {
+		if !delivered {
+			select {
+			case ch <- reply:
+				delivered = true
+			default:
+				// Waiter already timed out — its reply is dropped.
+			}
+			continue
+		}
+		// Later joiners get an empty ack; gateways skip empty replies.
+		select {
+		case ch <- Reply{}:
+		default:
+		}
+	}
 }
 
 // process handles the heavy pipeline: classify → policy → LLM.

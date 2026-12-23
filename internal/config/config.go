@@ -346,6 +346,29 @@ type InferenceConfig struct {
 type GatewaysConfig struct {
 	Telegram TelegramConfig  `yaml:"telegram"`
 	Discord  DiscordGWConfig `yaml:"discord"`
+	// MessageDebounceMS is the inbound coalescing window: rapid
+	// consecutive plain-text messages from the same user in the same
+	// channel are joined with a newline into a single agent turn
+	// (issue #535). Unset (nil) defaults to DefaultMessageDebounceMS;
+	// explicit 0 disables coalescing. Messages with attachments or
+	// leading "/" commands are never coalesced.
+	MessageDebounceMS *int `yaml:"message_debounce_ms,omitempty"`
+}
+
+// DefaultMessageDebounceMS is the coalescing window applied when
+// gateways.message_debounce_ms is unset.
+const DefaultMessageDebounceMS = 2000
+
+// MessageDebounce returns the configured inbound coalescing window.
+// Unset uses DefaultMessageDebounceMS; <= 0 disables coalescing.
+func (g GatewaysConfig) MessageDebounce() time.Duration {
+	if g.MessageDebounceMS == nil {
+		return DefaultMessageDebounceMS * time.Millisecond
+	}
+	if *g.MessageDebounceMS <= 0 {
+		return 0
+	}
+	return time.Duration(*g.MessageDebounceMS) * time.Millisecond
 }
 
 type TelegramConfig struct {

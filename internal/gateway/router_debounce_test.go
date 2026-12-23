@@ -1,0 +1,253 @@
+package gateway
+
+import (
+	"context"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/famclaw/famclaw/internal/config"
+	"github.com/famclaw/famclaw/internal/identity"
+)
+
+// msPtr is a helper for *int config fields.
+func msPtr(v int) *int { return &v }
+
+func disabledDebounce() *int { return msPtr(0) }
+
+// manualDebounce replaces Router.afterFn with a deterministic scheduler:
+// each scheduled callback is pushed to `scheduled` for the test to fire
+// on demand — no sleeps, no real timers.
+type manualDebounce struct {
+	scheduled chan func()
+}
+
+func (m *manualDebounce) afterFn(d time.Duration, f func()) func() {
+	m.scheduled <- f
+	return func() {}
+}
+
+// nextFired blocks until a debounce callback has been scheduled.
+func nextFired(t *testing.T, m *manualDebounce) func() {
+	t.Helper()
+	select {
+	case f := <-m.scheduled:
+		return f
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for debounce callback")
+		return nil
+	}
+}
+
+// handleAsync runs router.Handle in a goroutine and returns a channel
+// that receives the reply.
+func handleAsync(router *Router, msg Message) <-chan Reply {
+	ch := make(chan Reply, 1)
+	go func() { ch <- router.Handle(context.Background(), msg) }()
+	return ch
+}
+
+func waitReply(t *testing.T, ch <-chan Reply, want string) Reply {
+	t.Helper()
+	select {
+	case r := <-ch:
+		if r.Text != want {
+			t.Errorf("reply text = %q, want %q", r.Text, want)
+		}
+		return r
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for reply")
+		return Reply{}
+	}
+}
+
+// recordingChat captures the text of every chatFn invocation in order.
+type recordingChat struct {
+	mu    sync.Mutex
+	texts []string
+}
+
+func (rc *recordingChat) fn(ctx context.Context, user *config.UserConfig, text string, msgCtx MsgContext) (string, error) {
+	rc.mu.Lock()
+	rc.texts = append(rc.texts, text)
+	rc.mu.Unlock()
+	return "echo: " + text, nil
+}
+
+func (rc *recordingChat) all() []string {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	out := make([]string, len(rc.texts))
+	copy(out, rc.texts)
+	return out
+}
+
+func setupDebounceRouter(t *testing.T, windowMS int, rc *recordingChat) (*Router, *identity.Store, *manualDebounce) {
+	t.Helper()
+	router, identStore := setupRouter(t, rc.fn)
+	router.cfg.Gateways.MessageDebounceMS = msPtr(windowMS)
+	m := &manualDebounce{scheduled: make(chan func(), 8)}
+	router.afterFn = m.afterFn
+	return router, identStore, m
+}
+
+func TestDebounceSingleMessageDispatchesAfterWindow(t *testing.T) {
+	rc := &recordingChat{}
+	router, identStore, m := setupDebounceRouter(t, 2000, rc)
+	identStore.LinkAccount("emma", "telegram", "emma-123")
+	identStore.LinkAccount("lucas", "telegram", "lucas-123")
+
+	replyCh := handleAsync(router, Message{
+		Gateway: "telegram", ExternalID: "emma-123", Text: "hello",
+	})
+
+	nextFired(t, m)() // window elapses with no follow-up
+
+	waitReply(t, replyCh, "echo: hello")
+	got := rc.all()
+	if len(got) != 1 || got[0] != "hello" {
+		t.Fatalf("chatFn calls = %v, want [hello]", got)
+	}
+}
+
+func TestDebounceCoalescesConsecutiveMessages(t *testing.T) {
+	rc := &recordingChat{}
+	router, identStore, m := setupDebounceRouter(t, 2000, rc)
+	identStore.LinkAccount("emma", "telegram", "emma-123")
+	identStore.LinkAccount("lucas", "telegram", "lucas-123")
+
+	first := handleAsync(router, Message{
+		Gateway: "telegram", ExternalID: "emma-123", Text: "hello",
+	})
+	nextFired(t, m) // first message opened the window
+	second := handleAsync(router, Message{
+		Gateway: "telegram", ExternalID: "emma-123", Text: "and also one more thing",
+	})
+	nextFired(t, m)() // window elapses after the addendum
+
+	waitReply(t, first, "echo: hello\nand also one more thing")
+	waitReply(t, second, "") // joiner gets an empty ack
+	got := rc.all()
+	if len(got) != 1 || got[0] != "hello\nand also one more thing" {
+		t.Fatalf("chatFn calls = %v, want one joined turn", got)
+	}
+}
+
+func TestDebounceCrossUserIsolation(t *testing.T) {
+	rc := &recordingChat{}
+	router, identStore, m := setupDebounceRouter(t, 2000, rc)
+	identStore.LinkAccount("emma", "telegram", "emma-123")
+	identStore.LinkAccount("lucas", "telegram", "lucas-123")
+
+	emma := handleAsync(router, Message{
+		Gateway: "telegram", ExternalID: "emma-123", Text: "emma msg",
+	})
+	lucas := handleAsync(router, Message{
+		Gateway: "telegram", ExternalID: "lucas-123", Text: "lucas msg",
+	})
+	nextFired(t, m)()
+	nextFired(t, m)()
+
+	waitReply(t, emma, "echo: emma msg")
+	waitReply(t, lucas, "echo: lucas msg")
+	got := rc.all()
+	if len(got) != 2 {
+		t.Fatalf("chatFn calls = %v, want two separate turns", got)
+	}
+	for _, txt := range got {
+		if txt == "emma msg\nlucas msg" || txt == "lucas msg\nemma msg" {
+			t.Fatalf("cross-user coalescing must never happen, got %q", txt)
+		}
+	}
+}
+
+func TestDebounceCrossChannelIsolation(t *testing.T) {
+	rc := &recordingChat{}
+	router, identStore, m := setupDebounceRouter(t, 2000, rc)
+	identStore.LinkAccount("emma", "telegram", "emma-123")
+	identStore.LinkAccount("lucas", "telegram", "lucas-123")
+
+	dm := handleAsync(router, Message{
+		Gateway: "telegram", ExternalID: "emma-123", Text: "dm msg",
+	})
+	group := handleAsync(router, Message{
+		Gateway: "telegram", ExternalID: "emma-123", GroupID: "grp-1", Text: "group msg",
+	})
+	nextFired(t, m)()
+	nextFired(t, m)()
+
+	waitReply(t, dm, "echo: dm msg")
+	waitReply(t, group, "echo: group msg")
+	got := rc.all()
+	if len(got) != 2 {
+		t.Fatalf("chatFn calls = %v, want two separate turns", got)
+	}
+}
+
+func TestDebounceAttachmentsAndCommandsNeverCoalesce(t *testing.T) {
+	tests := []struct {
+		name string
+		msg  Message
+	}{
+		{"attachment", Message{
+			Gateway: "telegram", ExternalID: "emma-123", Text: "look at this",
+			Attachments: []Attachment{{Type: "image", Data: "abc", MIMEType: "image/png"}},
+		}},
+		{"command", Message{
+			Gateway: "telegram", ExternalID: "emma-123", Text: "/skill list",
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rc := &recordingChat{}
+			router, identStore, m := setupDebounceRouter(t, 2000, rc)
+			identStore.LinkAccount("emma", "telegram", "emma-123")
+
+			pending := handleAsync(router, Message{
+				Gateway: "telegram", ExternalID: "emma-123", Text: "pending text",
+			})
+			nextFired(t, m) // window open, not yet fired
+
+			direct := handleAsync(router, tc.msg) // flushes the pending turn first
+			waitReply(t, direct, "echo: "+tc.msg.Text)
+			waitReply(t, pending, "echo: pending text")
+
+			got := rc.all()
+			if len(got) != 2 || got[0] != "pending text" || got[1] != tc.msg.Text {
+				t.Fatalf("chatFn calls = %v, want [pending text %q] in order", got, tc.msg.Text)
+			}
+		})
+	}
+}
+
+func TestDebounceDisabledDispatchesImmediately(t *testing.T) {
+	rc := &recordingChat{}
+	router, identStore, m := setupDebounceRouter(t, 0, rc)
+	identStore.LinkAccount("emma", "telegram", "emma-123")
+
+	replyCh := handleAsync(router, Message{
+		Gateway: "telegram", ExternalID: "emma-123", Text: "hello",
+	})
+	waitReply(t, replyCh, "echo: hello")
+	select {
+	case <-m.scheduled:
+		t.Fatal("no debounce window should be scheduled when disabled")
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+func TestDebounceDefaultWindowIsConfigured(t *testing.T) {
+	rc := &recordingChat{}
+	router, identStore := setupRouter(t, rc.fn)
+	// setupRouter disables debounce; restore the package default (nil → 2s).
+	router.cfg.Gateways.MessageDebounceMS = nil
+	m := &manualDebounce{scheduled: make(chan func(), 8)}
+	router.afterFn = m.afterFn
+	identStore.LinkAccount("emma", "telegram", "emma-123")
+
+	replyCh := handleAsync(router, Message{
+		Gateway: "telegram", ExternalID: "emma-123", Text: "hello",
+	})
+	nextFired(t, m)()
+	waitReply(t, replyCh, "echo: hello")
+}
