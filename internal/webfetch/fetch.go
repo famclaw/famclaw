@@ -124,10 +124,23 @@ var challengeMarkers = []string{
 // script tag is usually larger.
 const challengeShellMaxBytes = 2048
 
+// challengeShellExclusions are markers of ORDINARY tiny pages (client-side
+// rendered SPA roots, image galleries, meta-refresh redirects, noscript
+// fallbacks). A small script-carrying body containing any of them is not
+// classified as a challenge shell, so legitimate text-free pages keep the
+// previous success-with-empty-text behavior.
+var challengeShellExclusions = []string{
+	"<div",
+	"<img",
+	"<noscript",
+	"<meta http-equiv",
+}
+
 // looksLikeChallengeShell reports whether a text-free HTML body is a
 // JavaScript challenge shell rather than an ordinary text-free page (e.g.
-// image-only pages, meta-refresh stubs). It requires either a known challenge
-// marker or a very small body carrying at least one <script> tag.
+// image-only pages, meta-refresh stubs, SPA roots). It requires either a
+// known challenge marker, or a very small body carrying a <script> tag
+// with no ordinary page markup (see challengeShellExclusions).
 func looksLikeChallengeShell(body []byte) bool {
 	lower := strings.ToLower(string(body))
 	for _, m := range challengeMarkers {
@@ -135,7 +148,15 @@ func looksLikeChallengeShell(body []byte) bool {
 			return true
 		}
 	}
-	return len(body) <= challengeShellMaxBytes && strings.Contains(lower, "<script")
+	if len(body) > challengeShellMaxBytes || !strings.Contains(lower, "<script") {
+		return false
+	}
+	for _, x := range challengeShellExclusions {
+		if strings.Contains(lower, x) {
+			return false
+		}
+	}
+	return true
 }
 
 // NewHostNotAllowedError creates a HostNotAllowedError for the given host
