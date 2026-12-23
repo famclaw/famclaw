@@ -1114,10 +1114,26 @@ func (d *DB) SaveMessage(convID, userName, role, content, category, policyAction
 }
 
 func (d *DB) GetConversationHistory(convID string, limit int) ([]*Message, error) {
-	rows, err := d.sql.Query(`
+	return d.getConversationMessages(convID, nil, limit)
+}
+
+// getConversationMessages returns up to limit messages of convID in
+// chronological order. When since is non-nil, only messages created at or
+// after that time are considered (the tail is still the MOST RECENT ones
+// within the window).
+func (d *DB) getConversationMessages(convID string, since *time.Time, limit int) ([]*Message, error) {
+	q := `
 		SELECT id, conversation_id, role, content, gateway, COALESCE(category,''), COALESCE(policy_action,''), created_at
-		FROM messages WHERE conversation_id=?
-		ORDER BY created_at DESC, id DESC LIMIT ?`, convID, limit)
+		FROM messages WHERE conversation_id=?`
+	args := []any{convID}
+	if since != nil {
+		q += ` AND created_at >= ?`
+		args = append(args, since.Format("2006-01-02 15:04:05"))
+	}
+	q += ` ORDER BY created_at DESC, id DESC LIMIT ?`
+	args = append(args, limit)
+
+	rows, err := d.sql.Query(q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1137,6 +1153,34 @@ func (d *DB) GetConversationHistory(convID string, limit int) ([]*Message, error
 		msgs[i], msgs[j] = msgs[j], msgs[i]
 	}
 	return msgs, rows.Err()
+}
+
+// PreviousConversationTail returns a bounded, chronological tail of the most
+// recent messages from the user's immediately preceding conversation on the
+// same gateway channel (same user_name + gateway, different conversation_id),
+// considering only messages created at or after since. It powers the
+// conversation-rollover carry-over (issue #534): when the idle-gap rule
+// starts a fresh conversation, a short follow-up like "you didn't open any
+// of the links" still has the previous night's turns as read-only context.
+//
+// Returns (nil, nil) when the user has no prior message on that gateway or
+// nothing within the window. Messages from other users or other gateways are
+// never returned — isolation is enforced by the query, not by callers.
+func (d *DB) PreviousConversationTail(ctx context.Context, userName, gateway, currentConvID string, since time.Time, limit int) ([]*Message, error) {
+	var prevConvID string
+	err := d.sql.QueryRowContext(ctx, `
+		SELECT m.conversation_id FROM messages m
+		JOIN conversations c ON c.id = m.conversation_id
+		WHERE c.user_name = ? AND m.gateway = ? AND m.conversation_id != ?
+		ORDER BY m.created_at DESC, m.id DESC LIMIT 1`,
+		userName, gateway, currentConvID).Scan(&prevConvID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("querying previous conversation for %q: %w", userName, err)
+	}
+	return d.getConversationMessages(prevConvID, &since, limit)
 }
 
 // RecentMessagesByUser returns the most recent messages for a specific user across all conversations.

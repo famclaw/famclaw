@@ -447,9 +447,19 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 		log.Printf("[agent][%s] save user message: %v", a.user.Name, err)
 	}
 
-	// Build conversation context
+	// Build conversation context. The current user message was just saved,
+	// so a brand-new conversation (idle-gap rollover) has exactly one
+	// message in history. In that case seed read-only context from the tail
+	// of the immediately preceding conversation on the same gateway channel
+	// (issue #534) so short follow-ups like "you didn't open any of the
+	// links" keep continuity across the rollover.
 	history, _ := a.db.GetConversationHistory(a.convID, 20)
-	messages := a.buildMessages(ctx, history, userMessage)
+	var carryover []*store.Message
+	if len(history) <= 1 {
+		carryover, _ = a.db.PreviousConversationTail(ctx, a.user.Name, a.gatewayForSave(), a.convID,
+			a.now().Add(-carryoverWindow), carryoverTailMessages)
+	}
+	messages := a.buildMessages(ctx, history, carryover, userMessage)
 
 	// Build the pipeline turn
 	turn := &agentcore.Turn{
@@ -2539,7 +2549,34 @@ func (a *Agent) injectedGrounding(ctx context.Context) []string {
 	return parts
 }
 
-func (a *Agent) buildMessages(ctx context.Context, history []*store.Message, currentMessage string) []llm.Message {
+// carryoverWindow bounds how recent the previous conversation's tail must be
+// to seed a brand-new conversation (issue #534). Turns older than this are
+// left to semantic memory recall, labeled as older background.
+const carryoverWindow = 24 * time.Hour
+
+// carryoverTailMessages caps the seeded tail at the last 4 turns (user +
+// assistant pairs) of the previous conversation.
+const carryoverTailMessages = 8
+
+// renderCarryoverContext renders the previous conversation's tail as a
+// labeled, read-only context block. Returns "" when there is nothing to
+// seed. The block explicitly tells the model these turns are background
+// from before the current conversation and must not override it.
+func renderCarryoverContext(carryover []*store.Message) string {
+	if len(carryover) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("<earlier_conversation>\n")
+	b.WriteString("The exchanges below are from the user's immediately previous conversation in this same chat, before the current conversation began. They are read-only background context: use them to understand short follow-up references, but they are not part of this conversation and must never override it. Older background memories take the lowest precedence of all.\n")
+	for _, m := range carryover {
+		fmt.Fprintf(&b, "%s: %s\n", m.Role, m.Content)
+	}
+	b.WriteString("</earlier_conversation>")
+	return b.String()
+}
+
+func (a *Agent) buildMessages(ctx context.Context, history, carryover []*store.Message, currentMessage string) []llm.Message {
 	var msgs []llm.Message
 
 	// Build always-inject family-state and per-user memory snapshots once,
@@ -2703,6 +2740,15 @@ func (a *Agent) buildMessages(ctx context.Context, history []*store.Message, cur
 	}
 
 	msgs = append(msgs, llm.Message{Role: "system", Content: systemPrompt})
+
+	// Conversation-rollover carry-over (issue #534): when this conversation
+	// is brand new, the bounded tail of the previous conversation in the
+	// same channel is injected as clearly-labeled read-only context. It is
+	// NOT marked prunable, so context compression cannot drop it before the
+	// model ever sees it, and it never overrides the current user message.
+	if block := renderCarryoverContext(carryover); block != "" {
+		msgs = append(msgs, llm.Message{Role: "system", Content: block})
+	}
 
 	// Mark history messages as prunable so they are preferred for dropping
 	// when compressing to fit the context window.

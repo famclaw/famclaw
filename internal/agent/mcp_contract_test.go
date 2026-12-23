@@ -744,7 +744,7 @@ func TestBuildMessagesAdvertisesConfiguredMCPTools(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	msgs := a.buildMessages(context.Background(), nil, "add an event tomorrow 7pm")
+	msgs := a.buildMessages(context.Background(), nil, nil, "add an event tomorrow 7pm")
 	sys := firstSystemPrompt(msgs)
 	if sys == "" {
 		t.Fatal("no system message in buildMessages output")

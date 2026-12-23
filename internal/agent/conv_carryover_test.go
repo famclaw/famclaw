@@ -1,0 +1,309 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/famclaw/famclaw/internal/classifier"
+	"github.com/famclaw/famclaw/internal/config"
+	"github.com/famclaw/famclaw/internal/gateway"
+	"github.com/famclaw/famclaw/internal/llm"
+	"github.com/famclaw/famclaw/internal/policy"
+	"github.com/famclaw/famclaw/internal/store"
+)
+
+// carryoverTestAgent builds an agent over a fresh temp DB with an explicit
+// MsgContext, mirroring the gateway-router wiring (production passes ConvID
+// computed via the idle-gap rule; see internal/store.ConversationID).
+func carryoverTestAgent(t *testing.T, msgCtx gateway.MsgContext) *Agent {
+	t.Helper()
+	db, err := store.Open(filepath.Join(t.TempDir(), "carryover.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	ev, err := policy.NewEvaluator("", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{
+		LLM: config.LLMConfig{Model: "test", Temperature: 0.7, MaxResponseTokens: 100},
+		Users: []config.UserConfig{
+			{Name: "parent", DisplayName: "Parent", Role: "parent"},
+		},
+	}
+	a, err := NewAgent(&cfg.Users[0], cfg, nil, ev, classifier.New(), db, AgentDeps{MsgContext: msgCtx})
+	if err != nil {
+		t.Fatalf("NewAgent: %v", err)
+	}
+	return a
+}
+
+func seedConversation(t *testing.T, db *store.DB, convID, userName, gatewayName string, msgs [][2]string, createdAt *time.Time) {
+	t.Helper()
+	for _, m := range msgs {
+		if err := db.SaveMessage(convID, userName, m[0], m[1], "", "allow", gatewayName); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if createdAt != nil {
+		// Backdate every seeded message so the >24h expiry path is exercised.
+		if _, err := db.SQL().Exec(`UPDATE messages SET created_at = ? WHERE conversation_id = ?`,
+			createdAt.Format("2006-01-02 15:04:05"), convID); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestPreviousConversationTail(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "tail.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := context.Background()
+	now := time.Now()
+	old := now.Add(-25 * time.Hour)
+
+	tailMsgs := [][2]string{
+		{"user", "what links did you find last night"},
+		{"assistant", "I found three links about the science fair"},
+		{"user", "open the second one"},
+		{"assistant", "I could not open it — it required a login"},
+	}
+	seedConversation(t, db, "conv-old", "parent", "telegram", tailMsgs, nil)
+	seedConversation(t, db, "conv-old-discord", "parent", "discord", [][2]string{
+		{"user", "discord secret question"}, {"assistant", "discord answer"},
+	}, nil)
+	seedConversation(t, db, "conv-old-bob", "bob", "telegram", [][2]string{
+		{"user", "bob question"}, {"assistant", "bob answer"},
+	}, nil)
+	seedConversation(t, db, "conv-stale", "parent", "telegram", [][2]string{
+		{"user", "stale question"}, {"assistant", "stale answer"},
+	}, &old)
+
+	tests := []struct {
+		name        string
+		userName    string
+		gatewayName string
+		currentConv string
+		since       time.Time
+		wantCount   int
+		wantContent string // substring expected in the tail; "" means no expectation
+	}{
+		{
+			name: "same channel rollover carries the recent tail",
+			userName: "parent", gatewayName: "telegram",
+			currentConv: "conv-new", since: now.Add(-24 * time.Hour),
+			wantCount: 4, wantContent: "science fair",
+		},
+		{
+			name: "never bleeds across gateways",
+			userName: "parent", gatewayName: "discord",
+			currentConv: "conv-new-d", since: now.Add(-24 * time.Hour),
+			wantCount: 2, wantContent: "discord answer",
+		},
+		{
+			name: "gateway with no prior conversation yields nothing",
+			userName: "parent", gatewayName: "whatsapp",
+			currentConv: "conv-new-w", since: now.Add(-24 * time.Hour),
+			wantCount: 0,
+		},
+		{
+			name: "never bleeds across users",
+			userName: "alice", gatewayName: "telegram",
+			currentConv: "conv-new-a", since: now.Add(-24 * time.Hour),
+			wantCount: 0,
+		},
+		{
+			name: "tail older than 24h expires",
+			userName: "parent", gatewayName: "telegram",
+			currentConv: "conv-new", since: now.Add(-24 * time.Hour),
+			wantCount: 0, wantContent: "",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// The stale conversation must be the ONLY prior telegram
+			// conversation when testing expiry, so run it against a fresh
+			// view: exclude conv-old by querying with a currentConv that is
+			// itself the stale one's neighbor is not possible — instead the
+			// expiry case is covered by a dedicated fresh DB below.
+			got, err := db.PreviousConversationTail(ctx, tc.userName, tc.gatewayName, tc.currentConv, tc.since, 8)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.name == "tail older than 24h expires" {
+				// conv-old is fresher and wins; verify expiry on a stale-only DB.
+				fdb, err := store.Open(filepath.Join(t.TempDir(), "stale.db"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = fdb.Close() })
+				seedConversation(t, fdb, "conv-stale-only", "parent", "telegram", [][2]string{
+					{"user", "stale question"}, {"assistant", "stale answer"},
+				}, &old)
+				got, err = fdb.PreviousConversationTail(ctx, "parent", "telegram", "conv-new", now.Add(-24*time.Hour), 8)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if len(got) != tc.wantCount {
+				t.Fatalf("got %d messages, want %d", len(got), tc.wantCount)
+			}
+			if tc.wantContent != "" {
+				found := false
+				for _, m := range got {
+					if strings.Contains(m.Content, tc.wantContent) {
+						found = true
+					}
+				}
+				if !found {
+					t.Errorf("tail missing content %q", tc.wantContent)
+				}
+			}
+		})
+	}
+}
+
+func TestBuildMessagesCarryoverBlock(t *testing.T) {
+	a := carryoverTestAgent(t, gateway.MsgContext{Gateway: "telegram", ConvID: "conv-new"})
+
+	carryover := []*store.Message{
+		{Role: "user", Content: "what links did you find last night"},
+		{Role: "assistant", Content: "I found three links about the science fair"},
+	}
+	msgs := a.buildMessages(context.Background(), nil, carryover, "you didn't open any of the links")
+
+	if len(msgs) < 2 {
+		t.Fatalf("expected carryover block after system prompt, got %d messages", len(msgs))
+	}
+	blk := msgs[1]
+	if blk.Role != "system" {
+		t.Fatalf("carryover must be a system-labeled block, got role %q", blk.Role)
+	}
+	if !strings.Contains(blk.Content, "<earlier_conversation>") {
+		t.Error("carryover block missing <earlier_conversation> label")
+	}
+	if !strings.Contains(blk.Content, "science fair") {
+		t.Error("carryover block missing previous turn content")
+	}
+	if !strings.Contains(blk.Content, "read-only background") {
+		t.Error("carryover block must be labeled read-only background context")
+	}
+	// The current user message must still be last and verbatim.
+	last := msgs[len(msgs)-1]
+	if last.Role != "user" || last.Content != "you didn't open any of the links" {
+		t.Errorf("current user message not preserved last: %+v", last)
+	}
+
+	// No carryover => no extra block (parity with prior behavior).
+	msgs2 := a.buildMessages(context.Background(), nil, nil, "hi")
+	for _, m := range msgs2 {
+		if strings.Contains(m.Content, "<earlier_conversation>") {
+			t.Error("empty carryover must not inject a block")
+		}
+	}
+}
+
+// TestChatSeedsRolloverConversation is the end-to-end wiring check: a brand
+// new conversation on telegram gets the previous night's telegram tail in
+// the LLM request, while a discord conversation never sees it.
+func TestChatSeedsRolloverConversation(t *testing.T) {
+	var gotBodies []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/tags" {
+			json.NewEncoder(w).Encode(map[string]any{"models": []map[string]string{{"name": "test"}}})
+			return
+		}
+		chunk := make([]byte, 65536)
+		n, _ := r.Body.Read(chunk)
+		gotBodies = append(gotBodies, string(chunk[:n]))
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"Got it — opening the second link now."},"finish_reason":"stop"}]}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	a := carryoverTestAgent(t, gateway.MsgContext{Gateway: "telegram", ConvID: "conv-new"})
+	a.llmClient = llm.NewClient(srv.URL, "test", "")
+
+	db := a.db
+	seedConversation(t, db, "conv-old", "parent", "telegram", [][2]string{
+		{"user", "what links did you find last night"},
+		{"assistant", "I found three links about the science fair"},
+	}, nil)
+
+	resp, err := a.Chat(context.Background(), "you didn't open any of the links", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Content == "" {
+		t.Fatal("empty response")
+	}
+	if len(gotBodies) == 0 {
+		t.Fatal("LLM server was never called")
+	}
+	if !strings.Contains(gotBodies[0], "science fair") {
+		t.Error("rollover follow-up did not carry the previous conversation tail into the LLM request")
+	}
+	// encoding/json HTML-escapes < as <, so match the unescaped tag name.
+	if !strings.Contains(gotBodies[0], "earlier_conversation") {
+		t.Error("carryover block label missing from LLM request")
+	}
+
+	// A discord conversation on the same user must NOT see the telegram tail.
+	gotBodies = nil
+	d := carryoverTestAgent(t, gateway.MsgContext{Gateway: "discord", ConvID: "conv-new-d"})
+	d.llmClient = llm.NewClient(srv.URL, "test", "")
+	if _, err := d.Chat(context.Background(), "hello", nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(gotBodies) > 0 && strings.Contains(gotBodies[0], "science fair") {
+		t.Error("carryover bled across gateways")
+	}
+}
+
+// TestChatNoCarryoverWhenConversationHasHistory guards the rollover
+// trigger: an established conversation (more than the just-saved current
+// message) must not re-seed the previous tail.
+func TestChatNoCarryoverWhenConversationHasHistory(t *testing.T) {
+	var gotBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/tags" {
+			json.NewEncoder(w).Encode(map[string]any{"models": []map[string]string{{"name": "test"}}})
+			return
+		}
+		chunk := make([]byte, 4096)
+		n, _ := r.Body.Read(chunk)
+		gotBody = string(chunk[:n])
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	a := carryoverTestAgent(t, gateway.MsgContext{Gateway: "telegram", ConvID: "conv-live"})
+	a.llmClient = llm.NewClient(srv.URL, "test", "")
+
+	seedConversation(t, a.db, "conv-old", "parent", "telegram", [][2]string{
+		{"user", "old topic"}, {"assistant", "old answer"},
+	}, nil)
+	// Establish conversation history in the CURRENT conversation first.
+	seedConversation(t, a.db, "conv-live", "parent", "telegram", [][2]string{
+		{"user", "first message here"}, {"assistant", "reply here"},
+	}, nil)
+
+	if _, err := a.Chat(context.Background(), "tell me more", nil); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(gotBody, "earlier_conversation") {
+		t.Error("established conversation must not re-seed the previous conversation tail")
+	}
+}
