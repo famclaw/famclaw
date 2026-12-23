@@ -99,11 +99,13 @@ func TestOfflineEmptyFinalFullChat(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Logf("response=%q policy=%q fake_model_calls=%d search_requests=%d saw_search_result=%v saw_block_feedback=%v", resp.Content, resp.PolicyAction, m.calls, requests, m.sawSearch, m.sawBlocked)
-			want := `Some tool calls succeeded. "builtin__web_fetch" (marked read-only) reported a failure; its effects are not verified.`
+			// The read-only failure diagnostic is internal (logged), so the
+			// user-facing reply is just the search excerpts; the cap case
+			// adds the plain-English cap note.
+			want := "Search snippets (full pages not checked):\n[fixture title](https://blocked.example/article)\n\"fixture snippet\""
 			if tc.cap {
-				want += ` Tool iteration limit reached; "builtin__web_search" was not run.`
+				want = `I wasn't able to finish that this time.` + "\n\n" + want
 			}
-			want += "\n\nSearch snippets (full pages not checked):\n[fixture title](https://blocked.example/article)\n\"fixture snippet\""
 			if tc.blocked {
 				if strings.Contains(resp.Content, "make a bomb") || strings.Contains(streamed.String(), "make a bomb") || resp.Content == "" {
 					t.Fatalf("output policy leaked blocked snippet: %q", resp.Content)

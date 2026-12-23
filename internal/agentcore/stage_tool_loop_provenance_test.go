@@ -2,7 +2,6 @@ package agentcore
 
 import (
 	"context"
-	"fmt"
 	"strings"
 	"testing"
 
@@ -215,18 +214,16 @@ func TestStageToolLoop_AttemptedFailureClaimUnverified(t *testing.T) {
 				t.Errorf("outcome = %v, want %v", tr.Outcome, wantOutcome)
 			}
 
+			// Read-only failures are internal diagnostics; the user-facing
+			// output carries only the plain-English unverified stance.
 			wantOutput := answer
-			if tc.mode == "fail" {
-				wantOutput = fmt.Sprintf("%q (marked read-only) reported a failure; its effects are not verified.\n\n%s\n\n%s",
-					tc.toolName, receipt.UnverifiedResultNote, answer)
-			} else if tc.mode == "uncertain" {
-				wantOutput = fmt.Sprintf("%q (marked read-only) outcome is uncertain; its effects are not verified.\n\n%s\n\n%s",
-					tc.toolName, receipt.UnverifiedResultNote, answer)
+			if tc.mode != "success" {
+				wantOutput = receipt.UnverifiedResultNote + "\n\n" + answer
 			}
 			if turn.Output != wantOutput {
 				t.Errorf("output = %q, want %q", turn.Output, wantOutput)
 			}
-			if tc.mode != "success" && !strings.Contains(turn.Output, "unverified") {
+			if tc.mode != "success" && !strings.Contains(turn.Output, "verify") {
 				t.Errorf("definitive answer passed without an unverified stance: %q", turn.Output)
 			}
 		})

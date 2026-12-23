@@ -151,7 +151,9 @@ func TestStageToolLoop_FalseCompletionNeutralization(t *testing.T) {
 					}
 				}
 			},
-			wantOutputContains:    `"builtin__web_search" (marked read-only) reported a failure; its effects are not verified.`,
+			// Read-only failure: the user gets the plain-English unverified
+			// stance; the state-machine prose stays in the audit log.
+			wantOutputContains:    "I couldn't verify that result",
 			wantOutputNotContains: "changes may",
 		},
 		{
@@ -534,7 +536,7 @@ func TestStageToolLoop_FalseCompletionNeutralization(t *testing.T) {
 					}
 				}
 			},
-			wantOutputExact: "\"builtin__fail\" reported a failure; some changes may still have occurred. Verify before trying again. Tool iteration limit reached; \"builtin__fail\" was not run.\n\nLet me check...",
+			wantOutputExact: "\"builtin__fail\" reported a failure; some changes may still have occurred. Verify before trying again. I wasn't able to finish that this time.\n\nLet me check...",
 		},
 	}
 
@@ -697,7 +699,7 @@ func TestShouldPrependFailureNote(t *testing.T) {
 }
 
 func TestOutcomeCapDisclosurePrecedesIntermediateText(t *testing.T) {
-	const capNote = `Tool iteration limit reached; "builtin__operation" was not run.`
+	const capNote = `I wasn't able to finish that this time.`
 	const warning = `"builtin__operation" reported a failure; some changes may still have occurred. Verify before trying again.`
 	for _, tc := range []struct {
 		name, text string

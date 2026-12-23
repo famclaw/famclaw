@@ -42,16 +42,14 @@ func TestFailedToolUnverifiedGate_RealChat(t *testing.T) {
 			toolName: "record_lookup",
 			mode:     "fail",
 			userMsg:  "Check my records.",
-			want: fmt.Sprintf("%q (marked read-only) reported a failure; its effects are not verified.\n\n%s\n\n%s",
-				"record_lookup", receipt.UnverifiedResultNote, failedAnswer),
+			want:     fmt.Sprintf("%s\n\n%s", receipt.UnverifiedResultNote, failedAnswer),
 		},
 		{
 			name:     "renamed_failed_tool_behaves_identically",
 			toolName: "record_lookup_v2",
 			mode:     "fail",
 			userMsg:  "Check my records.",
-			want: fmt.Sprintf("%q (marked read-only) reported a failure; its effects are not verified.\n\n%s\n\n%s",
-				"record_lookup_v2", receipt.UnverifiedResultNote, failedAnswer),
+			want:     fmt.Sprintf("%s\n\n%s", receipt.UnverifiedResultNote, failedAnswer),
 		},
 		{
 			name:     "successful_tool_answer_flows_unchanged",

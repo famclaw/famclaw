@@ -67,7 +67,7 @@ func TestOfflineSearchExcerptsPolicyAndBoundaries(t *testing.T) {
 			if strings.Contains(turn.Output, "fixture snippet") != tc.wantExcerpt {
 				t.Fatalf("unexpected output %q", turn.Output)
 			}
-			if tc.pendingWrite && !strings.Contains(turn.Output, `"builtin__file_write" was not run`) {
+			if tc.pendingWrite && !strings.Contains(turn.Output, "wasn't able to finish") {
 				t.Fatalf("missing pending disclosure %q", turn.Output)
 			}
 			if tc.priorWrite && !strings.Contains(turn.Output, "changes may have occurred") {

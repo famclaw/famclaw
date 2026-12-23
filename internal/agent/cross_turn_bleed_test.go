@@ -164,13 +164,16 @@ func TestCrossTurnFallbackNoStaleState(t *testing.T) {
 	if strings.Contains(resp2.Content, "fixture snippet") || strings.Contains(resp2.Content, "Search snippets") {
 		t.Fatalf("prior-turn search snippets bled into turn N reply: %q", resp2.Content)
 	}
-	// The terminal disclosure is honest either way: the iteration-limit note
-	// when the budget ran out, or the breaker's break summary when it
+	// The terminal disclosure is honest either way: the plain-English cap
+	// note when the budget ran out, or the breaker's break note when it
 	// terminated the loop early (remaining iterations were never spent, so
-	// an iteration-limit note would be inaccurate).
-	if !strings.Contains(resp2.Content, "Tool iteration limit reached") &&
-		!strings.Contains(resp2.Content, "Stopped calling") {
+	// a cap note would be inaccurate). State-machine jargon stays in logs.
+	if !strings.Contains(resp2.Content, "wasn't able to finish") &&
+		!strings.Contains(resp2.Content, "ran into repeated errors") {
 		t.Fatalf("turn N missing terminal failure disclosure: %q", resp2.Content)
+	}
+	if strings.Contains(resp2.Content, "Stopped calling") || strings.Contains(resp2.Content, "Tool iteration limit reached") {
+		t.Fatalf("turn N leaked state-machine jargon: %q", resp2.Content)
 	}
 
 	// Turn N+1: plain follow-up, zero tool calls. Turn N's failure banner
@@ -218,7 +221,7 @@ func TestCrossTurnCurrentTurnSnippetsStillWork(t *testing.T) {
 	if !strings.Contains(resp.Content, "Search snippets (full pages not checked)") || !strings.Contains(resp.Content, "fixture snippet") {
 		t.Fatalf("current-turn snippets missing from capped reply: %q", resp.Content)
 	}
-	if !strings.Contains(resp.Content, "Tool iteration limit reached") {
+	if !strings.Contains(resp.Content, "wasn't able to finish") {
 		t.Fatalf("iteration-limit disclosure missing: %q", resp.Content)
 	}
 }

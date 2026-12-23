@@ -1,13 +1,16 @@
 package agentcore
 
 import (
+	"bytes"
 	"context"
 	"errors"
-	"github.com/famclaw/famclaw/internal/config"
-	"github.com/famclaw/famclaw/internal/llm"
+	"log"
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/famclaw/famclaw/internal/config"
+	"github.com/famclaw/famclaw/internal/llm"
 )
 
 func TestBareBuiltinFailedRetryIsDeduplicated(t *testing.T) {
@@ -322,6 +325,10 @@ func TestReadOnlyIndexCacheWarmAllocations(t *testing.T) {
 }
 
 func TestToolLoopFinalWarningUsesCurrentToolMetadata(t *testing.T) {
+	var logs bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&logs)
+	defer log.SetOutput(old)
 	turn := newRebuildTurn("go")
 	chatter := newStubChatter(0)
 	stage := NewStageToolLoop(ToolLoopDeps{MaxIterations: 1, ClientFactory: func(*Turn) llm.Chatter { return chatter }, BuiltinHandler: func(context.Context, string, map[string]any) (string, error) {
@@ -331,8 +338,13 @@ func TestToolLoopFinalWarningUsesCurrentToolMetadata(t *testing.T) {
 	if err := stage(context.Background(), turn); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(turn.Output, "marked read-only") {
-		t.Fatalf("warning did not use changed metadata: %q", turn.Output)
+	// The read-only diagnostic now goes to the audit log, never the chat
+	// reply, and the user-facing warning must not claim mutation uncertainty.
+	if !strings.Contains(logs.String(), "marked read-only") {
+		t.Fatalf("internal notes did not use changed metadata: %q", logs.String())
+	}
+	if strings.Contains(turn.Output, "changes may") || strings.Contains(turn.Output, "marked read-only") {
+		t.Fatalf("read-only jargon leaked to user output: %q", turn.Output)
 	}
 }
 
