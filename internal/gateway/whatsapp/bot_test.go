@@ -705,3 +705,35 @@ func TestUndeclaredOversizeDroppedAfterDownload(t *testing.T) {
 		t.Errorf("text = %q, want caption preserved", got.Text)
 	}
 }
+
+// TestDispatchDuringDrainIsGated proves a message arriving while the shutdown
+// drain has latched closing is dropped instead of Add-ing on the WaitGroup
+// concurrently with Wait (runtime misuse that panics the process).
+func TestDispatchDuringDrainIsGated(t *testing.T) {
+	f := &fakeSession{loggedIn: true}
+	b := newTestBot(f)
+	b.closeMu.Lock()
+	b.closing = true
+	b.closeMu.Unlock()
+	called := false
+	b.handleEvent(context.Background(), textEvent("hi"), func(context.Context, gateway.Message) gateway.Reply {
+		called = true
+		return gateway.Reply{Text: "x"}
+	})
+	if called {
+		t.Error("message dispatched during drain window; want gated drop")
+	}
+	b.inFlight.Wait() // must not panic
+	// A fresh Start re-arms dispatch.
+	b.closeMu.Lock()
+	b.closing = false
+	b.closeMu.Unlock()
+	b.handleEvent(context.Background(), textEvent("hi"), func(context.Context, gateway.Message) gateway.Reply {
+		called = true
+		return gateway.Reply{}
+	})
+	b.inFlight.Wait()
+	if !called {
+		t.Error("message not dispatched after closing re-armed")
+	}
+}

@@ -60,6 +60,15 @@ type Bot struct {
 	// event dispatcher (which invokes handlers synchronously under a lock).
 	inFlight sync.WaitGroup
 
+	// closeMu guards closing: whatsmeow keeps delivering events until
+	// Disconnect runs (AFTER the drain), so a message arriving during the
+	// drain window could Add on the WaitGroup concurrently with Wait —
+	// runtime-documented misuse that panics. handleEvent checks the flag and
+	// Adds under the same mutex hold, and Start sets it before draining, so
+	// an Add can only ever race a not-yet-blocked Wait (legal) or be gated.
+	closeMu sync.Mutex
+	closing bool
+
 	handlerID  uint32
 	registered bool
 }
@@ -138,6 +147,11 @@ func (b *Bot) Name() string { return "whatsapp" }
 // Pairing renders a rotating QR code to stderr; a pairing timeout surfaces as
 // an error so the router's backoff loop retries with a fresh code.
 func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg gateway.Message) gateway.Reply) error {
+	// Re-arm dispatch: a previous clean shutdown latched closing=true, and
+	// the router's backoff loop re-enters Start on this same Bot.
+	b.closeMu.Lock()
+	b.closing = false
+	b.closeMu.Unlock()
 	b.registerHandler(ctx, handleMsg)
 	// Every error return tears the connection down: the router's backoff loop
 	// retries Start on this same Bot, and a live connection would both leak a
@@ -154,6 +168,13 @@ func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg
 	}
 	log.Printf("[whatsapp] connected")
 	<-ctx.Done()
+	// Latch closing BEFORE draining: whatsmeow still delivers events until
+	// Disconnect (after the drain), and an unguarded inFlight.Add concurrent
+	// with Wait panics the process. Gated dispatch drops late arrivals —
+	// they could not complete a turn before Disconnect anyway.
+	b.closeMu.Lock()
+	b.closing = true
+	b.closeMu.Unlock()
 	b.removeHandler()
 	b.drainInFlight()
 	b.client.Disconnect()
@@ -257,7 +278,14 @@ func renderQRCode(code string) {
 func (b *Bot) handleEvent(ctx context.Context, evt any, handleMsg func(ctx context.Context, msg gateway.Message) gateway.Reply) {
 	switch e := evt.(type) {
 	case *events.Message:
+		b.closeMu.Lock()
+		if b.closing {
+			b.closeMu.Unlock()
+			log.Printf("[whatsapp] dropping message received during shutdown drain")
+			return
+		}
 		b.inFlight.Add(1)
+		b.closeMu.Unlock()
 		go func() {
 			defer b.inFlight.Done()
 			// WithoutCancel: the server-lifetime ctx is cancelled at shutdown,
