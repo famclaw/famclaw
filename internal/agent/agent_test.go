@@ -2041,8 +2041,9 @@ func TestToolCallDrainEmptyBufferedTokens(t *testing.T) {
 }
 
 func TestBuildMessagesContextWindow(t *testing.T) {
-	// Set a small context window to trigger compression.
-	const maxContextTokens = 512
+	// Set a small context window to trigger compression. Sized to cover the
+	// default system prompt plus a few compressed history turns.
+	const maxContextTokens = 640
 	cfg := &config.Config{
 		LLM: config.LLMConfig{
 			MaxContextTokens:  maxContextTokens,
