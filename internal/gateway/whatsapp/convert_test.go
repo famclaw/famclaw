@@ -132,6 +132,11 @@ func TestExtractText(t *testing.T) {
 		{name: "plain conversation", msg: &waE2E.Message{Conversation: proto.String("hello")}, want: "hello"},
 		{name: "extended text (reply/quote)", msg: &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String("quoted body")}}, want: "quoted body"},
 		{name: "conversation wins over extended", msg: &waE2E.Message{Conversation: proto.String("a"), ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String("b")}}, want: "a"},
+		{name: "image caption", msg: &waE2E.Message{ImageMessage: &waE2E.ImageMessage{Caption: proto.String("is this safe for kids?")}}, want: "is this safe for kids?"},
+		{name: "audio caption", msg: &waE2E.Message{AudioMessage: &waE2E.AudioMessage{Caption: proto.String("voice note question")}}, want: "voice note question"},
+		{name: "video caption", msg: &waE2E.Message{VideoMessage: &waE2E.VideoMessage{Caption: proto.String("video caption")}}, want: "video caption"},
+		{name: "document caption", msg: &waE2E.Message{DocumentMessage: &waE2E.DocumentMessage{Caption: proto.String("doc caption")}}, want: "doc caption"},
+		{name: "conversation wins over caption", msg: &waE2E.Message{Conversation: proto.String("a"), ImageMessage: &waE2E.ImageMessage{Caption: proto.String("b")}}, want: "a"},
 		{name: "no text", msg: &waE2E.Message{}, want: ""},
 		{name: "nil message", msg: nil, want: ""},
 	}

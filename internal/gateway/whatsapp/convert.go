@@ -65,13 +65,28 @@ func hasMedia(m *waE2E.Message) bool {
 	return m.GetImageMessage() != nil || m.GetAudioMessage() != nil
 }
 
-// extractText pulls the text body from a WhatsApp message: plain conversation
-// text first, falling back to the quoted/reply body of extended-text messages.
+// extractText pulls the text body from a WhatsApp message. A photo/audio/video/
+// document caption lives in the media message's Caption field, not in
+// Conversation, so captions are checked as a fallback — otherwise a picture
+// sent with "is this safe for kids?" would reach the router with empty text.
 func extractText(m *waE2E.Message) string {
 	if t := m.GetConversation(); t != "" {
 		return t
 	}
-	return m.GetExtendedTextMessage().GetText()
+	if t := m.GetExtendedTextMessage().GetText(); t != "" {
+		return t
+	}
+	for _, caption := range []string{
+		m.GetImageMessage().GetCaption(),
+		m.GetAudioMessage().GetCaption(),
+		m.GetVideoMessage().GetCaption(),
+		m.GetDocumentMessage().GetCaption(),
+	} {
+		if caption != "" {
+			return caption
+		}
+	}
+	return ""
 }
 
 // prepareImage downscales a downloaded image for the multimodal path and
