@@ -181,34 +181,18 @@ func (a *Agent) roleAllowedTools() []agentcore.Tool {
 	return tools
 }
 
-// roleAllowedDeferredTools returns the subset of roleAllowedTools that
-// carries a Group — the tools activation can load on demand.
-func (a *Agent) roleAllowedDeferredTools() []agentcore.Tool {
-	var deferred []agentcore.Tool
-	for _, t := range a.roleAllowedTools() {
-		if t.Group != "" {
-			deferred = append(deferred, t)
-		}
-	}
-	return deferred
-}
-
-// toolGroupCatalog renders the system-prompt catalog of deferred groups,
-// or "" when no group is deferred for this user.
-func (a *Agent) toolGroupCatalog() string {
-	return renderToolCatalog(a.roleAllowedDeferredTools())
-}
-
 // handleActivateTools activates the requested deferred groups on the live
 // turn: every role-allowed tool of each named group is appended to
 // turn.Tools (unless already offered), so the tool loop's next iteration
-// offers them within this same turn. Candidates are computed from the
-// agent's own tool set AFTER the role gate — activation can never widen
-// what a role may call, and the per-call OPA tool_policy gate still
-// evaluates each activated tool individually.
+// offers them within this same turn. `deferred` is the per-turn deferred
+// set from partitionTools(roleAllowedTools()) — computed ONCE per turn
+// and passed in — so activation reuses the same already role-filtered,
+// fully populated definitions and never widens what a role may call; the
+// per-call OPA tool_policy gate still evaluates each activated tool
+// individually.
 //
 // turn == nil (e.g. the subagent dispatch path) is refused honestly.
-func (a *Agent) handleActivateTools(turn *agentcore.Turn, args map[string]any) (string, error) {
+func (a *Agent) handleActivateTools(turn *agentcore.Turn, deferred []agentcore.Tool, args map[string]any) (string, error) {
 	if turn == nil {
 		return "", fmt.Errorf("activate_tools is not available in this context")
 	}
@@ -216,7 +200,7 @@ func (a *Agent) handleActivateTools(turn *agentcore.Turn, args map[string]any) (
 	if err != nil {
 		return "", err
 	}
-	available := groupDeferred(a.roleAllowedDeferredTools())
+	available := groupDeferred(deferred)
 	if len(available) == 0 {
 		return "", fmt.Errorf("no deferred tool groups are available")
 	}
@@ -271,12 +255,13 @@ func (a *Agent) handleActivateTools(turn *agentcore.Turn, args map[string]any) (
 // activateDeferredByName is the ToolLoopDeps.ActivateDeferred hook: a
 // direct call to a deferred tool (the model read its name in the catalog
 // and skipped activate_tools) implicitly activates it on the live turn.
-// Both the bare and builtin__-prefixed spellings are tried. The tool must
-// pass the role gate first (roleAllowedDeferredTools), so implicit
-// activation can never widen what a role may call. Returns false when the
-// name matches nothing this role may use — the standard denial path then
-// runs unchanged.
-func (a *Agent) activateDeferredByName(turn *agentcore.Turn, name string) (string, bool) {
+// Both the bare and builtin__-prefixed spellings are tried. `deferred` is
+// the per-turn deferred set from partitionTools(roleAllowedTools()), so
+// the tool must have passed the role gate before it reaches here and
+// implicit activation can never widen what a role may call. Returns false
+// when the name matches nothing this role may use — the standard denial
+// path then runs unchanged.
+func (a *Agent) activateDeferredByName(turn *agentcore.Turn, deferred []agentcore.Tool, name string) (string, bool) {
 	if turn == nil {
 		return "", false
 	}
@@ -284,8 +269,6 @@ func (a *Agent) activateDeferredByName(turn *agentcore.Turn, name string) (strin
 	for _, t := range turn.Tools {
 		already[t.Name] = true
 	}
-	// One pool walk per call, not per candidate spelling.
-	deferred := a.roleAllowedDeferredTools()
 	for _, candidate := range []string{name, "builtin__" + name} {
 		for _, t := range deferred {
 			if t.Name != candidate || already[t.Name] {

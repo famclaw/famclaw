@@ -447,9 +447,21 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 		log.Printf("[agent][%s] save user message: %v", a.user.Name, err)
 	}
 
+	// Progressive tool disclosure (issue #540): compute the role-allowed
+	// tool set ONCE per turn and partition it — core tools ride the turn,
+	// grouped tools (admin, browser, MCP server toolsets) are deferred
+	// until the model calls builtin__activate_tools. The same slice feeds
+	// the prompt catalog and both activation paths, so there is exactly
+	// one pool walk per turn and no construction can drift.
+	// Role filtering happens BEFORE the split, so activation can never
+	// widen what a role may call; the per-call OPA tool_policy gate is
+	// unchanged.
+	allowedTools := a.roleAllowedTools()
+	coreTools, deferredTools := partitionTools(allowedTools)
+
 	// Build conversation context
 	history, _ := a.db.GetConversationHistory(a.convID, 20)
-	messages := a.buildMessages(ctx, history, userMessage)
+	messages := a.buildMessages(ctx, history, userMessage, deferredTools)
 
 	// Build the pipeline turn
 	turn := &agentcore.Turn{
@@ -480,28 +492,10 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 		return llm.NewClient(ep.BaseURL, ep.Model, ep.APIKey).WithTimeout(ep.Timeout).WithReasoningCache(a.reasoningCache)
 	}
 
-	// Populate available tools on the Turn with progressive disclosure
-	// (issue #540): tools carrying a Group (admin, browser, MCP server
-	// toolsets) are DEFERRED — withheld until the model calls
-	// builtin__activate_tools — so casual turns carry only the small core
-	// set instead of ~60 schemas. Role filtering happens BEFORE the split,
-	// so activation can never widen what a role may call; the per-call OPA
-	// tool_policy gate is unchanged.
-	// Single source of truth for role-allowed tools: roleAllowedDeferredTools
-	// (builtins + pool) also feeds the activation handler and the prompt
-	// catalog, so the turn partition and activation can never drift.
-	addTool := func(t agentcore.Tool) {
-		if t.Group != "" {
-			return // deferred; loaded on demand via activate_tools
-		}
-		turn.Tools = append(turn.Tools, t)
-	}
-	for _, t := range a.roleAllowedTools() {
-		addTool(t)
-	}
-	// When any group is deferred for this user, offer the lightweight
-	// activation tool so the model can load them mid-turn.
-	if len(a.roleAllowedDeferredTools()) > 0 {
+	// Populate the turn with the core tool set; deferred groups load on
+	// demand via activate_tools (or implicit activation on a direct call).
+	turn.Tools = append(turn.Tools, coreTools...)
+	if len(deferredTools) > 0 {
 		turn.Tools = append(turn.Tools, activateToolsDefinition())
 	}
 
@@ -532,13 +526,13 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 	// Wire builtin tool handler (spawn_agent, web_fetch, etc.), bound to
 	// this turn so builtin__activate_tools can extend turn.Tools mid-turn.
 	if len(a.builtinTools) > 0 || len(turn.Tools) > 0 {
-		deps.BuiltinHandler = a.makeBuiltinHandlerFor(turn)
+		deps.BuiltinHandler = a.makeBuiltinHandlerFor(turn, deferredTools)
 	}
 	// A direct call to a deferred tool (the model read its name in the
 	// catalog and skipped activate_tools) implicitly activates it for this
 	// turn instead of being denied — but only when the role may use it.
 	deps.ActivateDeferred = func(name string) (string, bool) {
-		return a.activateDeferredByName(turn, name)
+		return a.activateDeferredByName(turn, deferredTools, name)
 	}
 
 	// Wire runtime scanning if configured
@@ -888,19 +882,20 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 }
 
 func (a *Agent) makeBuiltinHandler() func(ctx context.Context, name string, args map[string]any) (string, error) {
-	return a.makeBuiltinHandlerFor(nil)
+	return a.makeBuiltinHandlerFor(nil, nil)
 }
 
 // makeBuiltinHandlerFor builds the builtin dispatch closure bound to a
-// live turn. The binding exists solely for builtin__activate_tools, which
-// appends the requested deferred groups to turn.Tools so the tool loop's
-// next iteration offers them within the same turn (issue #540). A nil
-// turn (e.g. the subagent dispatch path) makes activation refuse honestly.
-func (a *Agent) makeBuiltinHandlerFor(turn *agentcore.Turn) func(ctx context.Context, name string, args map[string]any) (string, error) {
+// live turn and its per-turn deferred tool set (issue #540). The binding
+// exists solely for builtin__activate_tools, which appends the requested
+// deferred groups to turn.Tools so the tool loop's next iteration offers
+// them within the same turn. A nil turn (e.g. the subagent dispatch path)
+// makes activation refuse honestly.
+func (a *Agent) makeBuiltinHandlerFor(turn *agentcore.Turn, deferred []agentcore.Tool) func(ctx context.Context, name string, args map[string]any) (string, error) {
 	return func(ctx context.Context, name string, args map[string]any) (string, error) {
 		switch name {
 		case ActivateToolsName:
-			return a.handleActivateTools(turn, args)
+			return a.handleActivateTools(turn, deferred, args)
 		case "builtin__spawn_agent":
 			return a.handleSpawnAgent(ctx, args)
 		case "builtin__research_status":
@@ -2553,7 +2548,7 @@ func (a *Agent) injectedGrounding(ctx context.Context) []string {
 	return parts
 }
 
-func (a *Agent) buildMessages(ctx context.Context, history []*store.Message, currentMessage string) []llm.Message {
+func (a *Agent) buildMessages(ctx context.Context, history []*store.Message, currentMessage string, deferredTools []agentcore.Tool) []llm.Message {
 	var msgs []llm.Message
 
 	// Build always-inject family-state and per-user memory snapshots once,
@@ -2719,7 +2714,7 @@ func (a *Agent) buildMessages(ctx context.Context, history []*store.Message, cur
 	// Progressive tool disclosure (issue #540): append the compact catalog
 	// of deferred tool groups so the model knows activate_tools can load
 	// them. No schemas ride in the prompt — only group names + tool names.
-	if cat := a.toolGroupCatalog(); cat != "" {
+	if cat := renderToolCatalog(deferredTools); cat != "" {
 		systemPrompt += "\n\n" + cat
 	}
 

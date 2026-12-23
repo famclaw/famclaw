@@ -160,6 +160,11 @@ func newDisclosureAgent(t *testing.T, role string, builtins []agentcore.Tool, ch
 	return a
 }
 
+func deferredFor(a *Agent, _ *agentcore.Turn) []agentcore.Tool {
+	_, deferred := partitionTools(a.roleAllowedTools())
+	return deferred
+}
+
 func TestHandleActivateTools(t *testing.T) {
 	t.Parallel()
 	builtins := []agentcore.Tool{
@@ -171,7 +176,7 @@ func TestHandleActivateTools(t *testing.T) {
 
 	t.Run("activates named group onto the turn", func(t *testing.T) {
 		turn := &agentcore.Turn{User: a.user, Tools: []agentcore.Tool{{Name: "builtin__get_family_state"}}}
-		out, err := a.handleActivateTools(turn, map[string]any{"groups": []any{"admin"}})
+		out, err := a.handleActivateTools(turn, deferredFor(a, turn), map[string]any{"groups": []any{"admin"}})
 		if err != nil {
 			t.Fatalf("handleActivateTools: %v", err)
 		}
@@ -191,7 +196,7 @@ func TestHandleActivateTools(t *testing.T) {
 
 	t.Run("activates all groups", func(t *testing.T) {
 		turn := &agentcore.Turn{User: a.user}
-		if _, err := a.handleActivateTools(turn, map[string]any{"groups": []any{ActivateAllGroups}}); err != nil {
+		if _, err := a.handleActivateTools(turn, deferredFor(a, turn), map[string]any{"groups": []any{ActivateAllGroups}}); err != nil {
 			t.Fatalf("handleActivateTools(all): %v", err)
 		}
 		names := make(map[string]bool)
@@ -205,10 +210,10 @@ func TestHandleActivateTools(t *testing.T) {
 
 	t.Run("already-active group is reported honestly", func(t *testing.T) {
 		turn := &agentcore.Turn{User: a.user}
-		if _, err := a.handleActivateTools(turn, map[string]any{"groups": []any{"admin"}}); err != nil {
+		if _, err := a.handleActivateTools(turn, deferredFor(a, turn), map[string]any{"groups": []any{"admin"}}); err != nil {
 			t.Fatalf("first activation: %v", err)
 		}
-		out, err := a.handleActivateTools(turn, map[string]any{"groups": []any{"admin"}})
+		out, err := a.handleActivateTools(turn, deferredFor(a, turn), map[string]any{"groups": []any{"admin"}})
 		if err != nil {
 			t.Fatalf("second activation: %v", err)
 		}
@@ -219,14 +224,14 @@ func TestHandleActivateTools(t *testing.T) {
 
 	t.Run("unknown group is an honest error", func(t *testing.T) {
 		turn := &agentcore.Turn{User: a.user}
-		_, err := a.handleActivateTools(turn, map[string]any{"groups": []any{"nope"}})
+		_, err := a.handleActivateTools(turn, deferredFor(a, turn), map[string]any{"groups": []any{"nope"}})
 		if err == nil || !strings.Contains(err.Error(), "unknown tool group") {
 			t.Fatalf("err = %v, want unknown tool group", err)
 		}
 	})
 
 	t.Run("nil turn refuses", func(t *testing.T) {
-		if _, err := a.handleActivateTools(nil, map[string]any{"groups": []any{"admin"}}); err == nil {
+		if _, err := a.handleActivateTools(nil, nil, map[string]any{"groups": []any{"admin"}}); err == nil {
 			t.Fatal("expected error for nil turn")
 		}
 	})
@@ -234,7 +239,7 @@ func TestHandleActivateTools(t *testing.T) {
 	t.Run("child role cannot activate parent-only group", func(t *testing.T) {
 		kid := newDisclosureAgent(t, "age_8_12", builtins, nil)
 		turn := &agentcore.Turn{User: kid.user}
-		_, err := kid.handleActivateTools(turn, map[string]any{"groups": []any{"admin"}})
+		_, err := kid.handleActivateTools(turn, deferredFor(kid, turn), map[string]any{"groups": []any{"admin"}})
 		if err == nil {
 			t.Fatal("expected child to be unable to activate admin group")
 		}
@@ -247,7 +252,7 @@ func TestHandleActivateTools(t *testing.T) {
 			{Name: "builtin__get_family_state", Description: "d", InputSchema: map[string]any{"type": "object"}, Source: "builtin"},
 		}, nil)
 		turn := &agentcore.Turn{User: a2.user}
-		if _, err := a2.handleActivateTools(turn, map[string]any{"groups": []any{"admin"}}); err == nil {
+		if _, err := a2.handleActivateTools(turn, deferredFor(a2, turn), map[string]any{"groups": []any{"admin"}}); err == nil {
 			t.Fatal("expected error when no deferred groups exist")
 		}
 	})
@@ -389,7 +394,7 @@ func TestActivatedMCPToolKeepsSchema(t *testing.T) {
 	a.pool = pool
 
 	turn := &agentcore.Turn{User: a.user}
-	if _, err := a.handleActivateTools(turn, map[string]any{"groups": []any{"mcp:records"}}); err != nil {
+	if _, err := a.handleActivateTools(turn, deferredFor(a, turn), map[string]any{"groups": []any{"mcp:records"}}); err != nil {
 		t.Fatalf("handleActivateTools: %v", err)
 	}
 	var found bool
@@ -472,7 +477,7 @@ func TestActivateDeferredByName(t *testing.T) {
 
 	t.Run("parent activates bare name", func(t *testing.T) {
 		turn := &agentcore.Turn{User: parent.user}
-		got, ok := parent.activateDeferredByName(turn, "approve_request")
+		got, ok := parent.activateDeferredByName(turn, deferredFor(parent, turn), "approve_request")
 		if !ok || got != "builtin__approve_request" {
 			t.Fatalf("got (%q, %v), want (builtin__approve_request, true)", got, ok)
 		}
@@ -483,27 +488,27 @@ func TestActivateDeferredByName(t *testing.T) {
 
 	t.Run("prefixed spelling activates too", func(t *testing.T) {
 		turn := &agentcore.Turn{User: parent.user}
-		if _, ok := parent.activateDeferredByName(turn, "builtin__approve_request"); !ok {
+		if _, ok := parent.activateDeferredByName(turn, deferredFor(parent, turn), "builtin__approve_request"); !ok {
 			t.Fatal("prefixed spelling was not activated")
 		}
 	})
 
 	t.Run("child cannot activate parent-only tool", func(t *testing.T) {
 		turn := &agentcore.Turn{User: child.user}
-		if _, ok := child.activateDeferredByName(turn, "approve_request"); ok {
+		if _, ok := child.activateDeferredByName(turn, deferredFor(child, turn), "approve_request"); ok {
 			t.Fatal("child activated a parent-only tool")
 		}
 	})
 
 	t.Run("unknown name is false", func(t *testing.T) {
 		turn := &agentcore.Turn{User: parent.user}
-		if _, ok := parent.activateDeferredByName(turn, "no_such_tool"); ok {
+		if _, ok := parent.activateDeferredByName(turn, deferredFor(parent, turn), "no_such_tool"); ok {
 			t.Fatal("unknown name reported as activated")
 		}
 	})
 
 	t.Run("nil turn refuses", func(t *testing.T) {
-		if _, ok := parent.activateDeferredByName(nil, "approve_request"); ok {
+		if _, ok := parent.activateDeferredByName(nil, deferredFor(parent, nil), "approve_request"); ok {
 			t.Fatal("nil turn reported activation")
 		}
 	})
