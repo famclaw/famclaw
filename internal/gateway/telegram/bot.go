@@ -23,6 +23,7 @@ import (
 
 	"github.com/famclaw/famclaw/internal/gateway"
 	"github.com/famclaw/famclaw/internal/notify"
+	"github.com/famclaw/famclaw/internal/sandboxpath"
 	"golang.org/x/image/draw"
 )
 
@@ -30,6 +31,14 @@ const maxImageBytes = 5 * 1024 * 1024  // 5MB cap (RPi-friendly)
 const maxImageWidth = 1280             // Maximum width in pixels (preserve aspect ratio)
 const maxImageHeight = 720             // Maximum height in pixels (preserve aspect ratio)
 const maxAudioBytes = 25 * 1024 * 1024 // 25MB cap (matches transcription max_bytes default)
+
+// maxDocumentBytes is the maximum size in bytes for an inbound document
+// attachment (25MB — same cap Discord applies to file attachments).
+const maxDocumentBytes = 25 * 1024 * 1024
+
+// documentTooLargeNote is the honest user-facing note appended when an
+// inbound document exceeds maxDocumentBytes.
+const documentTooLargeNote = "Received a document, but it could not be saved: it exceeds the 25 MB limit."
 
 // maxTelegramCaptionChars is Telegram's caption limit for sendDocument and
 // friends (1024 characters). An over-long caption is rejected locally with an
@@ -41,16 +50,38 @@ type Bot struct {
 	token    string
 	endpoint string // Bot API base URL (defaults to https://api.telegram.org)
 	client   *http.Client
+	// sandboxRoot is the configured base sandbox root. When non-empty,
+	// inbound document attachments are written into the per-conversation
+	// (or global, per sandboxScope) partition so the agent's file_* tools
+	// can resolve them (see internal/sandboxpath).
+	sandboxRoot string
+	// sandboxScope selects the partitioning for inbound file attachments:
+	// "global" writes into sandboxRoot directly, "" and "conversation"
+	// write into the per-conversation partition (see internal/sandboxpath).
+	sandboxScope string
 }
 
 // defaultEndpoint is the public Telegram Bot API host.
 const defaultEndpoint = "https://api.telegram.org"
 
-// New creates a Telegram bot with the given token.
+// New creates a Telegram bot with the given token. Inbound document
+// attachments are not persisted (no sandbox root configured); use
+// NewWithSandbox to enable that.
 func New(token string) *Bot {
+	return NewWithSandbox(token, "", "")
+}
+
+// NewWithSandbox creates a Telegram bot with the given token, sandbox base
+// root, and sandbox scope ("global" or "conversation"; "" defaults to
+// "conversation"). Inbound document attachments are written into the
+// partition resolved by internal/sandboxpath so the agent's file_* tools
+// can resolve them.
+func NewWithSandbox(token string, sandboxRoot string, sandboxScope string) *Bot {
 	return &Bot{
-		token:    token,
-		endpoint: defaultEndpoint,
+		token:        token,
+		endpoint:     defaultEndpoint,
+		sandboxRoot:  sandboxRoot,
+		sandboxScope: sandboxScope,
 		client: &http.Client{
 			Timeout: 60 * time.Second, // long-poll timeout
 		},
@@ -99,7 +130,7 @@ func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg
 					log.Printf("[telegram] failed to get file info: %v", err)
 				} else if fileInfo != nil {
 					// Download the actual file data
-					origData, err := b.downloadFile(ctx, fileInfo.FilePath)
+					origData, err := b.downloadFile(ctx, fileInfo.FilePath, 0)
 					if err != nil {
 						log.Printf("[telegram] failed to download file: %v", err)
 					} else {
@@ -139,7 +170,7 @@ func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg
 				if err != nil {
 					log.Printf("[telegram] failed to get voice file info: %v", err)
 				} else if fileInfo != nil {
-					voiceData, err := b.downloadFile(ctx, fileInfo.FilePath)
+					voiceData, err := b.downloadFile(ctx, fileInfo.FilePath, 0)
 					if err != nil {
 						log.Printf("[telegram] failed to download voice: %v", err)
 					} else {
@@ -156,7 +187,7 @@ func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg
 				if err != nil {
 					log.Printf("[telegram] failed to get audio file info: %v", err)
 				} else if fileInfo != nil {
-					audioData, err = b.downloadFile(ctx, fileInfo.FilePath)
+					audioData, err = b.downloadFile(ctx, fileInfo.FilePath, 0)
 					if err != nil {
 						log.Printf("[telegram] failed to download audio: %v", err)
 					} else {
@@ -188,16 +219,42 @@ func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg
 				})
 			}
 
-			// Group info (moved after photo processing to maintain variable scope)
+			// Group info
 			isGroup := u.Message.Chat.Type == "group" || u.Message.Chat.Type == "supergroup" || u.Message.Chat.Type == "channel"
 			groupID := ""
 			if isGroup {
 				groupID = strconv.FormatInt(u.Message.Chat.ID, 10)
 			}
+
+			// Process file attachments (documents). The note carries the
+			// conversation identity so the file lands in the same
+			// per-conversation sandbox partition the agent's file_* tools
+			// are confined to.
+			msgCtx := gateway.MsgContext{
+				Gateway:    "telegram",
+				ExternalID: strconv.FormatInt(u.Message.From.ID, 10),
+				GroupID:    groupID,
+				IsGroup:    isGroup,
+			}
+			var parts []string
+			// Standalone messages carry their content in Text; media
+			// (documents, photos, voice/audio sent as files) carries it
+			// in Caption. A message has one or the other, never both.
+			content := u.Message.Text
+			if content == "" {
+				content = u.Message.Caption
+			}
+			if content != "" {
+				parts = append(parts, content)
+			}
+			if note := b.ingestDocument(ctx, msgCtx, u.Message.Document); note != "" {
+				parts = append(parts, note)
+			}
+
 			msg := gateway.Message{
 				Gateway:     "telegram",
-				ExternalID:  strconv.FormatInt(u.Message.From.ID, 10),
-				Text:        u.Message.Text,
+				ExternalID:  msgCtx.ExternalID,
+				Text:        strings.Join(parts, "\n\n"),
 				DisplayName: displayName,
 				GroupID:     groupID,
 				IsGroup:     isGroup,
@@ -280,12 +337,113 @@ type tgUpdate struct {
 }
 
 type tgMessage struct {
-	Chat  tgChat    `json:"chat"`
-	From  tgUser    `json:"from"`
-	Text  string    `json:"text"`
-	Photo []tgPhoto `json:"photo,omitempty"`
-	Voice *tgVoice  `json:"voice,omitempty"`
-	Audio *tgAudio  `json:"audio,omitempty"`
+	Chat     tgChat      `json:"chat"`
+	From     tgUser      `json:"from"`
+	Text     string      `json:"text"`
+	Caption  string      `json:"caption,omitempty"`
+	Photo    []tgPhoto   `json:"photo,omitempty"`
+	Voice    *tgVoice    `json:"voice,omitempty"`
+	Audio    *tgAudio    `json:"audio,omitempty"`
+	Document *tgDocument `json:"document,omitempty"`
+}
+
+// tgDocument represents a generic file attached to a Telegram message
+// (documents, and media sent as files). The bot downloads it via getFile
+// and persists it into the sandbox so the agent's file_* tools can read it.
+type tgDocument struct {
+	FileID       string `json:"file_id"`
+	FileUniqueID string `json:"file_unique_id,omitempty"`
+	FileSize     int    `json:"file_size,omitempty"`
+	FileName     string `json:"file_name,omitempty"`
+	MimeType     string `json:"mime_type,omitempty"`
+}
+
+// tgMimeExtensions maps common Telegram document MIME types to file
+// extensions, used only when Telegram delivers a document without a
+// file_name (the note the agent sees should still carry a useful name).
+var tgMimeExtensions = map[string]string{
+	"text/plain":       ".txt",
+	"text/markdown":    ".md",
+	"text/x-markdown":  ".md",
+	"text/csv":         ".csv",
+	"text/html":        ".html",
+	"application/json": ".json",
+	"application/pdf":  ".pdf",
+	"application/zip":  ".zip",
+	"audio/ogg":        ".ogg",
+	"audio/mpeg":       ".mp3",
+	"image/jpeg":       ".jpg",
+	"image/png":        ".png",
+}
+
+// fileNameOrFallback returns the document's filename as reported by
+// Telegram, or a name derived from the file unique ID and MIME type when
+// no file_name was delivered. The result is only a basename suggestion:
+// sandboxpath.WriteAttachment reduces it to its base component anyway.
+func (d *tgDocument) fileNameOrFallback() string {
+	if d.FileName != "" {
+		return d.FileName
+	}
+	name := "attachment"
+	if d.FileUniqueID != "" {
+		name = "attachment-" + d.FileUniqueID
+	}
+	return name + tgMimeExtensions[d.MimeType]
+}
+
+// ingestDocument downloads a Telegram document attachment and writes it
+// into the sandbox partition resolved from msgCtx (see
+// internal/sandboxpath), returning a "Saved attachment: X" note for the
+// agent message text. When a document was received but cannot be persisted
+// (sandbox not configured, size cap, fetch or write failure) it returns a
+// short honest rejection note instead of "" so a document-only message
+// never becomes an empty turn pushed through the policy pipeline; every
+// rejection is also logged. "" is returned only when there is no document.
+func (b *Bot) ingestDocument(ctx context.Context, msgCtx gateway.MsgContext, doc *tgDocument) string {
+	if doc == nil || doc.FileID == "" {
+		return ""
+	}
+	name := doc.fileNameOrFallback()
+	if b.sandboxRoot == "" {
+		log.Printf("[telegram] document %q received but no sandbox root configured; not saved", name)
+		return "Received a document, but it could not be saved: no file sandbox is configured on this server."
+	}
+	if doc.FileSize > maxDocumentBytes {
+		log.Printf("[telegram] document %q: %d bytes exceeds %d cap, skipping", name, doc.FileSize, maxDocumentBytes)
+		return documentTooLargeNote
+	}
+	fileInfo, err := b.getFile(ctx, doc.FileID)
+	if err != nil {
+		log.Printf("[telegram] failed to get document file info for %q: %v", name, err)
+		return "Received a document, but it could not be fetched from Telegram."
+	}
+	if fileInfo == nil {
+		return "Received a document, but it could not be fetched from Telegram."
+	}
+	if fileInfo.FileSize > maxDocumentBytes {
+		log.Printf("[telegram] document %q: %d bytes exceeds %d cap, skipping", name, fileInfo.FileSize, maxDocumentBytes)
+		return documentTooLargeNote
+	}
+	data, err := b.downloadFile(ctx, fileInfo.FilePath, maxDocumentBytes)
+	if err != nil {
+		log.Printf("[telegram] failed to download document %q: %v", name, err)
+		return "Received a document, but it could not be fetched from Telegram."
+	}
+	if int64(len(data)) > maxDocumentBytes {
+		log.Printf("[telegram] document %q: %d bytes exceeds %d cap, skipping", name, len(data), maxDocumentBytes)
+		return documentTooLargeNote
+	}
+	root, err := sandboxpath.EffectiveRoot(b.sandboxRoot, b.sandboxScope, msgCtx)
+	if err != nil {
+		log.Printf("[telegram] cannot resolve sandbox root for attachment: %v", err)
+		return "Received a document, but it could not be saved to the sandbox."
+	}
+	relPath, err := sandboxpath.WriteAttachment(root, name, data)
+	if err != nil {
+		log.Printf("[telegram] failed to write document to sandbox: %v", err)
+		return "Received a document, but it could not be saved to the sandbox."
+	}
+	return "Saved attachment: " + relPath
 }
 
 // tgVoice represents a Telegram voice note (OGG/Opus). Voice notes are
@@ -305,17 +463,17 @@ type tgAudio struct {
 }
 
 // shouldSkipUpdate reports whether a Telegram message should be skipped by
-// the polling loop. Messages with neither text nor a photo carry no content
+// the polling loop. Messages with neither text nor media carry no content
 // the agent can act on and are skipped. Messages that carry a photo but no
 // caption text are kept so the agent can build multimodal ContentParts from
-// the attachment alone. Voice notes and audio files are likewise kept so they
-// can be transcribed into text before the policy gates. A nil message is
-// always skipped.
+// the attachment alone. Voice notes, audio files, and document attachments
+// are likewise kept so they reach the agent (transcription / sandbox
+// persistence) even without caption text. A nil message is always skipped.
 func shouldSkipUpdate(msg *tgMessage) bool {
 	if msg == nil {
 		return true
 	}
-	return msg.Text == "" && len(msg.Photo) == 0 && msg.Voice == nil && msg.Audio == nil
+	return msg.Text == "" && msg.Caption == "" && len(msg.Photo) == 0 && msg.Voice == nil && msg.Audio == nil && msg.Document == nil
 }
 
 type tgChat struct {
@@ -602,8 +760,11 @@ func (b *Bot) getFile(ctx context.Context, fileID string) (*tgFile, error) {
 	return result.Result, nil
 }
 
-// downloadFile downloads a file from the Telegram Bot API.
-func (b *Bot) downloadFile(ctx context.Context, filePath string) ([]byte, error) {
+// downloadFile downloads a file from the Telegram Bot API. When maxSize > 0
+// the response is streamed through an io.LimitReader capped at maxSize+1
+// bytes, so an oversized (or size-underreported) payload aborts early
+// instead of being fully buffered; maxSize <= 0 means unlimited.
+func (b *Bot) downloadFile(ctx context.Context, filePath string, maxSize int64) ([]byte, error) {
 	u := fmt.Sprintf("%s/file/bot%s/%s", b.endpoint, b.token, filePath)
 	req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
 	if err != nil {
@@ -622,7 +783,18 @@ func (b *Bot) downloadFile(ctx context.Context, filePath string) ([]byte, error)
 		return nil, fmt.Errorf("telegram downloadFile error %d: %s", resp.StatusCode, string(body))
 	}
 
-	return io.ReadAll(resp.Body)
+	var reader io.Reader = resp.Body
+	if maxSize > 0 {
+		reader = io.LimitReader(resp.Body, maxSize+1)
+	}
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		return nil, fmt.Errorf("reading downloadFile body: %w", err)
+	}
+	if maxSize > 0 && int64(len(data)) > maxSize {
+		return nil, fmt.Errorf("file size exceeds %d byte limit", maxSize)
+	}
+	return data, nil
 }
 
 // tgFile represents a file ready for download from Telegram.

@@ -273,6 +273,21 @@ func TestShouldSkipUpdate(t *testing.T) {
 			msg:  &tgMessage{Voice: &tgVoice{FileID: "v1"}, Text: ""},
 			skip: false,
 		},
+		{
+			name: "document file is kept",
+			msg:  &tgMessage{Document: &tgDocument{FileID: "d1"}},
+			skip: false,
+		},
+		{
+			name: "document with empty text is kept",
+			msg:  &tgMessage{Document: &tgDocument{FileID: "d1"}, Text: ""},
+			skip: false,
+		},
+		{
+			name: "caption counts as content",
+			msg:  &tgMessage{Caption: "look at this"},
+			skip: false,
+		},
 	}
 
 	for _, tt := range tests {

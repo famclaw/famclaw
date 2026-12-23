@@ -57,57 +57,6 @@ func TestDownloadFileExceedsLimit(t *testing.T) {
 	assert.Contains(t, err.Error(), "exceeds")
 }
 
-func TestWriteAttachmentToFile(t *testing.T) {
-	// Create a temporary directory for testing
-	tempDir, err := os.MkdirTemp("", "test_sandbox")
-	assert.NoError(t, err)
-	defer os.RemoveAll(tempDir)
-
-	ctx := context.Background()
-	testContent := "Test file content"
-	filePath, err := writeAttachmentToFile(ctx, tempDir, "test.txt", []byte(testContent))
-	assert.NoError(t, err)
-	assert.Equal(t, "test.txt", filePath)
-
-	// Verify the file was written correctly
-	content, err := os.ReadFile(filepath.Join(tempDir, "test.txt"))
-	assert.NoError(t, err)
-	assert.Equal(t, testContent, string(content))
-}
-
-func TestWriteAttachmentToFileWithPathTraversal(t *testing.T) {
-	// Create a temporary directory for testing
-	tempDir, err := os.MkdirTemp("", "test_sandbox")
-	assert.NoError(t, err)
-	defer os.RemoveAll(tempDir)
-
-	ctx := context.Background()
-	testContent := "Test file content"
-	filePath, err := writeAttachmentToFile(ctx, tempDir, "../evil.txt", []byte(testContent))
-	assert.NoError(t, err)
-	// Should be sanitized to just the filename
-	assert.Equal(t, "evil.txt", filePath)
-}
-
-func TestWriteAttachmentToFileWithSubdir(t *testing.T) {
-	// Create a temporary directory for testing
-	tempDir, err := os.MkdirTemp("", "test_sandbox")
-	assert.NoError(t, err)
-	defer os.RemoveAll(tempDir)
-
-	ctx := context.Background()
-	testContent := "Test file content"
-	filePath, err := writeAttachmentToFile(ctx, tempDir, "subdir/test.txt", []byte(testContent))
-	assert.NoError(t, err)
-	// Expect base name because writeAttachmentToFile strips directory parts for security
-	assert.Equal(t, "test.txt", filePath)
-
-	// Verify the file was written correctly in the sandbox root
-	content, err := os.ReadFile(filepath.Join(tempDir, "test.txt"))
-	assert.NoError(t, err)
-	assert.Equal(t, testContent, string(content))
-}
-
 func TestDiscordBotWithFileAttachments(t *testing.T) {
 	// This is a basic smoke test to ensure the bot can be created
 	// Real integration tests would require mocking the Discord API
@@ -286,38 +235,6 @@ func TestProcessFileAttachments(t *testing.T) {
 			assert.Equal(t, fileData, got)
 		})
 	}
-}
-
-func TestWriteAttachmentToFilePathTraversalRejected(t *testing.T) {
-	// Create a temporary directory for testing
-	tempDir, err := os.MkdirTemp("", "test_sandbox")
-	assert.NoError(t, err)
-	defer os.RemoveAll(tempDir)
-
-	ctx := context.Background()
-	testContent := "Test file content"
-
-	// Test case 1: relative path with traversal
-	filePath, err := writeAttachmentToFile(ctx, tempDir, "../../etc/passwd", []byte(testContent))
-	assert.NoError(t, err) // because we expect it to be contained
-	assert.Equal(t, "passwd", filePath)
-	// Verify file exists in sandbox
-	content, err := os.ReadFile(filepath.Join(tempDir, "passwd"))
-	assert.NoError(t, err)
-	assert.Equal(t, testContent, string(content))
-
-	// Test case 2: absolute path
-	filePath, err = writeAttachmentToFile(ctx, tempDir, "/etc/passwd", []byte(testContent))
-	assert.NoError(t, err)
-	assert.Equal(t, "passwd", filePath)
-	content, err = os.ReadFile(filepath.Join(tempDir, "passwd"))
-	assert.NoError(t, err)
-	assert.Equal(t, testContent, string(content))
-
-	// Test case 3: just ".."
-	_, err = writeAttachmentToFile(ctx, tempDir, "..", []byte(testContent))
-	assert.Error(t, err)
-	// No file should have been written; we rely on the error above.
 }
 
 // TestProcessAudioAttachment verifies that a Discord audio attachment

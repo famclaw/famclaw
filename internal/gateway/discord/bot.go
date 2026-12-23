@@ -10,7 +10,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -323,7 +322,7 @@ func (b *Bot) processAttachments(ctx context.Context, msgCtx gateway.MsgContext,
 					log.Printf("[discord] cannot resolve sandbox root for attachment: %v", err)
 					continue
 				}
-				relPath, err := writeAttachmentToFile(ctx, root, attachment.Filename, fileData)
+				relPath, err := sandboxpath.WriteAttachment(root, attachment.Filename, fileData)
 				if err != nil {
 					log.Printf("[discord] failed to write file to sandbox: %v", err)
 					continue
@@ -518,49 +517,4 @@ func downloadFile(ctx context.Context, url string, maxSize int64) ([]byte, error
 	}
 
 	return data, nil
-}
-
-// writeAttachmentToFile writes attachment data to a file in the sandbox root.
-// Returns the relative path to the file in the sandbox.
-func writeAttachmentToFile(ctx context.Context, sandboxRoot string, fileName string, data []byte) (string, error) {
-	// Reduce filename to its base component to prevent path traversal
-	name := filepath.Base(fileName)
-	// Reject empty/dot names
-	if name == "" || name == "." || name == ".." {
-		return "", fmt.Errorf("invalid attachment filename: %q", fileName)
-	}
-	// Build target path inside sandbox
-	target := filepath.Join(sandboxRoot, name)
-	target = filepath.Clean(target)
-	// Verify target is inside sandboxRoot (no path traversal)
-	absSandbox, err := filepath.Abs(sandboxRoot)
-	if err != nil {
-		return "", fmt.Errorf("getting absolute sandbox path: %w", err)
-	}
-	absTarget, err := filepath.Abs(target)
-	if err != nil {
-		return "", fmt.Errorf("getting absolute target path: %w", err)
-	}
-	rel, err := filepath.Rel(absSandbox, absTarget)
-	if err != nil {
-		return "", fmt.Errorf("getting relative path: %w", err)
-	}
-	if strings.HasPrefix(rel, "..") {
-		return "", fmt.Errorf("attachment filename attempts to escape sandbox: %q", fileName)
-	}
-	// Ensure the sandbox directory (parent of file) exists with secure permissions before writing
-	dir := filepath.Dir(absTarget)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", fmt.Errorf("creating directory for attachment: %w", err)
-	}
-	// Write file to sandbox
-	if err := os.WriteFile(absTarget, data, 0o600); err != nil {
-		return "", fmt.Errorf("writing attachment to sandbox: %w", err)
-	}
-	// Return relative path within sandbox
-	relPath, err := filepath.Rel(sandboxRoot, absTarget)
-	if err != nil {
-		return "", fmt.Errorf("calculating relative path: %w", err)
-	}
-	return relPath, nil
 }
