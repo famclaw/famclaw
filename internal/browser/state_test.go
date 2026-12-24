@@ -43,17 +43,19 @@ func TestStatePath_Confinement(t *testing.T) {
 		name    string
 		user    string
 		wantErr bool
-		want    string // expected base name when no error
+		want    string // expected base name when no error and not hashed
+		hashed  bool   // expect a sha256-based "user-<hex>.json" fallback name
 	}{
 		{name: "plain user", user: "anna", want: "anna.json"},
 		{name: "dotted user", user: "ann.smith-2_x", want: "ann.smith-2_x.json"},
-		{name: "parent traversal", user: "../escape", wantErr: true},
-		{name: "absolute path", user: "/etc/passwd", wantErr: true},
-		{name: "dot-dot only", user: "..", wantErr: true},
-		{name: "dot only", user: ".", wantErr: true},
-		{name: "nested path", user: "a/b", wantErr: true},
+		{name: "parent traversal", user: "../escape", hashed: true},
+		{name: "absolute path", user: "/etc/passwd", hashed: true},
+		{name: "dot-dot only", user: "..", hashed: true},
+		{name: "dot only", user: ".", hashed: true},
+		{name: "nested path", user: "a/b", hashed: true},
+		{name: "space in user", user: "an na", hashed: true},
+		{name: "non-ASCII user", user: "anna ✓", hashed: true},
 		{name: "empty user", user: "", wantErr: true},
-		{name: "space in user", user: "an na", wantErr: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -67,7 +69,12 @@ func TestStatePath_Confinement(t *testing.T) {
 			if err != nil {
 				t.Fatalf("statePath(%q): unexpected error: %v", tc.user, err)
 			}
-			if filepath.Base(got) != tc.want {
+			base := filepath.Base(got)
+			if tc.hashed {
+				if !strings.HasPrefix(base, "user-") || !strings.HasSuffix(base, ".json") || len(base) != len("user-")+32+len(".json") {
+					t.Errorf("statePath(%q) = %q, want hashed user-<32hex>.json", tc.user, got)
+				}
+			} else if base != tc.want {
 				t.Errorf("statePath(%q) = %q, want base %q", tc.user, got, tc.want)
 			}
 			// Containment: the resolved path must live inside dir.
@@ -100,6 +107,24 @@ func TestEnsureStateDir(t *testing.T) {
 	// Idempotent: creating again over an existing dir succeeds.
 	if err := ensureStateDir(dir); err != nil {
 		t.Fatalf("ensureStateDir (second call): %v", err)
+	}
+	// An already-existing looser directory is tightened to 0700.
+	loose := filepath.Join(base, "preexisting")
+	if err := os.MkdirAll(loose, 0755); err != nil {
+		t.Fatalf("seed loose dir: %v", err)
+	}
+	if err := os.Chmod(loose, 0755); err != nil {
+		t.Fatalf("chmod loose dir: %v", err)
+	}
+	if err := ensureStateDir(loose); err != nil {
+		t.Fatalf("ensureStateDir (pre-existing 0755): %v", err)
+	}
+	st, err = os.Stat(loose)
+	if err != nil {
+		t.Fatalf("stat loose dir: %v", err)
+	}
+	if perm := st.Mode().Perm(); perm != 0700 {
+		t.Errorf("pre-existing dir mode = %o, want tightened to 700", perm)
 	}
 	// Empty dir is a no-op, not an error.
 	if err := ensureStateDir(""); err != nil {
@@ -197,9 +222,14 @@ func TestContextStateOptions(t *testing.T) {
 			t.Errorf("stateFile = %q, want the same path", stateFile)
 		}
 	})
-	t.Run("traversal user rejected", func(t *testing.T) {
-		if _, _, err := contextStateOptions(dir, "../escape"); err == nil {
-			t.Fatal("want error for traversal user name, got nil")
+	t.Run("traversal user falls back to hashed filename", func(t *testing.T) {
+		_, stateFile, err := contextStateOptions(dir, "../escape")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		base := filepath.Base(stateFile)
+		if !strings.HasPrefix(base, "user-") || !strings.HasSuffix(base, ".json") {
+			t.Errorf("stateFile = %q, want hashed user-<hex>.json inside the state dir", stateFile)
 		}
 	})
 	t.Run("stat error other than NotExist falls back without saved state", func(t *testing.T) {

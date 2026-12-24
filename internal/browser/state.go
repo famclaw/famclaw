@@ -1,6 +1,8 @@
 package browser
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -18,14 +20,20 @@ import (
 // The user name is passed through sandboxpath.SanitizeDirName (strict
 // [A-Za-z0-9._-] allowlist, "."/".." rejected) and the result is asserted to
 // stay inside dir, so a crafted user name cannot traverse out of the state
-// directory.
+// directory. Names the allowlist rejects (spaces, non-ASCII, …) fall back to
+// a sha256-based filename so those users still get persistent state instead
+// of a permanently failing browser tool. Only an empty user is an error.
 func statePath(dir, user string) (string, error) {
 	if strings.TrimSpace(dir) == "" {
 		return "", fmt.Errorf("browser: state dir not configured")
 	}
 	name, err := sandboxpath.SanitizeDirName(user)
 	if err != nil {
-		return "", fmt.Errorf("browser: invalid user %q for state file: %w", user, err)
+		if strings.TrimSpace(user) == "" {
+			return "", fmt.Errorf("browser: invalid user %q for state file: %w", user, err)
+		}
+		sum := sha256.Sum256([]byte(user))
+		name = "user-" + hex.EncodeToString(sum[:])[:32]
 	}
 	path := filepath.Join(dir, name+".json")
 	cleaned := filepath.Clean(path)
@@ -110,6 +118,12 @@ func ensureStateDir(dir string) error {
 	}
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return fmt.Errorf("browser: create state dir %s: %w", dir, err)
+	}
+	// MkdirAll only applies the mode when it creates the directory; tighten
+	// an already-existing (e.g. pre-created 0755) directory so the
+	// documented 0700 guarantee holds either way.
+	if err := os.Chmod(dir, 0700); err != nil {
+		return fmt.Errorf("browser: chmod state dir %s: %w", dir, err)
 	}
 	return nil
 }
