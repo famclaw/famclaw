@@ -2524,7 +2524,7 @@ func TestBuildMessages_InjectsFamilyContextWithoutToolCall(t *testing.T) {
 	notWant := []string{"Rex"} // orphan subject must not leak into any prompt
 
 	t.Run("default_path", func(t *testing.T) {
-		msgs := a.buildMessages(ctx, nil, nil, "hi", nil)
+		msgs := a.buildMessages(ctx, nil, nil, "hi", nil, nil)
 		sys := msgs[0].Content
 		for _, want := range wantContains {
 			if !strings.Contains(sys, want) {
@@ -2547,7 +2547,7 @@ func TestBuildMessages_InjectsFamilyContextWithoutToolCall(t *testing.T) {
 			},
 		}
 		a2 := &Agent{cfg: overrideCfg, familyState: fs, user: &overrideCfg.Users[0]}
-		msgs := a2.buildMessages(ctx, nil, nil, "hi", nil)
+		msgs := a2.buildMessages(ctx, nil, nil, "hi", nil, nil)
 		sys := msgs[0].Content
 		for _, want := range wantContains {
 			if !strings.Contains(sys, want) {
@@ -2566,7 +2566,7 @@ func TestBuildMessages_InjectsFamilyContextWithoutToolCall(t *testing.T) {
 		// get_family_state tool, which is open to every role); only orphan
 		// subjects are filtered.
 		child := &Agent{cfg: cfg, familyState: fs, user: &cfg.Users[1]}
-		msgs := child.buildMessages(ctx, nil, nil, "hi", nil)
+		msgs := child.buildMessages(ctx, nil, nil, "hi", nil, nil)
 		sys := msgs[0].Content
 		if !strings.Contains(sys, "<family_context>") || !strings.Contains(sys, "Stella") {
 			t.Errorf("child prompt missing household facts:\n%s", sys)
