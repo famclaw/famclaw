@@ -90,8 +90,9 @@ func sortedCategories(byCat map[string][]Fact) []string {
 // renderCategoryLine renders one "- Category: subject — label (value)"
 // line. Ordering within a category is deterministic: 'family' subject
 // first, then subjects alpha, then labels alpha within each subject.
-// Labels and values are delimiter-neutralized: they are stored data and
-// must never forge block structure.
+// Labels, values, and category names are delimiter-neutralized: they
+// are stored data (custom categories are parent-managed) and must
+// never forge block structure.
 func renderCategoryLine(category string, rows []Fact) string {
 	sorted := make([]Fact, len(rows))
 	copy(sorted, rows)
@@ -110,13 +111,13 @@ func renderCategoryLine(category string, rows []Fact) string {
 	})
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "- %s:", categoryDisplayLabel(category))
+	fmt.Fprintf(&b, "- %s:", categoryDisplayLabel(Neutralize(category)))
 	for i, f := range sorted {
 		sep := " "
 		if i > 0 {
 			sep = ". "
 		}
-		fmt.Fprintf(&b, "%s%s — %s (%s)", sep, displaySubject(f.Subject),
+		fmt.Fprintf(&b, "%s%s — %s (%s)", sep, Neutralize(displaySubject(f.Subject)),
 			Neutralize(f.Label), Neutralize(f.Value))
 	}
 	b.WriteString(".")
@@ -207,7 +208,7 @@ func (s *Snapshot) RenderContext(budget int) string {
 
 	// Truncate: keep whole lines that fit alongside the note.
 	remaining := budget - overhead - len(contextTruncationNote) - 2
-	var kept []string
+	kept := make([]string, 0, len(lines))
 	used := 0
 	for _, l := range lines {
 		if used+len(l)+1 > remaining {
