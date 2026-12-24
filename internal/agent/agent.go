@@ -822,15 +822,19 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 	// answer, so a fabrication surviving Fix 3 is disclosed instead of
 	// shipping with neither re-prompt nor note.
 	// The corpus is assembled LAZILY: only turns whose output actually
-	// asserts a mutation candidate pay for the grounding render, and the
+	// asserts a mutation candidate pay for the grounding read, and the
 	// memoized builder guarantees at most one assembly even when both the
-	// retry predicate and the disclosure below consume it. The stored-fact
-	// snapshots are the ones built once at turn start (snaps), so no extra
-	// DB round-trips happen here.
+	// retry predicate and the disclosure below consume it. The grounding
+	// corpus RE-READS the stores post-turn on purpose (fresh snapshot,
+	// not the turn-start `snaps`): facts or memories written during the
+	// turn — e.g. by the re-prompt retry's own tool call — must ground a
+	// truthful recitation. Ordinary turns never pay this read (the cheap
+	// candidate scan rejects first), so the prompt path still shares
+	// `snaps` and the per-turn DB work stays at one read.
 	var corpus []string
 	grounded := func() []string {
 		if corpus == nil {
-			corpus = groundedCorpus(history, userMessage, turn, a.groundingCorpus(snaps)...)
+			corpus = groundedCorpus(history, userMessage, turn, a.groundingCorpus(a.buildPromptSnapshots(ctx))...)
 		}
 		return corpus
 	}
