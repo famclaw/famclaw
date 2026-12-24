@@ -1164,7 +1164,7 @@ func (d *DB) getConversationMessages(convID string, since *time.Time, limit int)
 
 // getFilteredConversationMessages is getConversationMessages plus optional
 // carry-over filters: when channelKey is non-nil, only messages whose
-// channel_key equals it are returned ('' matches DMs); when allowOnly is
+// channel_key equals it are returned (an empty channel_key matches DMs); when allowOnly is
 // true, only messages with an allow-or-empty policy_action are returned, so
 // blocked / pending / request_approval / error turns never re-enter a later
 // conversation as background context.

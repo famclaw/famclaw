@@ -108,49 +108,49 @@ func TestPreviousConversationTail(t *testing.T) {
 		wantContent string // substring expected in the tail; "" means no expectation
 	}{
 		{
-			name: "same channel rollover carries the recent tail",
+			name:     "same channel rollover carries the recent tail",
 			userName: "parent", gatewayName: "telegram",
 			currentConv: "conv-new", since: now.Add(-24 * time.Hour),
 			wantCount: 4, wantContent: "science fair",
 		},
 		{
-			name: "never bleeds across gateways",
+			name:     "never bleeds across gateways",
 			userName: "parent", gatewayName: "discord",
 			currentConv: "conv-new-d", since: now.Add(-24 * time.Hour),
 			wantCount: 2, wantContent: "discord answer",
 		},
 		{
-			name: "gateway with no prior conversation yields nothing",
+			name:     "gateway with no prior conversation yields nothing",
 			userName: "parent", gatewayName: "whatsapp",
 			currentConv: "conv-new-w", since: now.Add(-24 * time.Hour),
 			wantCount: 0,
 		},
 		{
-			name: "never bleeds across users",
+			name:     "never bleeds across users",
 			userName: "alice", gatewayName: "telegram",
 			currentConv: "conv-new-a", since: now.Add(-24 * time.Hour),
 			wantCount: 0,
 		},
 		{
-			name: "same channel rollover within a group carries the tail",
+			name:     "same channel rollover within a group carries the tail",
 			userName: "carol", gatewayName: "telegram", channelKey: "grp-1",
 			currentConv: "conv-new-g", since: now.Add(-24 * time.Hour),
 			wantCount: 2, wantContent: "group secret answer",
 		},
 		{
-			name: "never bleeds across channels within a gateway",
+			name:     "never bleeds across channels within a gateway",
 			userName: "carol", gatewayName: "telegram", channelKey: "",
 			currentConv: "conv-new-dm", since: now.Add(-24 * time.Hour),
 			wantCount: 0,
 		},
 		{
-			name: "other group channel yields nothing",
+			name:     "other group channel yields nothing",
 			userName: "carol", gatewayName: "telegram", channelKey: "grp-2",
 			currentConv: "conv-new-g2", since: now.Add(-24 * time.Hour),
 			wantCount: 0,
 		},
 		{
-			name: "tail older than 24h expires",
+			name:     "tail older than 24h expires",
 			userName: "parent", gatewayName: "telegram",
 			currentConv: "conv-new", since: now.Add(-24 * time.Hour),
 			wantCount: 0, wantContent: "",
