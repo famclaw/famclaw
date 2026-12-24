@@ -11,15 +11,23 @@ import (
 	"github.com/famclaw/famclaw/internal/policy"
 )
 
-// fakeToolPolicy is a ToolPolicyEvaluator whose decision each test sets.
+// fakeToolPolicy is a ToolPolicyEvaluator whose decision each test sets. It
+// records the last input so tests can assert auto-delivery consults OPA with
+// the same tool name and arguments an explicit send_file call would.
 type fakeToolPolicy struct {
-	allow bool
-	err   error
-	calls int
+	allow   bool
+	err     error
+	calls   int
+	lastIn  policy.ToolCallInput
+	sawArgs bool
 }
 
-func (f *fakeToolPolicy) EvaluateToolCall(_ context.Context, _ policy.ToolCallInput) (policy.ToolDecision, error) {
+func (f *fakeToolPolicy) EvaluateToolCall(_ context.Context, in policy.ToolCallInput) (policy.ToolDecision, error) {
 	f.calls++
+	f.lastIn = in
+	if in.Args != nil {
+		f.sawArgs = true
+	}
 	if f.err != nil {
 		return policy.ToolDecision{}, f.err
 	}
@@ -47,9 +55,6 @@ func newFakeAutoDeliver() *fakeAutoDeliver {
 	f.deps.Deliver = func(_ context.Context, absPath string) error {
 		f.delivered = append(f.delivered, absPath)
 		return nil
-	}
-	f.deps.LocalPath = func(path string) bool {
-		return filepath.IsAbs(path) && filepath.Clean(path) != "/etc/passwd"
 	}
 	f.deps.PolicyEval = f.policyEval
 	return f
@@ -122,9 +127,11 @@ func TestStageAutoDeliverFiles(t *testing.T) {
 			wantDelivered: []string{imgPath},
 		},
 		{
-			name:       "local markdown image link inside allowed root is stripped",
-			output:     "Here is your image: ![a cute cat](" + imgPath + ") let me know!",
-			wantOutput: "Here is your image: a cute cat let me know!",
+			name:          "local markdown image link to a delivered file is stripped",
+			toolCalls:     []ToolResult{successToolResult(`{"path":"` + imgPath + `"}`)},
+			output:        "Here is your image: ![a cute cat](" + imgPath + ") let me know!",
+			wantDelivered: []string{imgPath},
+			wantOutput:    "Here is your image: a cute cat let me know!",
 		},
 		{
 			name:       "markdown image link outside allowed roots is preserved",
@@ -135,6 +142,22 @@ func TestStageAutoDeliverFiles(t *testing.T) {
 			name:       "http image links are untouched",
 			output:     "See ![logo](https://example.com/logo.png) online.",
 			wantOutput: "See ![logo](https://example.com/logo.png) online.",
+		},
+		{
+			name:       "local image link is preserved when tool_policy denies delivery",
+			toolCalls:  []ToolResult{successToolResult(`{"path":"` + imgPath + `"}`)},
+			output:     "Here is your image: ![a cute cat](" + imgPath + ")!",
+			denyPolicy: true,
+			// Delivery is denied, so the link must stay: stripping it would
+			// promise an attachment that never arrives.
+			wantOutput: "Here is your image: ![a cute cat](" + imgPath + ")!",
+		},
+		{
+			name:   "local image link is preserved when no tool produced the file",
+			output: "See ![cat](" + imgPath + ") online.",
+			// imgPath resolves, but no tool result reports it, so it is not in
+			// the delivery plan and the link is left intact.
+			wantOutput: "See ![cat](" + imgPath + ") online.",
 		},
 		{
 			name:          "tool_policy denial skips auto-delivery",
@@ -170,9 +193,6 @@ func TestStageAutoDeliverFiles(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFakeAutoDeliver()
 			f.resolveOK[imgPath] = true
-			f.deps.LocalPath = func(path string) bool {
-				return filepath.IsAbs(path) && filepath.Clean(path) != "/etc/passwd"
-			}
 			if tc.denyPolicy {
 				f.policyEval.allow = false
 			}
@@ -269,6 +289,42 @@ func TestMarkFileDeliveredIsCopyOnWrite(t *testing.T) {
 	wg.Wait()
 	if got := len(deliveredSet(turn)); got != 10 {
 		t.Fatalf("set after concurrent recordings = %d entries, want 10", got)
+	}
+}
+
+// TestAutoDeliverPolicyGateReceivesPathArg pins the policy-parity contract
+// (issue #552 review): auto-delivery must consult OPA tool_policy with the
+// same bare tool name and the delivery path as the "path" argument that an
+// explicit builtin__send_file call passes through stage_tool_loop, so a rule
+// that keys on the tool name or on the arguments applies identically to both
+// paths.
+func TestAutoDeliverPolicyGateReceivesPathArg(t *testing.T) {
+	outbox := t.TempDir()
+	imgPath := filepath.Join(outbox, "image.png")
+	if err := os.WriteFile(imgPath, []byte("png-bytes"), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	f := newFakeAutoDeliver()
+	f.resolveOK[imgPath] = true
+	stage := NewStageAutoDeliverFiles(f.deps)
+	turn := &Turn{
+		User:      &config.UserConfig{Name: "tester", Role: "parent"},
+		ToolCalls: []ToolResult{successToolResult(`{"path":"` + imgPath + `"}`)},
+	}
+	if err := stage(context.Background(), turn); err != nil {
+		t.Fatalf("stage: %v", err)
+	}
+	if len(f.delivered) != 1 {
+		t.Fatalf("delivered = %v, want exactly [image.png]", f.delivered)
+	}
+	if !f.policyEval.sawArgs {
+		t.Errorf("auto-delivery consulted tool_policy without args; an explicit send_file passes the path argument")
+	}
+	if f.policyEval.lastIn.ToolName != "send_file" {
+		t.Errorf("tool_name = %q, want %q (bare name, matching stage_tool_loop)", f.policyEval.lastIn.ToolName, "send_file")
+	}
+	if got := f.policyEval.lastIn.Args["path"]; got != imgPath {
+		t.Errorf("args[path] = %v, want %q", got, imgPath)
 	}
 }
 

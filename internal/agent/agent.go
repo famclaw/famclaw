@@ -1151,9 +1151,6 @@ func (a *Agent) autoDeliverDeps(turn *agentcore.Turn) *agentcore.AutoDeliverDeps
 			agentcore.MarkFileDelivered(turn, absPath)
 			return nil
 		},
-		LocalPath: func(path string) bool {
-			return filesend.WithinRoots(a.effectiveSandboxRoot, a.cfg.FileSend.ExtraReadDirs, path)
-		},
 		PolicyEval: a.evaluator,
 	}
 }

@@ -243,39 +243,6 @@ func escapesRoot(rel string) bool {
 	return rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel)
 }
 
-// WithinRoots reports whether an absolute path is contained in the
-// conversation sandbox or any configured extra read-only root. Unlike
-// ConfinePath it does not require the target to exist (a missing file is
-// resolved lexically after symlink evaluation of what does exist), and it
-// never delivers anything — it only classifies paths, e.g. to decide which
-// markdown image links in assistant text are unrenderable local paths.
-func WithinRoots(sandboxRoot string, extraReadDirs []string, path string) bool {
-	if !filepath.IsAbs(path) {
-		return false
-	}
-	roots := make([]string, 0, len(extraReadDirs)+1)
-	if sandboxRoot != "" {
-		roots = append(roots, sandboxRoot)
-	}
-	roots = append(roots, extraReadDirs...)
-	// Resolve the candidate path once; re-evaluating it per root would
-	// repeat filesystem syscalls for every configured root.
-	evalPath, err := filepath.EvalSymlinks(filepath.Clean(path))
-	if err != nil {
-		evalPath = filepath.Clean(path)
-	}
-	for _, root := range roots {
-		evalRoot, err := filepath.EvalSymlinks(filepath.Clean(root))
-		if err != nil {
-			evalRoot = filepath.Clean(root)
-		}
-		if rel, err := filepath.Rel(evalRoot, evalPath); err == nil && !escapesRoot(rel) {
-			return true
-		}
-	}
-	return false
-}
-
 // confineExtraReadDir resolves an absolute path against each configured
 // extra read-only root (filesend.extra_read_dirs) and returns the first
 // absolute, symlink-resolved target contained in one of them. It reuses

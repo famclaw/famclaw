@@ -41,16 +41,12 @@ type AutoDeliverDeps struct {
 	// conversation. Implementations must be idempotent per path within a
 	// turn; the stage additionally records each delivered path on the turn.
 	Deliver func(ctx context.Context, absPath string) error
-	// LocalPath reports whether an absolute local path (the target of a
-	// markdown image link in the final text) lies inside an allowed root,
-	// whether or not the file still exists. Such links are stripped because
-	// gateways cannot render them.
-	LocalPath func(path string) bool
 	// PolicyEval consults the OPA tool_policy rules for the send_file tool,
-	// exactly like an explicit builtin__send_file call. Auto-delivery is
-	// fail-closed: a nil evaluator, an evaluation error, or a denied
-	// decision skips delivery for the whole turn (link stripping still
-	// runs).
+	// exactly like an explicit builtin__send_file call: the same bare tool
+	// name and the delivery path passed as the call's "path" argument, so a
+	// rule that keys on tool name or arguments applies identically to both
+	// paths. Auto-delivery is fail-closed: a nil evaluator, an evaluation
+	// error, or a denied decision skips delivery for that file.
 	PolicyEval ToolPolicyEvaluator
 }
 
@@ -108,72 +104,68 @@ func markDelivered(turn *Turn, absPath string) map[string]struct{} {
 	return next
 }
 
-// NewStageStripLocalImageLinks returns a stage that replaces markdown image
-// links whose target is a deliverable local path with the link's alt text
-// (issue #552). It runs BEFORE the output policy gate in the pipeline, so
-// the text the gate evaluates is exactly the text that reaches the gateway.
-func NewStageStripLocalImageLinks(deps AutoDeliverDeps) Stage {
-	return func(_ context.Context, turn *Turn) error {
-		stripLocalImageLinks(turn, deps)
+// deliveryPlan returns the ordered, de-duplicated list of absolute paths the
+// auto-delivery stage will send this turn. A path qualifies only when ALL of
+// its delivery gates pass, so the list is the single source of truth shared
+// by both auto-delivery stages:
+//
+//   - it is reported by a successful, attempted tool result
+//     (extractPathCandidates),
+//   - it resolves to a deliverable file (deps.Resolve: confinement,
+//     existence, regular file, size cap),
+//   - it has not already been delivered this turn (explicit send_file or a
+//     prior auto-delivery), and
+//   - it passes the same OPA tool_policy gate an explicit builtin__send_file
+//     call passes (deps.policyAllowsSendFile, with the path as the call
+//     argument).
+//
+// The strip stage uses the plan to decide which local image links to remove
+// (only links whose target is in the plan — or already delivered — are
+// stripped, so a stripped link never promises an attachment that will not
+// arrive); the delivery stage delivers exactly the plan. Both stages derive
+// their decisions from this one deterministic function over the same Turn
+// state (the output gate changes neither tool calls, user, nor delivered
+// set), so their decisions cannot diverge. Fail-closed: a nil resolver, nil
+// evaluator, or missing user yields an empty plan.
+func deliveryPlan(ctx context.Context, turn *Turn, deps AutoDeliverDeps) []string {
+	if deps.Resolve == nil || deps.PolicyEval == nil || turn.User == nil {
 		return nil
 	}
-}
-
-// NewStageAutoDeliverFiles returns a stage that delivers files a tool
-// produced but the model forgot to send (issue #552). It runs AFTER the
-// output policy gate: a blocked turn delivers nothing. Delivery is
-// fail-closed on the OPA tool_policy gate — the send_file tool policy is
-// evaluated for the turn's user and a denied (or unevaluable) decision skips
-// delivery — and deduplicated per turn, so an explicit send_file is never
-// sent twice and pipeline retries cannot re-deliver. The stage never
-// mutates turn.Output (link stripping happens in NewStageStripLocalImageLinks
-// before the gate, so gated content == sent content). Delivery is
-// best-effort: a failed delivery is logged, never fails the turn.
-func NewStageAutoDeliverFiles(deps AutoDeliverDeps) Stage {
-	return func(ctx context.Context, turn *Turn) error {
-		if v, _ := turn.GetMeta(OutputBlockedMetaKey); v == true {
-			return nil
+	delivered := deliveredSet(turn)
+	var plan []string
+	seen := make(map[string]struct{})
+	for _, tr := range turn.ToolCalls {
+		if tr.Outcome != OutcomeSuccess || tr.Disposition != DispositionAttempted {
+			continue
 		}
-		if !deps.sendFileAllowed(ctx, turn) {
-			return nil
-		}
-		delivered := deliveredSet(turn)
-		for _, tr := range turn.ToolCalls {
-			if tr.Outcome != OutcomeSuccess || tr.Disposition != DispositionAttempted {
+		for _, p := range extractPathCandidates(tr.Output) {
+			absPath, ok := deps.Resolve(p)
+			if !ok {
 				continue
 			}
-			for _, p := range extractPathCandidates(tr.Output) {
-				absPath, ok := deps.Resolve(p)
-				if !ok {
-					continue
-				}
-				if _, done := delivered[absPath]; done {
-					continue
-				}
-				if err := deps.Deliver(ctx, absPath); err != nil {
-					log.Printf("[agentcore] auto-deliver of tool-produced file %q failed: %v", filepath.Base(absPath), err)
-					continue
-				}
-				delivered = markDelivered(turn, absPath)
-				log.Printf("[agentcore] auto-delivered tool-produced file %q (model did not call send_file)", filepath.Base(absPath))
+			if _, done := delivered[absPath]; done {
+				continue
 			}
+			if _, dup := seen[absPath]; dup {
+				continue
+			}
+			if !deps.policyAllowsSendFile(ctx, turn, absPath) {
+				continue
+			}
+			seen[absPath] = struct{}{}
+			plan = append(plan, absPath)
 		}
-		return nil
 	}
+	return plan
 }
 
-// sendFileAllowed applies the same OPA tool_policy role gate that an
-// explicit builtin__send_file call passes through (stage_policy_tool). It
-// fails closed: a nil evaluator, a missing user, or an evaluation error
-// denies delivery.
-func (d AutoDeliverDeps) sendFileAllowed(ctx context.Context, turn *Turn) bool {
-	if d.PolicyEval == nil {
-		log.Printf("[agentcore] auto-deliver skipped: no tool_policy evaluator wired")
-		return false
-	}
-	if turn.User == nil {
-		return false
-	}
+// policyAllowsSendFile applies the same OPA tool_policy gate an explicit
+// builtin__send_file call passes through stage_tool_loop: the bare tool name
+// "send_file" and the delivery path passed as the call's "path" argument, so
+// a rule that keys on the tool name or on the arguments applies identically
+// to auto-delivery and to a model-issued send_file. Fails closed on an
+// evaluation error.
+func (d AutoDeliverDeps) policyAllowsSendFile(ctx context.Context, turn *Turn, absPath string) bool {
 	decision, err := d.PolicyEval.EvaluateToolCall(ctx, policy.ToolCallInput{
 		User: policy.UserInput{
 			Role:     turn.User.Role,
@@ -181,24 +173,86 @@ func (d AutoDeliverDeps) sendFileAllowed(ctx context.Context, turn *Turn) bool {
 			Name:     turn.User.Name,
 		},
 		ToolName: "send_file",
+		Args:     map[string]any{"path": absPath},
 	})
 	if err != nil {
-		log.Printf("[agentcore] auto-deliver skipped: tool_policy eval error (fail-closed): %v", err)
+		log.Printf("[agentcore] auto-deliver: tool_policy eval error for %q (fail-closed): %v", filepath.Base(absPath), err)
 		return false
 	}
 	return decision.Allow
 }
 
-// stripLocalImageLinks replaces markdown image links whose target is an
-// absolute local path inside an allowed root with the link's alt text, so
-// gateways never render a raw local filesystem path.
-func stripLocalImageLinks(turn *Turn, deps AutoDeliverDeps) {
-	if turn.Output == "" || deps.LocalPath == nil || !strings.Contains(turn.Output, "](") {
+// NewStageStripLocalImageLinks returns a stage that replaces markdown image
+// links whose target is a file the turn will actually deliver with the
+// link's alt text (issue #552). It runs BEFORE the output policy gate, so
+// the text the gate evaluates is exactly the text that reaches the gateway.
+// A link is stripped only when its target is in the delivery plan (or was
+// already delivered); links to files that will not be sent are left intact
+// rather than silently dropping an attachment that never arrives.
+func NewStageStripLocalImageLinks(deps AutoDeliverDeps) Stage {
+	return func(ctx context.Context, turn *Turn) error {
+		stripLocalImageLinks(ctx, turn, deps)
+		return nil
+	}
+}
+
+// NewStageAutoDeliverFiles returns a stage that delivers the files a tool
+// produced but the model forgot to send (issue #552). It runs AFTER the
+// output policy gate: a blocked turn delivers nothing. It delivers exactly
+// deliveryPlan — each path already passed confinement, existence, the size
+// cap, the OPA tool_policy gate with its path argument, and per-turn
+// de-duplication — so an explicit send_file is never sent twice and pipeline
+// retries cannot re-deliver. The stage never mutates turn.Output (link
+// stripping happens in NewStageStripLocalImageLinks before the gate, so
+// gated content == sent content). Delivery is best-effort: a failed
+// delivery is logged, never fails the turn.
+func NewStageAutoDeliverFiles(deps AutoDeliverDeps) Stage {
+	return func(ctx context.Context, turn *Turn) error {
+		if v, _ := turn.GetMeta(OutputBlockedMetaKey); v == true {
+			return nil
+		}
+		if deps.PolicyEval == nil {
+			log.Printf("[agentcore] auto-deliver skipped: no tool_policy evaluator wired")
+			return nil
+		}
+		for _, absPath := range deliveryPlan(ctx, turn, deps) {
+			if err := deps.Deliver(ctx, absPath); err != nil {
+				log.Printf("[agentcore] auto-deliver of tool-produced file %q failed: %v", filepath.Base(absPath), err)
+				continue
+			}
+			markDelivered(turn, absPath)
+			log.Printf("[agentcore] auto-delivered tool-produced file %q (model did not call send_file)", filepath.Base(absPath))
+		}
+		return nil
+	}
+}
+
+// stripLocalImageLinks replaces markdown image links whose target is a file
+// the turn will deliver (or already delivered) with the link's alt text, so
+// gateways never render a raw local filesystem path AND a stripped link never
+// promises an attachment that will not arrive. Links whose target is not in
+// the delivery plan are left intact.
+func stripLocalImageLinks(ctx context.Context, turn *Turn, deps AutoDeliverDeps) {
+	if turn.Output == "" || deps.Resolve == nil || !strings.Contains(turn.Output, "](") {
+		return
+	}
+	strippable := make(map[string]struct{})
+	for _, absPath := range deliveryPlan(ctx, turn, deps) {
+		strippable[absPath] = struct{}{}
+	}
+	for absPath := range deliveredSet(turn) {
+		strippable[absPath] = struct{}{}
+	}
+	if len(strippable) == 0 {
 		return
 	}
 	turn.Output = reLocalImageLink.ReplaceAllStringFunc(turn.Output, func(match string) string {
 		sub := reLocalImageLink.FindStringSubmatch(match)
-		if deps.LocalPath(sub[2]) {
+		absPath, ok := deps.Resolve(sub[2])
+		if !ok {
+			return match
+		}
+		if _, willDeliver := strippable[absPath]; willDeliver {
 			return sub[1]
 		}
 		return match
