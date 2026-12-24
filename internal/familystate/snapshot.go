@@ -271,6 +271,11 @@ func (s *Store) PromptSnapshots(ctx context.Context, knownSubjects map[string]bo
 
 	injected = &Snapshot{InjectedByCategory: make(map[string][]Fact)}
 	household = &Snapshot{InjectedByCategory: make(map[string][]Fact)}
+	// Aggregate orphan rows into ONE warning per snapshot build: this runs
+	// on every chat turn, so per-row warnings would flood stderr for a
+	// household with misattributed rows (e.g. after a user rename).
+	var orphanSubjects, orphanCategories []string
+	orphanCount := 0
 	for rows.Next() {
 		var alwaysInject int
 		f, err := scanFact(rows, &alwaysInject)
@@ -278,8 +283,9 @@ func (s *Store) PromptSnapshots(ctx context.Context, knownSubjects map[string]bo
 			return nil, nil, fmt.Errorf("snapshot scan: %w", err)
 		}
 		if !knownSubjects[f.Subject] {
-			slog.Warn("family_facts: subject not in config, skipping",
-				"subject", f.Subject, "category", f.Category, "id", f.ID)
+			orphanCount++
+			orphanSubjects = append(orphanSubjects, f.Subject)
+			orphanCategories = append(orphanCategories, f.Category)
 			continue
 		}
 		target := household
@@ -287,6 +293,12 @@ func (s *Store) PromptSnapshots(ctx context.Context, knownSubjects map[string]bo
 			target = injected
 		}
 		target.InjectedByCategory[f.Category] = append(target.InjectedByCategory[f.Category], f)
+	}
+	if orphanCount > 0 {
+		slog.Warn("family_facts: subjects not in config, skipping rows",
+			"count", orphanCount,
+			"subjects", strings.Join(orphanSubjects, ","),
+			"categories", strings.Join(orphanCategories, ","))
 	}
 	if err := rows.Err(); err != nil {
 		return nil, nil, fmt.Errorf("snapshot iterate: %w", err)
