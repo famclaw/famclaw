@@ -31,10 +31,11 @@ type BuildContext struct {
 	// calendar tool) so it calls them directly instead of spawning a research
 	// subagent to "find" them. Provider-neutral: no tool-name allowlists or
 	// domain routing live here.
-	MCPTools    []string
-	FamilyState *familystate.Snapshot // Phase 3.3 — may be nil (legacy callers) or UnavailableSnapshot
-	UserMemory  *usermemory.Snapshot  // Phase 4 — per-user memory; may be nil
-	Now         func() time.Time      // optional clock for the date component; nil falls back to time.Now()
+	MCPTools      []string
+	FamilyState   *familystate.Snapshot // Phase 3.3 — may be nil (legacy callers) or UnavailableSnapshot
+	FamilyContext *familystate.Snapshot // issue #553 — compact household summary (<family_context>); may be nil
+	UserMemory    *usermemory.Snapshot  // Phase 4 — per-user memory; may be nil
+	Now           func() time.Time      // optional clock for the date component; nil falls back to time.Now()
 }
 
 // component returns (text, included). Empty text or included=false → skipped.
@@ -57,6 +58,7 @@ func Build(ctx BuildContext) string {
 		gatewayComponent,
 		outputComponent,
 		memoryComponent,
+		familyContextComponent,
 		userMemoryComponent,
 	}
 	var parts []string

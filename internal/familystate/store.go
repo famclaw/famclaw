@@ -368,12 +368,16 @@ func (s *Store) DeleteFact(ctx context.Context, id int64) error {
 }
 
 // scanFact is shared by ListFacts and any future single-row reader.
-func scanFact(rows *sql.Rows) (Fact, error) {
+// Optional extra destinations (e.g. c.always_inject) are scanned after
+// the Fact columns when the SELECT provides them.
+func scanFact(rows *sql.Rows, extra ...any) (Fact, error) {
 	var f Fact
 	var recurrence sql.NullString
 	var createdAt, updatedAt int64
-	if err := rows.Scan(&f.ID, &f.Category, &f.Subject, &f.Label, &f.Value,
-		&recurrence, &f.CreatedBy, &createdAt, &updatedAt); err != nil {
+	args := []any{&f.ID, &f.Category, &f.Subject, &f.Label, &f.Value,
+		&recurrence, &f.CreatedBy, &createdAt, &updatedAt}
+	args = append(args, extra...)
+	if err := rows.Scan(args...); err != nil {
 		return Fact{}, err
 	}
 	if recurrence.Valid {

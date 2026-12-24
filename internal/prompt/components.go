@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/famclaw/famclaw/internal/familystate"
 )
 
 // userComponent describes who the user is.
@@ -299,6 +301,19 @@ func memoryComponent(c BuildContext) (string, bool) {
 		return "", false
 	}
 	return c.FamilyState.Render(), true
+}
+
+// familyContextComponent renders the compact household-summary block
+// (issue #553): stored family facts injected into every turn so the
+// model does not need a get_family_state call for basic family
+// awareness. Nil/empty snapshots are a clean no-op. The always_inject
+// safety categories ride in the separate <family_safety> block, so the
+// two never duplicate a fact.
+func familyContextComponent(c BuildContext) (string, bool) {
+	if c.FamilyContext == nil || c.FamilyContext.IsEmpty() {
+		return "", false
+	}
+	return c.FamilyContext.RenderContext(familystate.DefaultContextBudget), true
 }
 
 // userMemoryComponent renders the per-user memory block for the current user.

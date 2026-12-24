@@ -486,7 +486,11 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 	if a.skillResolver != nil {
 		skills = a.skillResolver()
 	}
-	messages := a.buildMessages(ctx, history, carryover, userMessage, deferredTools, skills)
+	// Build the prompt-store snapshots ONCE for this turn and share them
+	// between buildMessages and the ungrounded-claim grounding corpus below,
+	// so the family-state/user-memory stores are read exactly once per turn.
+	snaps := a.buildPromptSnapshots(ctx)
+	messages := a.buildMessagesWithSnapshots(ctx, history, carryover, userMessage, deferredTools, skills, snaps)
 
 	// Build the pipeline turn
 	turn := &agentcore.Turn{
@@ -818,13 +822,19 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 	// answer, so a fabrication surviving Fix 3 is disclosed instead of
 	// shipping with neither re-prompt nor note.
 	// The corpus is assembled LAZILY: only turns whose output actually
-	// asserts a mutation candidate pay for reading the stored-fact
-	// snapshots, and the memoized builder guarantees at most one assembly
-	// even when both the retry predicate and the disclosure below consume it.
+	// asserts a mutation candidate pay for the grounding read, and the
+	// memoized builder guarantees at most one assembly even when both the
+	// retry predicate and the disclosure below consume it. The grounding
+	// corpus RE-READS the stores post-turn on purpose (fresh snapshot,
+	// not the turn-start `snaps`): facts or memories written during the
+	// turn — e.g. by the re-prompt retry's own tool call — must ground a
+	// truthful recitation. Ordinary turns never pay this read (the cheap
+	// candidate scan rejects first), so the prompt path still shares
+	// `snaps` and the per-turn DB work stays at one read.
 	var corpus []string
 	grounded := func() []string {
 		if corpus == nil {
-			corpus = groundedCorpus(history, userMessage, turn, a.injectedGrounding(ctx)...)
+			corpus = groundedCorpus(history, userMessage, turn, a.groundingCorpus(a.buildPromptSnapshots(ctx))...)
 		}
 		return corpus
 	}
@@ -2535,54 +2545,74 @@ func parseStringList(v any) []string {
 	return out
 }
 
-// buildPromptSnapshots builds the always-inject family-state snapshot and the
-// per-user memory snapshot for the current user. It is the single construction
-// point shared by both prompt paths (operator-override and structured builder)
-// so the two never diverge on which stores are consulted.
+// promptSnapshots holds the per-turn prompt-store snapshots: the
+// always-inject family-state snapshot, the compact household-summary
+// snapshot, and the per-user memory snapshot. Built once per Chat turn
+// (see loadPromptSnapshots) and shared by the prompt builders and the
+// ungrounded-claim grounding corpus, so a turn never pays duplicate DB
+// round-trips for the same rows.
+type promptSnapshots struct {
+	familyState   *familystate.Snapshot
+	familyContext *familystate.Snapshot
+	userMemory    *usermemory.Snapshot
+}
+
+// buildPromptSnapshots builds the always-inject family-state snapshot, the
+// compact household-summary snapshot, and the per-user memory snapshot for
+// the current user. It is the single construction point shared by both prompt
+// paths (operator-override and structured builder) so the two never diverge
+// on which stores are consulted.
 //
 // A nil store yields a nil snapshot — a no-op at render time. Snapshot errors
 // are logged and downgraded to nil so a database hiccup never breaks the turn.
-func (a *Agent) buildPromptSnapshots(ctx context.Context) (*familystate.Snapshot, *usermemory.Snapshot) {
-	var fsSnap *familystate.Snapshot
+func (a *Agent) buildPromptSnapshots(ctx context.Context) promptSnapshots {
+	var snaps promptSnapshots
 	if a.familyState != nil {
-		snap, err := a.familyState.AlwaysInjectedSnapshot(ctx, knownSubjects(a.cfg))
+		// One query splits rows into the safety snapshot (Render's
+		// <family_safety> block) and the compact household summary
+		// (issue #553's <family_context> block), so each chat turn pays a
+		// single DB round-trip. Fail-soft: errors downgrade to nil blocks.
+		injSnap, hhSnap, err := a.familyState.PromptSnapshots(ctx, knownSubjects(a.cfg))
 		if err != nil {
-			log.Printf("[agent][%s] family-state snapshot error (omitting safety block): %v", a.user.Name, err)
+			log.Printf("[agent][%s] family-state snapshot error (omitting prompt blocks): %v", a.user.Name, err)
 		} else {
-			fsSnap = snap
+			snaps.familyState = injSnap
+			snaps.familyContext = hhSnap
 		}
 	}
 
-	var umSnap *usermemory.Snapshot
 	if a.userMemory != nil {
 		snap, err := a.userMemory.AlwaysInjectedSnapshot(ctx, a.user.Name)
 		if err != nil {
 			log.Printf("[agent][%s] user-memory snapshot error (omitting memory block): %v", a.user.Name, err)
 		} else {
-			umSnap = snap
+			snaps.userMemory = snap
 		}
 	}
 
-	return fsSnap, umSnap
+	return snaps
 }
 
-// injectedGrounding renders the stored-fact snapshots that prompt.Build
+// groundingCorpus renders the stored-fact snapshots that prompt.Build
 // injects into the system prompt this turn (the family-state safety block
-// and the user-memory block). Stored facts are evidence, not claims: they
-// are written by parents/users (or approved proposals), never by the
-// model's own prose — and the model cannot write to these stores mid-turn
-// without a recorded tool call, which disarms the ungrounded-claim guard
-// anyway. Seeding the guard corpus with them prevents false positives when
-// the model truthfully recites a stored value (e.g. a saved library-card
-// number) with zero tool calls. Nil-safe: disabled stores and snapshot
-// errors degrade to nil, and Render on nil returns "".
-func (a *Agent) injectedGrounding(ctx context.Context) []string {
-	fsSnap, umSnap := a.buildPromptSnapshots(ctx)
-	parts := make([]string, 0, 2)
-	if r := fsSnap.Render(); r != "" {
+// and the user-memory block) into grounding-corpus parts. Stored facts are
+// evidence, not claims: they are written by parents/users (or approved
+// proposals), never by the model's own prose — and the model cannot write
+// to these stores mid-turn without a recorded tool call, which disarms the
+// ungrounded-claim guard anyway. Seeding the guard corpus with them
+// prevents false positives when the model truthfully recites a stored value
+// (e.g. a saved library-card number) with zero tool calls. Nil-safe:
+// disabled stores and snapshot errors degrade to nil, and Render on nil
+// returns "".
+func (a *Agent) groundingCorpus(snaps promptSnapshots) []string {
+	parts := make([]string, 0, 3)
+	if r := snaps.familyState.Render(); r != "" {
 		parts = append(parts, r)
 	}
-	if r := umSnap.Render(); r != "" {
+	if r := snaps.familyContext.RenderContext(familystate.DefaultContextBudget); r != "" {
+		parts = append(parts, r)
+	}
+	if r := snaps.userMemory.Render(); r != "" {
 		parts = append(parts, r)
 	}
 	return parts
@@ -2598,15 +2628,11 @@ const carryoverWindow = 24 * time.Hour
 const carryoverTailMessages = 8
 
 // carryoverNeutralizedTags lists the structural delimiters used by injected
-// system blocks (this carry-over block, the user-memory snapshot, and the
-// family-safety snapshot). Carried-over message content has these neutralized
-// so stored prior turns can never pose as another block or as system-level
-// structure. Neither tag is a substring of the other, so order is irrelevant.
-var carryoverNeutralizedTags = []string{
-	"<earlier_conversation>", "</earlier_conversation>",
-	"<user_memory>", "</user_memory>",
-	"<family_safety>", "</family_safety>",
-}
+// system blocks (this carry-over block, the user-memory snapshot, the
+// family-safety snapshot, and the family-context snapshot). Carried-over
+// message content has these neutralized so stored prior turns can never
+// pose as another block or as system-level structure.
+var carryoverNeutralizedTags = familystate.StructuralTags
 
 // renderCarryoverContext renders the previous conversation's tail as a
 // labeled, read-only context block. Returns "" when there is nothing to
@@ -2635,11 +2661,19 @@ func renderCarryoverContext(carryover []*store.Message) string {
 }
 
 func (a *Agent) buildMessages(ctx context.Context, history, carryover []*store.Message, currentMessage string, deferredTools []agentcore.Tool, skills []*skillbridge.Skill) []llm.Message {
+	return a.buildMessagesWithSnapshots(ctx, history, carryover, currentMessage, deferredTools, skills, a.buildPromptSnapshots(ctx))
+}
+
+// buildMessagesWithSnapshots renders the turn's messages using pre-built
+// prompt snapshots. Chat computes the snapshots once per turn and shares
+// them with the grounding corpus, so the family-state/user-memory stores
+// are read exactly once per turn (review feedback, PR #555).
+func (a *Agent) buildMessagesWithSnapshots(ctx context.Context, history, carryover []*store.Message, currentMessage string, deferredTools []agentcore.Tool, skills []*skillbridge.Skill, snaps promptSnapshots) []llm.Message {
 	var msgs []llm.Message
 
-	// Build always-inject family-state and per-user memory snapshots once,
-	// shared by both prompt paths. See buildPromptSnapshots for nil/error handling.
-	fsSnap, umSnap := a.buildPromptSnapshots(ctx)
+	// fsSnap/fcSnap/umSnap are shared by both prompt paths below. See
+	// buildPromptSnapshots for nil/error handling.
+	fsSnap, fcSnap, umSnap := snaps.familyState, snaps.familyContext, snaps.userMemory
 
 	// Collect the configured MCP tool names so the capabilities section can
 	// name them truthfully (DEP-37 P0: prevent the model from spawning a
@@ -2707,10 +2741,14 @@ func (a *Agent) buildMessages(ctx context.Context, history, carryover []*store.M
 				}
 			}
 		}
-		// Append the always-injected family-state and per-user memory blocks.
-		// Render() returns "" for nil/empty snapshots, so these are no-ops when
-		// there is nothing to inject.
+		// Append the always-injected family-state, household-summary, and
+		// per-user memory blocks. Render()/RenderContext() return "" for
+		// nil/empty snapshots, so these are no-ops when there is nothing to
+		// inject.
 		if rendered := fsSnap.Render(); rendered != "" {
+			systemPrompt += "\n\n" + rendered
+		}
+		if rendered := fcSnap.RenderContext(familystate.DefaultContextBudget); rendered != "" {
 			systemPrompt += "\n\n" + rendered
 		}
 		if rendered := umSnap.Render(); rendered != "" {
@@ -2782,6 +2820,7 @@ func (a *Agent) buildMessages(ctx context.Context, history, carryover []*store.M
 			BuiltinRegistry: allBuiltinNames,
 			MCPTools:        mcpNames,
 			FamilyState:     fsSnap,
+			FamilyContext:   fcSnap,
 			UserMemory:      umSnap,
 			// Gateway and HardBlocked left empty for now — wired by future PRs
 			// that thread gateway and policy info through Agent.
