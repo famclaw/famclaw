@@ -2729,6 +2729,20 @@ const summaryMaxTokens = 500
 // the backlog drains over subsequent turns.
 const summaryBatchMax = 40
 
+// summaryMsgMaxChars caps how much of ONE message's content the summarizer
+// prompt renders, and summaryBatchCharBudget caps the TOTAL rendered content
+// across the batch. summaryBatchMax bounds the message COUNT per refresh,
+// but a single pasted document or verbose tool-output message can still blow
+// the model context window on its own; because the failure path does not
+// advance coverage, an oversized batch would be retried forever and the
+// backlog would never drain. Truncating each message (and sharing a total
+// budget across the batch) keeps every rendered prompt bounded — even for a
+// full batch of huge messages — so a refresh always makes forward progress.
+const (
+	summaryMsgMaxChars     = 2000
+	summaryBatchCharBudget = 24000
+)
+
 // carryoverNeutralizedTags lists the structural delimiters used by injected
 // system blocks (this carry-over block, the conversation-summary block, the
 // user-memory snapshot, the family-safety snapshot, and the family-context
@@ -2900,10 +2914,35 @@ func buildSummaryRequest(existing string, msgs []*store.Message) string {
 		b.WriteString("\n")
 	}
 	b.WriteString("\nNewest messages (chronological):\n")
+	// Share the total batch budget across the messages, bounded by the
+	// per-message cap: a full batch of huge messages still renders at most
+	// summaryBatchCharBudget characters, so the prompt can never exceed the
+	// model context window regardless of message sizes.
+	perMsgCap := summaryMsgMaxChars
+	if n := len(msgs); n > 0 {
+		if share := summaryBatchCharBudget / n; share < perMsgCap {
+			perMsgCap = share
+		}
+	}
 	for _, m := range msgs {
-		fmt.Fprintf(&b, "%s: %s\n", m.Role, m.Content)
+		fmt.Fprintf(&b, "%s: %s\n", m.Role, truncateSummaryContent(m.Content, perMsgCap))
 	}
 	return b.String()
+}
+
+// truncateSummaryContent caps one message's rendered content so a single
+// huge message (pasted document, verbose tool output) cannot blow the
+// summarizer prompt's context window on its own. Rune-safe: the cut never
+// splits a multi-byte character.
+func truncateSummaryContent(s string, maxChars int) string {
+	if len(s) <= maxChars {
+		return s
+	}
+	r := []rune(s)
+	if len(r) <= maxChars {
+		return s
+	}
+	return string(r[:maxChars]) + "…[truncated]"
 }
 
 func (a *Agent) buildMessages(ctx context.Context, history, carryover []*store.Message, currentMessage string, deferredTools []agentcore.Tool, skills []*skillbridge.Skill) []llm.Message {

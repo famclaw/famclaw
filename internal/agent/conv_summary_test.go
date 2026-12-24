@@ -349,6 +349,105 @@ func TestChatSummaryRefreshSoftFail(t *testing.T) {
 	}
 }
 
+// TestBuildSummaryRequestBatchBudget pins that a FULL batch of huge messages
+// still renders within summaryBatchCharBudget: the per-message share of the
+// total budget keeps the summarizer prompt bounded regardless of message
+// sizes, so an oversized batch can never stall the backlog.
+func TestBuildSummaryRequestBatchBudget(t *testing.T) {
+	huge := strings.Repeat("x", 100000)
+	msgs := make([]*store.Message, 0, summaryBatchMax)
+	for i := 0; i < summaryBatchMax; i++ {
+		msgs = append(msgs, &store.Message{Role: "user", Content: huge})
+	}
+	prompt := buildSummaryRequest("", msgs)
+	// Budget + per-message truncation markers + role/prompt overhead.
+	if got := len([]rune(prompt)); got > summaryBatchCharBudget+summaryBatchMax*32 {
+		t.Errorf("full-batch prompt rendered %d runes, want <= budget %d + markers", got, summaryBatchCharBudget)
+	}
+	// Small messages must NOT be truncated when the batch is small.
+	small := []*store.Message{{Role: "user", Content: "short question"}}
+	if p := buildSummaryRequest("", small); !strings.Contains(p, "short question") {
+		t.Error("small-message prompt lost its content")
+	}
+}
+
+// TestChatSummaryTruncatesHugeMessage pins that a single huge message
+// (pasted document, verbose tool output) cannot blow the summarizer prompt:
+// each message's content is capped at summaryMsgMaxChars, so the rendered
+// batch stays bounded and the refresh still makes forward progress.
+func TestChatSummaryTruncatesHugeMessage(t *testing.T) {
+	var (
+		mu          sync.Mutex
+		summaryReqs []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/tags" {
+			json.NewEncoder(w).Encode(map[string]any{"models": []map[string]string{{"name": "test"}}})
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), "running summary") {
+			mu.Lock()
+			summaryReqs = append(summaryReqs, string(body))
+			mu.Unlock()
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, sseChunk("Digest of batch."))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	a := carryoverTestAgent(t, gateway.MsgContext{Gateway: "telegram", ConvID: "conv-huge"})
+	a.llmClient = llm.NewClient(srv.URL, "test", "")
+
+	// Seed 26 allowed messages; one early message carries a huge pasted
+	// document (200k chars) that lands inside the fallen-out batch.
+	const hugeMarker = "UNIQUE_HUGE_DOC_TAIL_MARKER"
+	huge := strings.Repeat("pasted document line. ", 11000) + hugeMarker
+	msgs := make([][2]string, 0, 26)
+	for i := 0; i < 13; i++ {
+		if i == 3 {
+			msgs = append(msgs, [2]string{"user", huge},
+				[2]string{"assistant", fmt.Sprintf("early answer %d", i)})
+			continue
+		}
+		msgs = append(msgs, [2]string{"user", fmt.Sprintf("early question %d", i)},
+			[2]string{"assistant", fmt.Sprintf("early answer %d", i)})
+	}
+	seedConversation(t, a.db, "conv-huge", "parent", "telegram", "", msgs, nil)
+
+	if _, err := a.Chat(context.Background(), "what about the hotel?", nil); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(summaryReqs) != 1 {
+		t.Fatalf("summarizer called %d times, want 1", len(summaryReqs))
+	}
+	req := summaryReqs[0]
+	if strings.Contains(req, hugeMarker) {
+		t.Error("summarizer prompt contains the full huge message — per-message cap not applied")
+	}
+	if !strings.Contains(req, "…[truncated]") {
+		t.Error("summarizer prompt missing truncation marker")
+	}
+	// The batch holds at most summaryBatchMax messages, each capped at
+	// summaryMsgMaxChars runes plus role/marker overhead; the prompt must
+	// stay far below the size the 200k-char message alone would produce.
+	if len(req) > 4*(summaryBatchMax*(summaryMsgMaxChars+64)) {
+		t.Errorf("summarizer prompt unreasonably large: %d bytes", len(req))
+	}
+	summary, upto, err := a.db.ConversationSummary("conv-huge")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary == "" || upto == 0 {
+		t.Errorf("refresh made no forward progress with a huge message in the batch: (%q, %d)", summary, upto)
+	}
+}
+
 // TestChatSummaryBackoffOnPersistentFailure pins the circuit-breaker
 // behavior for a persistently broken summarizer: the first failed refresh
 // schedules the next attempt, and turns inside the backoff window do NOT
