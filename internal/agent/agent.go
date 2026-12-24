@@ -1402,7 +1402,14 @@ func (a *Agent) handleSpawnAgent(ctx context.Context, args map[string]any) (stri
 
 	allowTools := parseStringList(args["tools"])
 	denyTools := parseStringList(args["deny_tools"])
-	preset, _ := args["preset"].(string)
+	preset := ""
+	if raw, present := args["preset"]; present && raw != nil {
+		s, isStr := raw.(string)
+		if !isStr {
+			return "", fmt.Errorf("spawn_agent 'preset' must be a string (got %T: %v)", raw, raw)
+		}
+		preset = s
+	}
 	// Default the subagent to web_fetch when the caller leaves both tools
 	// and preset empty — otherwise the subagent has zero tools and just
 	// answers from training data, which is the silent failure mode we saw
