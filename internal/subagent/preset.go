@@ -13,23 +13,32 @@ const (
 	PresetBrowserTask = "browser_task"
 )
 
-// browserToolPrefix is the bare-name prefix shared by every browser_*
-// builtin (browser_navigate, browser_click, ...). The browser_task preset
-// enumerates the browser tools that actually exist in the parent's builtin
-// defs rather than hardcoding names, so a new browser tool is picked up
-// automatically.
-const browserToolPrefix = "browser_"
+// browserTaskReadOnlyTools enumerates the browser_* builtins the
+// browser_task preset grants. Mutating browser actions (browser_click,
+// browser_fill, browser_fill_form, browser_select, browser_press_key,
+// browser_done) are deliberately excluded: the preset must not be able to
+// complete a checkout on its own, so an interaction step requires the parent
+// to pass those tools explicitly via `tools`.
+var browserTaskReadOnlyTools = map[string]bool{
+	"browser_navigate":   true,
+	"browser_snapshot":   true,
+	"browser_extract":    true,
+	"browser_wait_for":   true,
+	"browser_screenshot": true,
+}
 
 // browserTaskExtraTools are the non-browser tools the browser_task preset
 // adds on top of the browser_* family.
 var browserTaskExtraTools = []string{"web_search", "file_write", "send_file"}
 
 // browserTaskSafetyDirective is appended to the subagent's system prompt
-// when the browser_task preset is used: purchases and checkouts must stop
-// for human approval instead of being completed by the subagent.
-const browserTaskSafetyDirective = "SAFETY RULE: ALWAYS pause before payment or final " +
-	"checkout submit. Take a browser_screenshot, send it with the exact total via " +
-	"send_file, and ask the user for approval before proceeding. Never complete a " +
+// when the browser_task preset is used: the preset is read-only, so the
+// subagent must report interaction needs instead of attempting them.
+const browserTaskSafetyDirective = "SAFETY RULE: this browser_task preset is " +
+	"read-only — you can navigate, snapshot, extract, wait_for, and screenshot " +
+	"pages, but you CANNOT fill forms, click, or submit anything. If the task " +
+	"requires interaction or completion of a purchase, booking, or checkout, " +
+	"report the exact action needed and STOP. Never attempt to complete a " +
 	"purchase, booking, or checkout on your own."
 
 // presetToolLists maps each preset name to its curated builtin tool
@@ -49,11 +58,12 @@ var presetToolLists = map[string][]string{
 }
 
 // presetTools resolves a preset name to a tool allowlist. "research" is a
-// fixed curated list; "browser_task" is every browser_* tool present in
-// defs plus the fixed non-browser extras. An unknown (or empty) preset is
+// fixed curated list; "browser_task" is the read-only browser_* tools present
+// in defs plus the fixed non-browser extras. An unknown (or empty) preset is
 // an error listing the valid names, so a typo never silently spawns a
-// zero-tool subagent. DenyTools is NOT subtracted here: the allow/deny
-// filters in Execute apply cfg.DenyTools uniformly after expansion.
+// zero-tool subagent — and neither does a browser_task with no browser tools
+// available (browser tooling disabled). DenyTools is NOT subtracted here: the
+// allow/deny filters in Execute apply cfg.DenyTools uniformly after expansion.
 func presetTools(preset string, defs []llm.ToolDef) ([]string, error) {
 	if fixed, ok := presetToolLists[preset]; ok {
 		out := make([]string, len(fixed))
@@ -65,10 +75,13 @@ func presetTools(preset string, defs []llm.ToolDef) ([]string, error) {
 		var out []string
 		for _, def := range defs {
 			name := strings.TrimPrefix(def.Function.Name, "builtin__")
-			if strings.HasPrefix(name, browserToolPrefix) && !seen[name] {
+			if browserTaskReadOnlyTools[name] && !seen[name] {
 				seen[name] = true
 				out = append(out, name)
 			}
+		}
+		if len(out) == 0 {
+			return nil, fmt.Errorf("browser_task preset: no browser_* tools available (browser tooling disabled?)")
 		}
 		out = append(out, browserTaskExtraTools...)
 		return out, nil

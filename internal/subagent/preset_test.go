@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/famclaw/famclaw/internal/llm"
 )
 
 // captureServer returns an httptest server that records the request bodies
@@ -82,6 +84,7 @@ func TestPresetTools_Expansion(t *testing.T) {
 	tests := []struct {
 		name    string
 		preset  string
+		defs    []llm.ToolDef
 		wantErr bool
 		notWant []string
 		wantAll []string
@@ -92,10 +95,16 @@ func TestPresetTools_Expansion(t *testing.T) {
 			wantAll: []string{"web_search", "web_fetch", "browser_navigate", "browser_snapshot", "browser_extract", "file_write", "send_file"},
 		},
 		{
-			name:    "browser_task includes every browser_* def plus extras",
+			name:    "browser_task includes only read-only browser_* defs plus extras",
 			preset:  "browser_task",
-			wantAll: []string{"browser_navigate", "browser_click", "web_search", "file_write", "send_file"},
-			notWant: []string{"todo"},
+			wantAll: []string{"browser_navigate", "web_search", "file_write", "send_file"},
+			notWant: []string{"todo", "browser_click"},
+		},
+		{
+			name:    "browser_task with no browser defs is rejected",
+			preset:  "browser_task",
+			defs:    testBuiltinDefs("builtin__web_fetch"),
+			wantErr: true,
 		},
 		{
 			name:    "unknown preset rejected",
@@ -106,7 +115,11 @@ func TestPresetTools_Expansion(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := presetTools(tc.preset, defs)
+			useDefs := defs
+			if tc.defs != nil {
+				useDefs = tc.defs
+			}
+			got, err := presetTools(tc.preset, useDefs)
 			if tc.wantErr {
 				if err == nil {
 					t.Fatalf("presetTools(%q) = %v, want error", tc.preset, got)
@@ -274,7 +287,7 @@ func TestExecute_BrowserTaskPresetCarriesSafetyDirective(t *testing.T) {
 		t.Fatalf("Execute: %v", err)
 	}
 	sys := systemPromptOf((*bodies)[0])
-	for _, want := range []string{"payment", "browser_screenshot", "send_file", "approval"} {
+	for _, want := range []string{"read-only", "purchase", "STOP"} {
 		if !strings.Contains(strings.ToLower(sys), strings.ToLower(want)) {
 			t.Errorf("browser_task system prompt missing safety language %q in:\n%s", want, sys)
 		}
@@ -284,8 +297,11 @@ func TestExecute_BrowserTaskPresetCarriesSafetyDirective(t *testing.T) {
 	for _, n := range names {
 		set[strings.TrimPrefix(n, "builtin__")] = true
 	}
-	if !set["browser_navigate"] || !set["browser_click"] || !set["send_file"] {
-		t.Errorf("browser_task preset did not offer browser tools (offered: %v)", names)
+	if !set["browser_navigate"] || !set["send_file"] {
+		t.Errorf("browser_task preset did not offer read-only browser tools (offered: %v)", names)
+	}
+	if set["browser_click"] {
+		t.Errorf("browser_task preset must not offer mutating browser_click (offered: %v)", names)
 	}
 }
 
