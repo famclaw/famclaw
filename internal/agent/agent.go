@@ -2663,7 +2663,7 @@ func (a *Agent) buildMessages(ctx context.Context, history, carryover []*store.M
 // buildMessagesWithSnapshots renders the turn's messages using pre-built
 // prompt snapshots. Chat computes the snapshots once per turn and shares
 // them with the grounding corpus, so the family-state/user-memory stores
-// are read exactly once per turn (pr-agent review, PR #555).
+// are read exactly once per turn (review feedback, PR #555).
 func (a *Agent) buildMessagesWithSnapshots(ctx context.Context, history, carryover []*store.Message, currentMessage string, deferredTools []agentcore.Tool, skills []*skillbridge.Skill, snaps promptSnapshots) []llm.Message {
 	var msgs []llm.Message
 
