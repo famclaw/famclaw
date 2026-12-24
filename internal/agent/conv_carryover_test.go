@@ -360,7 +360,7 @@ func TestBuildMessagesCarryoverBlock(t *testing.T) {
 		{Role: "user", Content: "what links did you find last night"},
 		{Role: "assistant", Content: "I found three links about the science fair"},
 	}
-	msgs := a.buildMessages(context.Background(), nil, carryover, "you didn't open any of the links", nil)
+	msgs := a.buildMessages(context.Background(), nil, carryover, "you didn't open any of the links", nil, nil)
 
 	if len(msgs) < 2 {
 		t.Fatalf("expected carryover block after system prompt, got %d messages", len(msgs))
@@ -385,7 +385,7 @@ func TestBuildMessagesCarryoverBlock(t *testing.T) {
 	}
 
 	// No carryover => no extra block (parity with prior behavior).
-	msgs2 := a.buildMessages(context.Background(), nil, nil, "hi", nil)
+	msgs2 := a.buildMessages(context.Background(), nil, nil, "hi", nil, nil)
 	for _, m := range msgs2 {
 		if strings.Contains(m.Content, "<earlier_conversation>") {
 			t.Error("empty carryover must not inject a block")
@@ -577,7 +577,7 @@ func TestCarryoverBlockSurvivesCompression(t *testing.T) {
 		{Role: "user", Content: "filler one", PolicyAction: "allow"},
 		{Role: "assistant", Content: "filler answer one", PolicyAction: "allow"},
 	}
-	msgs := a.buildMessages(context.Background(), history, carryover, "you didn't open any of the links", nil)
+	msgs := a.buildMessages(context.Background(), history, carryover, "you didn't open any of the links", nil, nil)
 
 	sawCarryover, sawCurrent, sawOld := false, false, false
 	for _, m := range msgs {

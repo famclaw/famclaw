@@ -672,3 +672,77 @@ func TestFormatToolNames(t *testing.T) {
 		})
 	}
 }
+
+// TestRecoveredUnknownToolSkipOmitsUserBanner is the issue #550 fix: when a
+// deferred-tool ErrUnknownTool skip is recovered later in the same turn by a
+// successful call to the same tool, the user-facing "couldn't be run"
+// disclosure must not fire (the action did run), while the internal audit
+// note stays honest about the skip having occurred.
+func TestRecoveredUnknownToolSkipOmitsUserBanner(t *testing.T) {
+	t.Parallel()
+	skipErr := fmt.Errorf("%w %q", ErrUnknownTool, "record_lookup")
+	for _, tc := range []struct {
+		name       string
+		calls      []ToolResult
+		wantBanner bool
+	}{
+		{
+			name: "recovery by later success suppresses banner",
+			calls: []ToolResult{
+				{ToolName: "record_lookup", Disposition: DispositionSkipped, Error: skipErr},
+				{ToolName: "record_lookup", Disposition: DispositionAttempted, Outcome: OutcomeSuccess},
+			},
+			wantBanner: false,
+		},
+		{
+			name: "recovery matches namespaced spelling",
+			calls: []ToolResult{
+				{ToolName: "builtin__record_lookup", Disposition: DispositionSkipped, Error: skipErr},
+				{ToolName: "record_lookup", Disposition: DispositionAttempted, Outcome: OutcomeSuccess},
+			},
+			wantBanner: false,
+		},
+		{
+			name: "unrecovered skip still warns",
+			calls: []ToolResult{
+				{ToolName: "record_lookup", Disposition: DispositionSkipped, Error: skipErr},
+			},
+			wantBanner: true,
+		},
+		{
+			name: "success on a different tool does not recover",
+			calls: []ToolResult{
+				{ToolName: "record_lookup", Disposition: DispositionSkipped, Error: skipErr},
+				{ToolName: "other_tool", Disposition: DispositionAttempted, Outcome: OutcomeSuccess},
+			},
+			wantBanner: true,
+		},
+		{
+			name: "failed retry does not recover",
+			calls: []ToolResult{
+				{ToolName: "record_lookup", Disposition: DispositionSkipped, Error: skipErr},
+				{ToolName: "record_lookup", Disposition: DispositionAttempted, Outcome: OutcomeFailure},
+			},
+			wantBanner: true,
+		},
+		{
+			name: "non-unknown-tool skip is never recovered",
+			calls: []ToolResult{
+				{ToolName: "record_lookup", Disposition: DispositionSkipped, Error: errors.New("quarantined")},
+				{ToolName: "record_lookup", Disposition: DispositionAttempted, Outcome: OutcomeSuccess},
+			},
+			wantBanner: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			user, internal := classifyOutcomeNotes(tc.calls, buildReadOnlyIndex(nil))
+			gotBanner := strings.Contains(strings.ToLower(user), "couldn't be run")
+			if gotBanner != tc.wantBanner {
+				t.Errorf("user banner present = %v (user=%q), want %v", gotBanner, user, tc.wantBanner)
+			}
+			if !strings.Contains(internal, "skipped") {
+				t.Errorf("internal note %q should stay honest about the skip", internal)
+			}
+		})
+	}
+}

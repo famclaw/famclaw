@@ -1099,7 +1099,8 @@ func classifyOutcomeNotes(calls []ToolResult, readOnly map[string]bool) (userNot
 	var mutationFailures, readOnlyFailures []string
 	var mutationUnknowns, readOnlyUnknowns []string
 	var denied, pending, skipped bool
-	for _, call := range calls {
+	var userSkipped bool
+	for i, call := range calls {
 		switch call.Disposition {
 		case DispositionAttempted:
 			switch call.Outcome {
@@ -1124,8 +1125,18 @@ func classifyOutcomeNotes(calls []ToolResult, readOnly map[string]bool) (userNot
 			pending = true
 		case DispositionSkipped:
 			skipped = true
+			if !recoveredByLaterSuccess(calls, i) {
+				userSkipped = true
+			}
 		}
 	}
+
+	// recoveredByLaterSuccess reports whether a skipped call was superseded
+	// later in the SAME turn by a successful call to the same tool (issue
+	// #550): e.g. the model hit an ErrUnknownTool skip on a deferred tool,
+	// activated the group, and the retry succeeded. The user got the action
+	// they asked for, so the "couldn't be run" disclosure would be false —
+	// but the internal note stays honest about the skip having occurred.
 
 	// Mutation notes come first — they are the safety-relevant ones: a
 	// mutating action may have partially succeeded, so the user is warned
@@ -1149,9 +1160,11 @@ func classifyOutcomeNotes(calls []ToolResult, readOnly map[string]bool) (userNot
 	if pending {
 		userNotes = append(userNotes, "A tool call is pending approval and was not run.")
 	}
-	if skipped {
+	if userSkipped {
 		// The user must still learn the request was not fulfilled; only the
-		// state-machine prose stays internal.
+		// state-machine prose stays internal. A skip recovered by a later
+		// successful call to the same tool this turn (issue #550) is not
+		// reported — the action did run.
 		userNotes = append(userNotes, "Some requested actions couldn't be run.")
 	}
 
@@ -1167,6 +1180,27 @@ func classifyOutcomeNotes(calls []ToolResult, readOnly map[string]bool) (userNot
 		internalNotes = append(internalNotes, "A tool call was skipped and was not run.")
 	}
 	return strings.Join(userNotes, " "), strings.Join(internalNotes, " ")
+}
+
+// recoveredByLaterSuccess reports whether the skipped call at index i was
+// superseded later in the same turn by a successful call to the same tool
+// (issue #550). Only an ErrUnknownTool skip can be recovered this way —
+// that is the deferred-tool dead-end the model escapes by activating the
+// group and retrying. Names are compared through bareToolName so a bare
+// and a namespaced spelling of the same tool still match.
+func recoveredByLaterSuccess(calls []ToolResult, i int) bool {
+	call := calls[i]
+	if !errors.Is(call.Error, ErrUnknownTool) {
+		return false
+	}
+	name := bareToolName(call.ToolName)
+	for _, later := range calls[i+1:] {
+		if later.Disposition == DispositionAttempted && later.Outcome == OutcomeSuccess &&
+			bareToolName(later.ToolName) == name {
+			return true
+		}
+	}
+	return false
 }
 
 // outcomeWarning renders the user-facing plain-English disclosure for a
