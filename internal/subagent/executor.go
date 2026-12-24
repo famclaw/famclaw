@@ -179,7 +179,23 @@ func Execute(ctx context.Context, cfg Config, deps ExecutorDeps) (string, error)
 
 	client := llm.NewClient(ep.BaseURL, ep.Model, ep.APIKey).WithTimeout(ep.Timeout).WithReasoningCache(deps.ReasoningCache)
 
+	// A preset expands to a curated builtin allowlist when the caller did
+	// not pass an explicit tools list (explicit tools always win). Its
+	// safety directive (if any) joins the system prompt. An unknown preset
+	// name is rejected here rather than silently spawning a zero-tool agent.
+	allow := cfg.Tools
+	if cfg.Preset != "" && len(allow) == 0 {
+		expanded, err := presetTools(cfg.Preset, deps.BuiltinDefs)
+		if err != nil {
+			return "", err
+		}
+		allow = expanded
+	}
+
 	systemPrompt := buildSystemPrompt(cfg.Prompt)
+	if directive := presetDirective(cfg.Preset); directive != "" {
+		systemPrompt += "\n" + directive
+	}
 
 	messages := []llm.Message{
 		{Role: "system", Content: systemPrompt},
@@ -187,15 +203,16 @@ func Execute(ctx context.Context, cfg Config, deps ExecutorDeps) (string, error)
 	}
 
 	// Build tool definitions from the MCP pool. Default-deny: only tools
-	// explicitly listed in cfg.Tools are exposed to the subagent. DenyTools
-	// is subtracted from that allowlist. Empty cfg.Tools = no MCP tools.
-	// allowedTools also enforces at CallTool time — even if the LLM hallucinates
-	// a tool name not in the definitions, the executor won't call it.
+	// explicitly listed in cfg.Tools (or expanded from cfg.Preset) are
+	// exposed to the subagent. DenyTools is subtracted from that allowlist.
+	// Empty allowlist = no MCP tools. allowedTools also enforces at CallTool
+	// time — even if the LLM hallucinates a tool name not in the definitions,
+	// the executor won't call it.
 	var tools []llm.ToolDef
 	allowedTools := make(map[string]bool)
 	mcpReadOnly := make(map[string]bool)
 	if deps.Pool != nil {
-		tools, allowedTools, mcpReadOnly = filterTools(deps.Pool.ListToolInfos(), cfg.Tools, cfg.DenyTools)
+		tools, allowedTools, mcpReadOnly = filterTools(deps.Pool.ListToolInfos(), allow, cfg.DenyTools)
 	}
 	// Builtin tools (web_fetch, etc.) are also gated by the same allow/deny
 	// lists. Without this branch the subagent is limited to MCP tools only,
@@ -205,7 +222,7 @@ func Execute(ctx context.Context, cfg Config, deps ExecutorDeps) (string, error)
 	var allowedBuiltins map[string]bool
 	if len(deps.BuiltinDefs) > 0 && deps.BuiltinHandler != nil {
 		var bdefs []llm.ToolDef
-		bdefs, allowedBuiltins = filterBuiltinDefs(deps.BuiltinDefs, cfg.Tools, cfg.DenyTools)
+		bdefs, allowedBuiltins = filterBuiltinDefs(deps.BuiltinDefs, allow, cfg.DenyTools)
 		tools = append(tools, bdefs...)
 	}
 

@@ -1,0 +1,319 @@
+package subagent
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+// captureServer returns an httptest server that records the request bodies
+// it receives (used to assert which tools/system prompt the executor
+// actually offers the model).
+func captureServer(t *testing.T, responses []string) (*httptest.Server, *[]map[string]any) {
+	t.Helper()
+	var bodies []map[string]any
+	idx := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		bodies = append(bodies, body)
+		content := "done"
+		if idx < len(responses) {
+			content = responses[idx]
+		}
+		idx++
+		resp := map[string]any{
+			"choices": []map[string]any{
+				{"message": map[string]any{"role": "assistant", "content": content}, "finish_reason": "stop"},
+			},
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	t.Cleanup(server.Close)
+	return server, &bodies
+}
+
+func offeredToolNames(body map[string]any) []string {
+	raw, ok := body["tools"].([]any)
+	if !ok {
+		return nil
+	}
+	var names []string
+	for _, t := range raw {
+		tool, ok := t.(map[string]any)
+		if !ok {
+			continue
+		}
+		fn, ok := tool["function"].(map[string]any)
+		if !ok {
+			continue
+		}
+		if name, ok := fn["name"].(string); ok {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+func systemPromptOf(body map[string]any) string {
+	msgs, ok := body["messages"].([]any)
+	if !ok || len(msgs) == 0 {
+		return ""
+	}
+	first, ok := msgs[0].(map[string]any)
+	if !ok {
+		return ""
+	}
+	content, _ := first["content"].(string)
+	return content
+}
+
+func TestPresetTools_Expansion(t *testing.T) {
+	defs := testBuiltinDefs(
+		"builtin__web_fetch", "builtin__web_search",
+		"builtin__browser_navigate", "builtin__browser_click",
+		"builtin__todo",
+	)
+
+	tests := []struct {
+		name    string
+		preset  string
+		wantErr bool
+		notWant []string
+		wantAll []string
+	}{
+		{
+			name:    "research preset expands to curated list",
+			preset:  "research",
+			wantAll: []string{"web_search", "web_fetch", "browser_navigate", "browser_snapshot", "browser_extract", "file_write", "send_file"},
+		},
+		{
+			name:    "browser_task includes every browser_* def plus extras",
+			preset:  "browser_task",
+			wantAll: []string{"browser_navigate", "browser_click", "web_search", "file_write", "send_file"},
+			notWant: []string{"todo"},
+		},
+		{
+			name:    "unknown preset rejected",
+			preset:  "nope",
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := presetTools(tc.preset, defs)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("presetTools(%q) = %v, want error", tc.preset, got)
+				}
+				if !strings.Contains(err.Error(), tc.preset) {
+					t.Errorf("error %q should name the bad preset", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("presetTools(%q): %v", tc.preset, err)
+			}
+			set := make(map[string]bool, len(got))
+			for _, n := range got {
+				set[n] = true
+			}
+			for _, w := range tc.wantAll {
+				if !set[w] {
+					t.Errorf("preset %q missing %q in %v", tc.preset, w, got)
+				}
+			}
+			for _, n := range tc.notWant {
+				if set[n] {
+					t.Errorf("preset %q unexpectedly includes %q in %v", tc.preset, n, got)
+				}
+			}
+		})
+	}
+}
+
+func TestExecute_PresetResearchOffersCuratedTools(t *testing.T) {
+	server, bodies := captureServer(t, []string{"final answer"})
+
+	cfg := Config{Prompt: "research the thing", LLMProfile: "test-local", MaxTurns: 3, Preset: "research"}
+	deps := ExecutorDeps{
+		Config:      testConfig(server.URL),
+		MaxTokens:   100,
+		BuiltinDefs: testBuiltinDefs("builtin__web_fetch", "builtin__web_search", "builtin__todo"),
+		BuiltinHandler: func(ctx context.Context, name string, args map[string]any) (string, error) {
+			return "ok", nil
+		},
+	}
+
+	if _, err := Execute(context.Background(), cfg, deps); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if len(*bodies) == 0 {
+		t.Fatal("no LLM request captured")
+	}
+	names := offeredToolNames((*bodies)[0])
+	set := make(map[string]bool, len(names))
+	for _, n := range names {
+		set[strings.TrimPrefix(n, "builtin__")] = true
+	}
+	for _, want := range []string{"web_search", "web_fetch"} {
+		if !set[want] {
+			t.Errorf("preset research did not offer %q (offered: %v)", want, names)
+		}
+	}
+	if set["todo"] {
+		t.Errorf("preset research must not offer non-curated tool 'todo' (offered: %v)", names)
+	}
+}
+
+func TestExecute_PresetDenyToolsSubtracted(t *testing.T) {
+	server, bodies := captureServer(t, []string{"final answer"})
+
+	cfg := Config{
+		Prompt:     "research",
+		LLMProfile: "test-local",
+		MaxTurns:   3,
+		Preset:     "research",
+		DenyTools:  []string{"web_fetch"},
+	}
+	deps := ExecutorDeps{
+		Config:      testConfig(server.URL),
+		MaxTokens:   100,
+		BuiltinDefs: testBuiltinDefs("builtin__web_fetch", "builtin__web_search"),
+		BuiltinHandler: func(ctx context.Context, name string, args map[string]any) (string, error) {
+			return "ok", nil
+		},
+	}
+
+	if _, err := Execute(context.Background(), cfg, deps); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	names := offeredToolNames((*bodies)[0])
+	for _, n := range names {
+		if strings.TrimPrefix(n, "builtin__") == "web_fetch" {
+			t.Errorf("deny_tools did not subtract web_fetch (offered: %v)", names)
+		}
+	}
+	found := false
+	for _, n := range names {
+		if strings.TrimPrefix(n, "builtin__") == "web_search" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("web_search should still be offered after subtracting web_fetch (offered: %v)", names)
+	}
+}
+
+func TestExecute_ExplicitToolsWinOverPreset(t *testing.T) {
+	server, bodies := captureServer(t, []string{"final answer"})
+
+	cfg := Config{
+		Prompt:     "fetch one page",
+		LLMProfile: "test-local",
+		MaxTurns:   3,
+		Preset:     "research",
+		Tools:      []string{"web_fetch"},
+	}
+	deps := ExecutorDeps{
+		Config:      testConfig(server.URL),
+		MaxTokens:   100,
+		BuiltinDefs: testBuiltinDefs("builtin__web_fetch", "builtin__web_search"),
+		BuiltinHandler: func(ctx context.Context, name string, args map[string]any) (string, error) {
+			return "ok", nil
+		},
+	}
+
+	if _, err := Execute(context.Background(), cfg, deps); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	names := offeredToolNames((*bodies)[0])
+	if len(names) != 1 || strings.TrimPrefix(names[0], "builtin__") != "web_fetch" {
+		t.Errorf("explicit tools must win over preset; offered: %v", names)
+	}
+}
+
+func TestExecute_UnknownPresetRejected(t *testing.T) {
+	server, _ := captureServer(t, []string{"final answer"})
+
+	cfg := Config{Prompt: "x", LLMProfile: "test-local", Preset: "bogus"}
+	deps := ExecutorDeps{
+		Config:      testConfig(server.URL),
+		MaxTokens:   100,
+		BuiltinDefs: testBuiltinDefs("builtin__web_fetch"),
+	}
+
+	_, err := Execute(context.Background(), cfg, deps)
+	if err == nil {
+		t.Fatal("expected error for unknown preset, got nil")
+	}
+	if !strings.Contains(err.Error(), "bogus") {
+		t.Errorf("error should name the bad preset, got: %v", err)
+	}
+}
+
+func TestExecute_BrowserTaskPresetCarriesSafetyDirective(t *testing.T) {
+	server, bodies := captureServer(t, []string{"final answer"})
+
+	cfg := Config{Prompt: "book a flight", LLMProfile: "test-local", MaxTurns: 3, Preset: "browser_task"}
+	deps := ExecutorDeps{
+		Config:      testConfig(server.URL),
+		MaxTokens:   100,
+		BuiltinDefs: testBuiltinDefs("builtin__browser_navigate", "builtin__browser_click", "builtin__send_file"),
+		BuiltinHandler: func(ctx context.Context, name string, args map[string]any) (string, error) {
+			return "ok", nil
+		},
+	}
+
+	if _, err := Execute(context.Background(), cfg, deps); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	sys := systemPromptOf((*bodies)[0])
+	for _, want := range []string{"payment", "browser_screenshot", "send_file", "approval"} {
+		if !strings.Contains(strings.ToLower(sys), strings.ToLower(want)) {
+			t.Errorf("browser_task system prompt missing safety language %q in:\n%s", want, sys)
+		}
+	}
+	names := offeredToolNames((*bodies)[0])
+	set := make(map[string]bool)
+	for _, n := range names {
+		set[strings.TrimPrefix(n, "builtin__")] = true
+	}
+	if !set["browser_navigate"] || !set["browser_click"] || !set["send_file"] {
+		t.Errorf("browser_task preset did not offer browser tools (offered: %v)", names)
+	}
+}
+
+func TestSpawnAgentTool_SchemaHasPreset(t *testing.T) {
+	tool := SpawnAgentTool()
+	props, ok := tool.InputSchema["properties"].(map[string]any)
+	if !ok {
+		t.Fatal("InputSchema missing 'properties'")
+	}
+	preset, ok := props["preset"]
+	if !ok {
+		t.Fatal("missing 'preset' in schema properties")
+	}
+	m, ok := preset.(map[string]any)
+	if !ok {
+		t.Fatalf("preset schema is %T, want map", preset)
+	}
+	enum, ok := m["enum"].([]string)
+	if !ok {
+		t.Fatalf("preset schema missing string enum: %v", m["enum"])
+	}
+	want := map[string]bool{"research": true, "browser_task": true}
+	if len(enum) != len(want) {
+		t.Errorf("preset enum = %v, want %v", enum, []string{"research", "browser_task"})
+	}
+	for _, e := range enum {
+		if !want[e] {
+			t.Errorf("unexpected preset enum value %q", e)
+		}
+	}
+}
