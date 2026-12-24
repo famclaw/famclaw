@@ -409,11 +409,11 @@ func TestIntegration_FamilyState_SnapshotInjection(t *testing.T) {
 	for _, u := range env.cfg.Users {
 		known[u.Name] = true
 	}
-	snap, err := fs.AlwaysInjectedSnapshot(ctx, known)
+	injSnap, _, err := fs.PromptSnapshots(ctx, known)
 	if err != nil {
 		t.Fatalf("snapshot: %v", err)
 	}
-	rendered := snap.Render()
+	rendered := injSnap.Render()
 	if !strings.Contains(rendered, "<family_safety>") {
 		t.Errorf("snapshot missing tag wrapper: %q", rendered)
 	}
