@@ -57,6 +57,17 @@ var presetToolLists = map[string][]string{
 	},
 }
 
+// validatePreset checks a preset name without touching deps. It is called
+// unconditionally (even when an explicit tools list is supplied) so a typo'd
+// name is always rejected, while availability guards like "no browser_* tools"
+// only fire when the preset actually expands (see presetTools).
+func validatePreset(preset string) error {
+	if _, ok := presetToolLists[preset]; ok || preset == PresetBrowserTask {
+		return nil
+	}
+	return fmt.Errorf("unknown subagent preset %q (valid: %s, %s)", preset, PresetResearch, PresetBrowserTask)
+}
+
 // presetTools resolves a preset name to a tool allowlist. "research" is a
 // fixed curated list; "browser_task" is the read-only browser_* tools present
 // in defs plus the fixed non-browser extras. An unknown (or empty) preset is
@@ -65,28 +76,28 @@ var presetToolLists = map[string][]string{
 // available (browser tooling disabled). DenyTools is NOT subtracted here: the
 // allow/deny filters in Execute apply cfg.DenyTools uniformly after expansion.
 func presetTools(preset string, defs []llm.ToolDef) ([]string, error) {
+	if err := validatePreset(preset); err != nil {
+		return nil, err
+	}
 	if fixed, ok := presetToolLists[preset]; ok {
 		out := make([]string, len(fixed))
 		copy(out, fixed)
 		return out, nil
 	}
-	if preset == PresetBrowserTask {
-		seen := make(map[string]bool, len(defs))
-		var out []string
-		for _, def := range defs {
-			name := strings.TrimPrefix(def.Function.Name, "builtin__")
-			if browserTaskReadOnlyTools[name] && !seen[name] {
-				seen[name] = true
-				out = append(out, name)
-			}
+	seen := make(map[string]bool, len(defs))
+	var out []string
+	for _, def := range defs {
+		name := strings.TrimPrefix(def.Function.Name, "builtin__")
+		if browserTaskReadOnlyTools[name] && !seen[name] {
+			seen[name] = true
+			out = append(out, name)
 		}
-		if len(out) == 0 {
-			return nil, fmt.Errorf("browser_task preset: no browser_* tools available (browser tooling disabled?)")
-		}
-		out = append(out, browserTaskExtraTools...)
-		return out, nil
 	}
-	return nil, fmt.Errorf("unknown subagent preset %q (valid: %s, %s)", preset, PresetResearch, PresetBrowserTask)
+	if len(out) == 0 {
+		return nil, fmt.Errorf("browser_task preset: no browser_* tools available (browser tooling disabled?)")
+	}
+	out = append(out, browserTaskExtraTools...)
+	return out, nil
 }
 
 // presetDirective returns the extra system-prompt text a preset contributes

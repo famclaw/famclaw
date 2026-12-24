@@ -182,17 +182,21 @@ func Execute(ctx context.Context, cfg Config, deps ExecutorDeps) (string, error)
 	// Preset names are validated unconditionally, so a typo surfaces even
 	// when an explicit tools list is also passed. A preset expands to a
 	// curated builtin allowlist only when the caller did not pass an
-	// explicit tools list (explicit tools always win), and its safety
-	// directive joins the system prompt only when the preset actually
+	// explicit tools list (explicit tools always win — availability guards
+	// like "no browser_* tools" therefore only fire on that path), and its
+	// safety directive joins the system prompt only when the preset actually
 	// determined the allowlist.
 	allow := cfg.Tools
 	presetApplied := false
 	if cfg.Preset != "" {
-		expanded, err := presetTools(cfg.Preset, deps.BuiltinDefs)
-		if err != nil {
+		if err := validatePreset(cfg.Preset); err != nil {
 			return "", fmt.Errorf("resolving subagent preset %q: %w", cfg.Preset, err)
 		}
 		if len(allow) == 0 {
+			expanded, err := presetTools(cfg.Preset, deps.BuiltinDefs)
+			if err != nil {
+				return "", err
+			}
 			allow = expanded
 			presetApplied = true
 		}

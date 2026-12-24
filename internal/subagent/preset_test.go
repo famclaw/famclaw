@@ -364,6 +364,36 @@ func TestExecute_PresetDirectiveOnlyWhenPresetApplied(t *testing.T) {
 	}
 }
 
+func TestExecute_BrowserTaskPresetWithExplicitToolsSucceedsWithoutBrowserDefs(t *testing.T) {
+	server, bodies := captureServer(t, []string{"final answer"})
+
+	// Availability guards must not fire when explicit tools win: a valid
+	// preset name + explicit tools on a browser-less deploy still spawns.
+	cfg := Config{
+		Prompt:     "search for x",
+		LLMProfile: "test-local",
+		MaxTurns:   3,
+		Preset:     "browser_task",
+		Tools:      []string{"web_search"},
+	}
+	deps := ExecutorDeps{
+		Config:      testConfig(server.URL),
+		MaxTokens:   100,
+		BuiltinDefs: testBuiltinDefs("builtin__web_search"),
+		BuiltinHandler: func(ctx context.Context, name string, args map[string]any) (string, error) {
+			return "ok", nil
+		},
+	}
+
+	if _, err := Execute(context.Background(), cfg, deps); err != nil {
+		t.Fatalf("Execute with explicit tools and no browser defs must succeed: %v", err)
+	}
+	names := offeredToolNames((*bodies)[0])
+	if len(names) != 1 || strings.TrimPrefix(names[0], "builtin__") != "web_search" {
+		t.Errorf("explicit tools must win; offered: %v", names)
+	}
+}
+
 func TestSpawnAgentTool_SchemaHasPreset(t *testing.T) {
 	tool := SpawnAgentTool()
 	props, ok := tool.InputSchema["properties"].(map[string]any)

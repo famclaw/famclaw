@@ -259,9 +259,9 @@ The parent LLM can delegate sub-tasks to a different LLM profile via a built-in 
     "prompt": "Summarize the key risks in the attached log",
     "profile": "qwen3-local",          // optional: omit to use llm.subagent_profile (if set), else the default profile
     "timeout_seconds": 120,             // default 300, capped at 1800
-    "preset": "research",               // optional: "research" or "browser_task" curated tool preset
-    "tools": ["fs.read", "web.search"], // allowlist; wins over preset; omit for default-deny
-    "deny_tools": ["fs.write"]          // subtracted from the allowlist
+    "preset": "research",               // optional: "research" or "browser_task" curated tool allowlist; only used when "tools" is omitted
+    "tools": ["fs.read", "web.search"], // optional explicit allowlist; wins over preset; omitting both defaults to ["web_fetch"]
+    "deny_tools": ["fs.write"]          // subtracted from the effective allowlist
   }
 }
 ```
