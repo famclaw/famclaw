@@ -18,6 +18,17 @@ import (
 // retried turn never delivers the same file twice.
 const deliveredFilesMetaKey = "filesend_delivered_paths"
 
+// maxAutoDeliveriesPerTurn caps how many distinct files one turn can push
+// through the automatic backstop (issue #552 review). A single turn can batch
+// many qualifying tool results — the tool loop runs bounded iterations and
+// each can carry several calls — and auto-delivery is enabled by default, so
+// the cap is a runaway safety valve against flooding a family chat. It limits
+// only the automatic backstop: an explicit send_file call the model issues is
+// never capped. The strip stage shares the capped plan, so image links beyond
+// the cap are left intact rather than promising attachments that will not
+// arrive; a cap hit is logged for operators.
+const maxAutoDeliveriesPerTurn = 10
+
 // reLocalImageLink matches a markdown image link whose target is an absolute
 // local filesystem path. Chat gateways (Discord, Telegram, WhatsApp) cannot
 // render such links — the user would see the raw local path — so the stage
@@ -119,6 +130,12 @@ func markDelivered(turn *Turn, absPath string) map[string]struct{} {
 //     call passes (deps.policyAllowsSendFile, with the path as the call
 //     argument).
 //
+// At most maxAutoDeliveriesPerTurn files qualify per turn; candidates beyond
+// the cap are skipped (logged) and left to an explicit send_file if the user
+// wants them. Bounded reconsideration retries only fire on turns with zero
+// successful tool results (an empty plan), so the per-run cap is also the
+// per-turn cap in practice.
+//
 // The strip stage uses the plan to decide which local image links to remove
 // (only links whose target is in the plan — or already delivered — are
 // stripped); the delivery stage delivers exactly the plan. Both derive their
@@ -139,11 +156,16 @@ func deliveryPlan(ctx context.Context, turn *Turn, deps AutoDeliverDeps) []strin
 	delivered := deliveredSet(turn)
 	var plan []string
 	seen := make(map[string]struct{})
+	beyondCap := 0
 	for _, tr := range turn.ToolCalls {
 		if tr.Outcome != OutcomeSuccess || tr.Disposition != DispositionAttempted {
 			continue
 		}
 		for _, p := range extractPathCandidates(tr.Output) {
+			if len(plan) >= maxAutoDeliveriesPerTurn {
+				beyondCap++
+				continue
+			}
 			absPath, ok := deps.Resolve(p)
 			if !ok {
 				continue
@@ -160,6 +182,9 @@ func deliveryPlan(ctx context.Context, turn *Turn, deps AutoDeliverDeps) []strin
 			seen[absPath] = struct{}{}
 			plan = append(plan, absPath)
 		}
+	}
+	if beyondCap > 0 {
+		log.Printf("[agentcore] auto-deliver: per-turn cap of %d reached; %d further path candidate(s) were not delivered (an explicit send_file call still delivers them)", maxAutoDeliveriesPerTurn, beyondCap)
 	}
 	return plan
 }
@@ -205,9 +230,10 @@ func NewStageStripLocalImageLinks(deps AutoDeliverDeps) Stage {
 // produced but the model forgot to send (issue #552). It runs AFTER the
 // output policy gate: a blocked turn delivers nothing. It delivers exactly
 // deliveryPlan — each path already passed confinement, existence, the size
-// cap, the OPA tool_policy gate with its path argument, and per-turn
-// de-duplication — so an explicit send_file is never sent twice and pipeline
-// retries cannot re-deliver. The stage never mutates turn.Output (link
+// cap, the OPA tool_policy gate with its path argument, per-turn
+// de-duplication, and the per-turn delivery cap (maxAutoDeliveriesPerTurn) —
+// so an explicit send_file is never sent twice and pipeline retries cannot
+// re-deliver. The stage never mutates turn.Output (link
 // stripping happens in NewStageStripLocalImageLinks before the gate, so
 // gated content == sent content). Delivery is best-effort: a failed
 // delivery is logged, never fails the turn.

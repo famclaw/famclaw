@@ -2,8 +2,10 @@ package agentcore
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -325,6 +327,63 @@ func TestAutoDeliverPolicyGateReceivesPathArg(t *testing.T) {
 	}
 	if got := f.policyEval.lastIn.Args["path"]; got != imgPath {
 		t.Errorf("args[path] = %v, want %q", got, imgPath)
+	}
+}
+
+// TestAutoDeliverPerTurnCap pins the per-turn runaway safety valve (issue
+// #552 review): when more distinct files qualify than the cap allows, only
+// the first maxAutoDeliveriesPerTurn are auto-delivered, and the strip stage
+// — which shares the same capped plan — leaves the links beyond the cap
+// intact, so no stripped link promises an attachment that will not arrive.
+func TestAutoDeliverPerTurnCap(t *testing.T) {
+	outbox := t.TempDir()
+	f := newFakeAutoDeliver()
+
+	const total = maxAutoDeliveriesPerTurn + 2
+	var toolCalls []ToolResult
+	var paths []string
+	var segments []string
+	for i := 0; i < total; i++ {
+		p := filepath.Join(outbox, fmt.Sprintf("img%02d.png", i))
+		if err := os.WriteFile(p, []byte("png-bytes"), 0o600); err != nil {
+			t.Fatalf("write fixture: %v", err)
+		}
+		f.resolveOK[p] = true
+		toolCalls = append(toolCalls, successToolResult(`{"path":"`+p+`"}`))
+		paths = append(paths, p)
+		segments = append(segments, fmt.Sprintf("![c%d](%s) ", i, p))
+	}
+
+	turn := &Turn{
+		User:      &config.UserConfig{Name: "tester", Role: "parent"},
+		ToolCalls: toolCalls,
+		Output:    "Images: " + strings.Join(segments, ""),
+	}
+	// Mirror the pipeline order: strip runs before the output gate, delivery
+	// runs after it.
+	if err := NewStageStripLocalImageLinks(f.deps)(context.Background(), turn); err != nil {
+		t.Fatalf("strip stage: %v", err)
+	}
+	if err := NewStageAutoDeliverFiles(f.deps)(context.Background(), turn); err != nil {
+		t.Fatalf("deliver stage: %v", err)
+	}
+	if len(f.delivered) != maxAutoDeliveriesPerTurn {
+		t.Fatalf("delivered %d files, want the cap %d: %v", len(f.delivered), maxAutoDeliveriesPerTurn, f.delivered)
+	}
+	for i, p := range paths[:maxAutoDeliveriesPerTurn] {
+		if f.delivered[i] != p {
+			t.Errorf("delivered[%d] = %q, want %q", i, f.delivered[i], p)
+		}
+	}
+	want := "Images: "
+	for i := 0; i < maxAutoDeliveriesPerTurn; i++ {
+		want += fmt.Sprintf("c%d ", i)
+	}
+	for i := maxAutoDeliveriesPerTurn; i < total; i++ {
+		want += fmt.Sprintf("![c%d](%s) ", i, paths[i])
+	}
+	if turn.Output != want {
+		t.Errorf("turn.Output = %q, want %q", turn.Output, want)
 	}
 }
 
