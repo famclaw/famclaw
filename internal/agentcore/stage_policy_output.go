@@ -53,6 +53,10 @@ func NewStagePolicyOutput(eval *policy.Evaluator) Stage {
 			turn.SetMeta(OutputBlockedMetaKey, true)
 			return nil
 		}
+		// Bounded retries / reconsideration reuse this Turn: clear any block
+		// flag from an earlier attempt so a retry that now passes the gate is
+		// not still treated as blocked by auto-delivery and the token drain.
+		turn.DeleteMeta(OutputBlockedMetaKey)
 		if len(dec.Redact) > 0 {
 			out := turn.Output
 			for _, s := range dec.Redact {
