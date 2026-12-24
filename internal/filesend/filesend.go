@@ -101,27 +101,48 @@ func Handle(ctx context.Context, db DB, fileSenders map[string]gateway.FileSende
 	if n := utf8.RuneCountInString(caption); n > MaxCaptionChars {
 		return "", fmt.Errorf("send_file: caption is %d characters, above the %d character limit — shorten it and retry", n, MaxCaptionChars)
 	}
+	absPath, err := ResolvePath(sandboxRoot, extraReadDirs, path)
+	if err != nil {
+		return "", fmt.Errorf("resolving send_file path: %w", err)
+	}
+	return DeliverResolved(ctx, db, fileSenders, actor, auditGateway, deliveryGateway, dest, absPath, path, caption)
+}
+
+// ResolvePath confines path to the conversation sandbox and, failing that,
+// retries an absolute path against each configured extra read-only root
+// (filesend.extra_read_dirs). It is the shared containment entry point for
+// send_file and for auto-delivery of tool-produced files: relative paths are
+// sandbox-joined only (a relative path never addresses an extra root), and
+// symlink escapes are rejected by ConfinePath.
+func ResolvePath(sandboxRoot string, extraReadDirs []string, path string) (string, error) {
 	absPath, err := ConfinePath(sandboxRoot, path)
 	if err != nil {
 		// Fail-closed fallback: only an absolute path may be retried against
-		// the configured extra read-only roots; relative paths stay
-		// sandbox-joined (a relative path never addresses an extra root).
+		// the configured extra read-only roots.
 		if len(extraReadDirs) > 0 && filepath.IsAbs(path) {
 			if altPath, altErr := confineExtraReadDir(extraReadDirs, path); altErr == nil {
-				absPath = altPath
-				err = nil
+				return altPath, nil
 			}
 		}
-		if err != nil {
-			return "", fmt.Errorf("resolving send_file path: %w", err)
-		}
+		return "", err
 	}
+	return absPath, nil
+}
+
+// DeliverResolved validates absPath (regular file, size cap), delivers it
+// through the FileSender registered for deliveryGateway, records the audit
+// entry, and returns a confirmation string for the LLM transcript.
+// auditPath is the path recorded in the audit log (the caller-supplied
+// original, which may differ from the resolved absolute path). It is the
+// shared delivery core for send_file and for auto-delivery of
+// tool-produced files, so both enforce identical checks.
+func DeliverResolved(ctx context.Context, db DB, fileSenders map[string]gateway.FileSender, actor, auditGateway, deliveryGateway string, dest gateway.OutboundDestination, absPath, auditPath, caption string) (string, error) {
 	fi, err := os.Stat(absPath)
 	if err != nil {
 		return "", fmt.Errorf("stating file: %w", err)
 	}
 	if !fi.Mode().IsRegular() {
-		return "", fmt.Errorf("send_file: %q is not a regular file", path)
+		return "", fmt.Errorf("send_file: %q is not a regular file", auditPath)
 	}
 	if fi.Size() > MaxFileBytes {
 		return "", fmt.Errorf("send_file: %q is %d bytes, above the %d byte delivery limit", filepath.Base(absPath), fi.Size(), MaxFileBytes)
@@ -156,7 +177,7 @@ func Handle(ctx context.Context, db DB, fileSenders map[string]gateway.FileSende
 	// hold sensitive data, and the transcript already records the tool call.
 	if db != nil {
 		auditArgs := map[string]any{
-			"path":    path,
+			"path":    auditPath,
 			"name":    name,
 			"bytes":   len(data),
 			"caption": caption,
@@ -210,10 +231,47 @@ func ConfinePath(sandboxRoot, path string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("computing relative path: %w", err)
 	}
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+	if escapesRoot(rel) {
 		return "", fmt.Errorf("path %q escapes sandbox root %q", path, root)
 	}
 	return absPath, nil
+}
+
+// escapesRoot reports whether a filepath.Rel result points outside the root
+// ("..", "../..." or an absolute rel path).
+func escapesRoot(rel string) bool {
+	return rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel)
+}
+
+// WithinRoots reports whether an absolute path is contained in the
+// conversation sandbox or any configured extra read-only root. Unlike
+// ConfinePath it does not require the target to exist (a missing file is
+// resolved lexically after symlink evaluation of what does exist), and it
+// never delivers anything — it only classifies paths, e.g. to decide which
+// markdown image links in assistant text are unrenderable local paths.
+func WithinRoots(sandboxRoot string, extraReadDirs []string, path string) bool {
+	if !filepath.IsAbs(path) {
+		return false
+	}
+	roots := make([]string, 0, len(extraReadDirs)+1)
+	if sandboxRoot != "" {
+		roots = append(roots, sandboxRoot)
+	}
+	roots = append(roots, extraReadDirs...)
+	for _, root := range roots {
+		evalRoot, err := filepath.EvalSymlinks(filepath.Clean(root))
+		if err != nil {
+			evalRoot = filepath.Clean(root)
+		}
+		evalPath, err := filepath.EvalSymlinks(filepath.Clean(path))
+		if err != nil {
+			evalPath = filepath.Clean(path)
+		}
+		if rel, err := filepath.Rel(evalRoot, evalPath); err == nil && !escapesRoot(rel) {
+			return true
+		}
+	}
+	return false
 }
 
 // confineExtraReadDir resolves an absolute path against each configured

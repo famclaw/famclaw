@@ -552,6 +552,12 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 		return a.activateDeferredByName(turn, deferredTools, name)
 	}
 
+	// Auto-delivery of tool-produced files the model forgot to send
+	// (issue #552): the stage after the tool loop delivers verified files
+	// from the sandbox / filesend.extra_read_dirs unless this turn's
+	// builtin__send_file already delivered them.
+	deps.AutoDeliver = a.autoDeliverDeps(turn)
+
 	// Wire runtime scanning if configured
 	if a.cfg.SecCheck.Enabled && a.cfg.SecCheck.RuntimeScan {
 		deps.Quarantine = a.quarantine
@@ -1048,10 +1054,18 @@ func (a *Agent) makeBuiltinHandlerFor(turn *agentcore.Turn, deferred []agentcore
 			if a.db != nil {
 				auditDB = a.db
 			}
-			return filesend.Handle(ctx, auditDB, fileSenders, a.user.Name, a.gatewayForSave(), a.msgContext.Gateway, gateway.OutboundDestination{
+			out, err := filesend.Handle(ctx, auditDB, fileSenders, a.user.Name, a.gatewayForSave(), a.msgContext.Gateway, gateway.OutboundDestination{
 				ExternalID: a.msgContext.ExternalID,
 				GroupID:    a.msgContext.GroupID,
 			}, a.effectiveSandboxRoot, a.cfg.FileSend.ExtraReadDirs, path, caption)
+			if err == nil {
+				// Record the delivery on the turn so the auto-delivery stage
+				// never sends the same file twice this turn (issue #552).
+				if absPath, rerr := filesend.ResolvePath(a.effectiveSandboxRoot, a.cfg.FileSend.ExtraReadDirs, path); rerr == nil {
+					agentcore.MarkFileDelivered(turn, absPath)
+				}
+			}
+			return out, err
 		case "builtin__mcp_list":
 			deps := admin.Deps{DB: a.db, Cfg: a.cfg, Actor: a.user.Name, Gateway: a.auditGateway, MCP: a.pool, ConfigPath: a.configPath, Scanner: a.scanner}
 			return admin.HandleMCPList(ctx, deps, args)
@@ -1092,6 +1106,51 @@ func (a *Agent) confinePath(path string) (string, error) {
 	// Delegates to the shared containment rule (also used by send_file) so
 	// every conversation-file tool enforces identical escape checks.
 	return filesend.ConfinePath(a.effectiveSandboxRoot, path)
+}
+
+// autoDeliverDeps builds the agentcore auto-delivery closures (issue #552)
+// bound to this turn: delivery goes through the same filesend containment,
+// size, and audit path as an explicit builtin__send_file call, so an
+// auto-delivered file is indistinguishable from a model-sent one except in
+// the log.
+func (a *Agent) autoDeliverDeps(turn *agentcore.Turn) *agentcore.AutoDeliverDeps {
+	dest := gateway.OutboundDestination{
+		ExternalID: a.msgContext.ExternalID,
+		GroupID:    a.msgContext.GroupID,
+	}
+	return &agentcore.AutoDeliverDeps{
+		Resolve: func(path string) (string, bool) {
+			absPath, err := filesend.ResolvePath(a.effectiveSandboxRoot, a.cfg.FileSend.ExtraReadDirs, path)
+			if err != nil {
+				return "", false
+			}
+			fi, err := os.Stat(absPath)
+			if err != nil || !fi.Mode().IsRegular() || fi.Size() > filesend.MaxFileBytes {
+				return "", false
+			}
+			return absPath, true
+		},
+		Deliver: func(ctx context.Context, absPath string) error {
+			a.senderRegistryMu.RLock()
+			fileSenders := make(map[string]gateway.FileSender, len(a.fileSenderRegistry))
+			for k, v := range a.fileSenderRegistry {
+				fileSenders[k] = v
+			}
+			a.senderRegistryMu.RUnlock()
+			var auditDB filesend.DB
+			if a.db != nil {
+				auditDB = a.db
+			}
+			if _, err := filesend.DeliverResolved(ctx, auditDB, fileSenders, a.user.Name, a.gatewayForSave(), a.msgContext.Gateway, dest, absPath, absPath, ""); err != nil {
+				return err
+			}
+			agentcore.MarkFileDelivered(turn, absPath)
+			return nil
+		},
+		LocalPath: func(path string) bool {
+			return filesend.WithinRoots(a.effectiveSandboxRoot, a.cfg.FileSend.ExtraReadDirs, path)
+		},
+	}
 }
 
 // Subagent timeout defaults / caps (in seconds).

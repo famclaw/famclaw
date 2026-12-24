@@ -4,6 +4,9 @@ All notable changes to FamClaw are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/).
 ## Unreleased
 
+### Added
+- **Auto-delivery of tool-produced files (#552).** When a tool call succeeds and its output reports a `path` inside the conversation sandbox or a configured `filesend.extra_read_dirs` root — and the file exists, is regular, and passes the 25 MiB cap — the turn now delivers it automatically through the gateway's file sender if the model never called `builtin__send_file` for that exact path. Deliveries are deduplicated per turn (an explicit `send_file` is never sent twice, and bounded pipeline retries cannot re-deliver), reuse the same containment/size/audit path as `send_file`, and are logged. Unrenderable local markdown image links (`![caption](/local/path)`) pointing inside those roots are stripped from the final text so gateways never show a raw local path.
+
 ## v0.19.0 — 2026-12-24
 
 ### Added

@@ -52,6 +52,12 @@ type FamilyPipelineDeps struct {
 	// deferred tool (progressive disclosure, issue #540) can implicitly
 	// activate it on the live turn instead of being denied.
 	ActivateDeferred func(name string) (string, bool)
+
+	// AutoDeliver enables auto-delivery of tool-produced files the model
+	// forgot to send (issue #552). When non-nil, a stage after the tool
+	// loop delivers verified files from the sandbox / extra_read_dirs and
+	// strips unrenderable local markdown image links from the final text.
+	AutoDeliver *AutoDeliverDeps
 }
 
 // FamilyPipeline assembles the full family chat pipeline:
@@ -98,6 +104,13 @@ func FamilyPipeline(deps FamilyPipelineDeps) Pipeline {
 			ReceiptStore:     deps.ReceiptStore,
 			ActivateDeferred: deps.ActivateDeferred,
 		}))
+	}
+
+	// Auto-deliver tool-produced files the model forgot to send (issue
+	// #552). Placed after the tool loop so an explicit send_file earlier in
+	// the same turn is already recorded on the turn and is not duplicated.
+	if deps.AutoDeliver != nil {
+		stages = stages.Append(NewStageAutoDeliverFiles(*deps.AutoDeliver))
 	}
 
 	// Output policy

@@ -541,3 +541,73 @@ func TestToolDefinition(t *testing.T) {
 		t.Error("caption property missing from schema")
 	}
 }
+
+// TestWithinRoots pins the containment classifier used to decide which
+// markdown image links in assistant text are unrenderable local paths
+// (issue #552): only absolute paths inside the sandbox or a configured
+// extra read root qualify; existence is not required.
+func TestWithinRoots(t *testing.T) {
+	sandboxRoot := t.TempDir()
+	extraRoot := t.TempDir()
+	outside := t.TempDir()
+
+	tests := []struct {
+		name          string
+		sandboxRoot   string
+		extraReadDirs []string
+		path          string
+		want          bool
+	}{
+		{
+			name:        "absolute path inside sandbox",
+			sandboxRoot: sandboxRoot,
+			path:        filepath.Join(sandboxRoot, "pic.png"),
+			want:        true,
+		},
+		{
+			name:          "absolute path inside extra read dir",
+			sandboxRoot:   sandboxRoot,
+			extraReadDirs: []string{extraRoot},
+			path:          filepath.Join(extraRoot, "gen.png"),
+			want:          true,
+		},
+		{
+			name:          "missing file inside extra root still classifies as local",
+			sandboxRoot:   sandboxRoot,
+			extraReadDirs: []string{extraRoot},
+			path:          filepath.Join(extraRoot, "not-yet-written.png"),
+			want:          true,
+		},
+		{
+			name:        "path outside all roots rejected",
+			sandboxRoot: sandboxRoot,
+			path:        filepath.Join(outside, "secret.txt"),
+			want:        false,
+		},
+		{
+			name:        "traversal escape rejected",
+			sandboxRoot: sandboxRoot,
+			path:        filepath.Join(sandboxRoot, "..", "outside.txt"),
+			want:        false,
+		},
+		{
+			name:        "relative path never qualifies",
+			sandboxRoot: sandboxRoot,
+			path:        "pic.png",
+			want:        false,
+		},
+		{
+			name:        "http URL is not a local path",
+			sandboxRoot: sandboxRoot,
+			path:        "https://example.com/pic.png",
+			want:        false,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := WithinRoots(tc.sandboxRoot, tc.extraReadDirs, tc.path); got != tc.want {
+				t.Errorf("WithinRoots(%q) = %v, want %v", tc.path, got, tc.want)
+			}
+		})
+	}
+}
