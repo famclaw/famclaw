@@ -224,6 +224,77 @@ func TestChatRefreshesConversationSummary(t *testing.T) {
 	}
 }
 
+// TestChatSummaryBatchCapsFirstRefresh pins that the first refresh of a
+// conversation with a large backlog never pastes the whole history into one
+// summarizer prompt: at most summaryBatchMax fallen messages are folded per
+// turn, and coverage advances by exactly that batch.
+func TestChatSummaryBatchCapsFirstRefresh(t *testing.T) {
+	var (
+		mu          sync.Mutex
+		summaryReqs []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/tags" {
+			json.NewEncoder(w).Encode(map[string]any{"models": []map[string]string{{"name": "test"}}})
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), "running summary") {
+			mu.Lock()
+			summaryReqs = append(summaryReqs, string(body))
+			mu.Unlock()
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, sseChunk("Digest of batch."))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	a := carryoverTestAgent(t, gateway.MsgContext{Gateway: "telegram", ConvID: "conv-batch"})
+	a.llmClient = llm.NewClient(srv.URL, "test", "")
+
+	// Seed 200 allowed messages (100 pairs); Chat saves one more (201), so
+	// 181 have fallen out of the 20-message window — far more than one
+	// batch.
+	msgs := make([][2]string, 0, 200)
+	for i := 0; i < 100; i++ {
+		msgs = append(msgs, [2]string{"user", fmt.Sprintf("early question %d", i)},
+			[2]string{"assistant", fmt.Sprintf("early answer %d", i)})
+	}
+	seedConversation(t, a.db, "conv-batch", "parent", "telegram", "", msgs, nil)
+
+	if _, err := a.Chat(context.Background(), "what about the hotel?", nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(summaryReqs) != 1 {
+		t.Fatalf("summarizer called %d times, want 1", len(summaryReqs))
+	}
+	// The prompt must contain at most summaryBatchMax messages: raw index
+	// summaryBatchMax-1 (assistant "early answer 19") is the last message of
+	// the batch; raw index summaryBatchMax ("early question 20") must not
+	// appear.
+	lastInBatch := "early answer 19"
+	pastBatch := "early question 20"
+	if !strings.Contains(summaryReqs[0], lastInBatch) {
+		t.Errorf("summarizer prompt missing last message of the capped batch (%q)", lastInBatch)
+	}
+	if strings.Contains(summaryReqs[0], pastBatch) {
+		t.Error("summarizer prompt exceeded the batch cap — first batch must stay bounded")
+	}
+	summary, upto, err := a.db.ConversationSummary("conv-batch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary == "" {
+		t.Error("summary not persisted after capped first batch")
+	}
+	if upto != summaryBatchMax {
+		t.Errorf("summary_upto = %d, want %d (one capped batch)", upto, summaryBatchMax)
+	}
+}
+
 // TestChatSummaryRefreshSoftFail pins that a summarizer failure never breaks
 // the turn: the Chat still answers, and the previous summary (if any) is
 // kept untouched for the next retry.

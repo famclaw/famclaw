@@ -2720,6 +2720,15 @@ const conversationHistoryWindow = 20
 // produce per refresh — a digest, not a transcript.
 const summaryMaxTokens = 500
 
+// summaryBatchMax caps how many fallen-out messages ONE refresh folds into
+// the summary. Without a cap, the first refresh of a conversation that
+// predates this feature (or a retry after summarizer failures) would paste
+// the entire history into a single prompt far beyond the model context
+// window — and because the failure path does not advance coverage, the same
+// oversized call would repeat every turn. Batching keeps each call bounded;
+// the backlog drains over subsequent turns.
+const summaryBatchMax = 40
+
 // carryoverNeutralizedTags lists the structural delimiters used by injected
 // system blocks (this carry-over block, the conversation-summary block, the
 // user-memory snapshot, the family-safety snapshot, and the family-context
@@ -2813,7 +2822,15 @@ func (a *Agent) refreshConversationSummary(ctx context.Context) {
 	if fallen <= upto {
 		return
 	}
-	msgs, err := a.db.ConversationMessagesRange(a.convID, upto, fallen-upto)
+	// Fold at most summaryBatchMax fallen messages per turn so a first
+	// refresh of a long conversation never pastes its whole history into
+	// one prompt; the backlog drains over subsequent turns.
+	pending := fallen - upto
+	if pending > summaryBatchMax {
+		pending = summaryBatchMax
+	}
+	next := upto + pending
+	msgs, err := a.db.ConversationMessagesRange(a.convID, upto, pending)
 	if err != nil {
 		log.Printf("[agent][%s] conversation summary range: %v", a.user.Name, err)
 		return
@@ -2822,7 +2839,7 @@ func (a *Agent) refreshConversationSummary(ctx context.Context) {
 		// The whole fallen range was gated (block/pending/error turns are
 		// never summarized). Advance coverage so this range is not
 		// re-scanned every turn.
-		if err := a.db.SetConversationSummary(a.convID, summary, fallen); err != nil {
+		if err := a.db.SetConversationSummary(a.convID, summary, next); err != nil {
 			log.Printf("[agent][%s] conversation summary advance: %v", a.user.Name, err)
 		}
 		return
@@ -2831,6 +2848,9 @@ func (a *Agent) refreshConversationSummary(ctx context.Context) {
 		{Role: "user", Content: buildSummaryRequest(summary, msgs)},
 	}, 0.2, summaryMaxTokens)
 	if err != nil {
+		// Coverage is NOT advanced: the same bounded batch is retried on
+		// the next turn rather than dropping those messages from the
+		// summary.
 		log.Printf("[agent][%s] conversation summary refresh: %v", a.user.Name, err)
 		return
 	}
@@ -2840,7 +2860,7 @@ func (a *Agent) refreshConversationSummary(ctx context.Context) {
 		// fallen messages are retried on the next turn.
 		return
 	}
-	if err := a.db.SetConversationSummary(a.convID, merged, fallen); err != nil {
+	if err := a.db.SetConversationSummary(a.convID, merged, next); err != nil {
 		log.Printf("[agent][%s] conversation summary save: %v", a.user.Name, err)
 	}
 }
