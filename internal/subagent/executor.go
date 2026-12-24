@@ -179,22 +179,30 @@ func Execute(ctx context.Context, cfg Config, deps ExecutorDeps) (string, error)
 
 	client := llm.NewClient(ep.BaseURL, ep.Model, ep.APIKey).WithTimeout(ep.Timeout).WithReasoningCache(deps.ReasoningCache)
 
-	// A preset expands to a curated builtin allowlist when the caller did
-	// not pass an explicit tools list (explicit tools always win). Its
-	// safety directive (if any) joins the system prompt. An unknown preset
-	// name is rejected here rather than silently spawning a zero-tool agent.
+	// Preset names are validated unconditionally, so a typo surfaces even
+	// when an explicit tools list is also passed. A preset expands to a
+	// curated builtin allowlist only when the caller did not pass an
+	// explicit tools list (explicit tools always win), and its safety
+	// directive joins the system prompt only when the preset actually
+	// determined the allowlist.
 	allow := cfg.Tools
-	if cfg.Preset != "" && len(allow) == 0 {
+	presetApplied := false
+	if cfg.Preset != "" {
 		expanded, err := presetTools(cfg.Preset, deps.BuiltinDefs)
 		if err != nil {
-			return "", err
+			return "", fmt.Errorf("resolving subagent preset %q: %w", cfg.Preset, err)
 		}
-		allow = expanded
+		if len(allow) == 0 {
+			allow = expanded
+			presetApplied = true
+		}
 	}
 
 	systemPrompt := buildSystemPrompt(cfg.Prompt)
-	if directive := presetDirective(cfg.Preset); directive != "" {
-		systemPrompt += "\n" + directive
+	if presetApplied {
+		if directive := presetDirective(cfg.Preset); directive != "" {
+			systemPrompt += "\n" + directive
+		}
 	}
 
 	messages := []llm.Message{

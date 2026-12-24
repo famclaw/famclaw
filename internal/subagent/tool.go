@@ -58,7 +58,7 @@ func SpawnAgentTool() agentcore.Tool {
 				"preset": map[string]any{
 					"type":        "string",
 					"enum":        []string{"research", "browser_task"},
-					"description": "Curated tool preset: 'research' = web_search, web_fetch, browser read tools, file_write, send_file; 'browser_task' = READ-ONLY browser tools (navigate, snapshot, extract, wait_for, screenshot) plus web_search, file_write, send_file — it cannot fill forms or click, so pass those tools explicitly in 'tools' for any interaction step. Ignored when 'tools' is given explicitly.",
+					"description": "Curated tool preset: 'research' = web_search, web_fetch, browser read tools, file_write, send_file; 'browser_task' = READ-ONLY browser tools (navigate, snapshot, extract, wait_for, screenshot) plus web_search, file_write, send_file — it cannot fill forms or click, so pass those tools explicitly in 'tools' for any interaction step. Ignored when 'tools' is given explicitly, but an unknown preset name is rejected either way.",
 				},
 				"deny_tools": map[string]any{
 					"type":        "array",

@@ -305,6 +305,65 @@ func TestExecute_BrowserTaskPresetCarriesSafetyDirective(t *testing.T) {
 	}
 }
 
+func TestExecute_UnknownPresetRejectedEvenWithExplicitTools(t *testing.T) {
+	server, bodies := captureServer(t, []string{"final answer"})
+
+	cfg := Config{
+		Prompt:     "x",
+		LLMProfile: "test-local",
+		Preset:     "bogus",
+		Tools:      []string{"web_fetch"},
+	}
+	deps := ExecutorDeps{
+		Config:      testConfig(server.URL),
+		MaxTokens:   100,
+		BuiltinDefs: testBuiltinDefs("builtin__web_fetch"),
+		BuiltinHandler: func(ctx context.Context, name string, args map[string]any) (string, error) {
+			return "ok", nil
+		},
+	}
+
+	if _, err := Execute(context.Background(), cfg, deps); err == nil {
+		t.Fatal("unknown preset must be rejected even when explicit tools are passed")
+	} else if !strings.Contains(err.Error(), "bogus") {
+		t.Errorf("error should name the bad preset, got: %v", err)
+	}
+	if len(*bodies) != 0 {
+		t.Errorf("no LLM request should be made for an invalid preset; captured %d", len(*bodies))
+	}
+}
+
+func TestExecute_PresetDirectiveOnlyWhenPresetApplied(t *testing.T) {
+	server, bodies := captureServer(t, []string{"final answer"})
+
+	// Explicit tools win over the preset, so the read-only directive must
+	// NOT be injected — otherwise the subagent would refuse the mutating
+	// tools the parent explicitly granted.
+	cfg := Config{
+		Prompt:     "fill and submit the form",
+		LLMProfile: "test-local",
+		MaxTurns:   3,
+		Preset:     "browser_task",
+		Tools:      []string{"browser_navigate", "browser_click", "send_file"},
+	}
+	deps := ExecutorDeps{
+		Config:      testConfig(server.URL),
+		MaxTokens:   100,
+		BuiltinDefs: testBuiltinDefs("builtin__browser_navigate", "builtin__browser_click", "builtin__send_file"),
+		BuiltinHandler: func(ctx context.Context, name string, args map[string]any) (string, error) {
+			return "ok", nil
+		},
+	}
+
+	if _, err := Execute(context.Background(), cfg, deps); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	sys := strings.ToLower(systemPromptOf((*bodies)[0]))
+	if strings.Contains(sys, "read-only") {
+		t.Errorf("preset directive must not be injected when explicit tools win; system prompt:\n%s", sys)
+	}
+}
+
 func TestSpawnAgentTool_SchemaHasPreset(t *testing.T) {
 	tool := SpawnAgentTool()
 	props, ok := tool.InputSchema["properties"].(map[string]any)
