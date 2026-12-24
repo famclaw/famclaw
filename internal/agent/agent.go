@@ -478,7 +478,15 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 			log.Printf("[agent][%s] carry-over tail lookup: %v", a.user.Name, err)
 		}
 	}
-	messages := a.buildMessages(ctx, history, carryover, userMessage, deferredTools)
+	// Resolve the skill inventory fresh for THIS message (runtime
+	// `skill install|enable|disable` mutations only touch disk); the same
+	// snapshot feeds both the prompt injection and the deferred-group
+	// pre-activation below (issue #550).
+	var skills []*skillbridge.Skill
+	if a.skillResolver != nil {
+		skills = a.skillResolver()
+	}
+	messages := a.buildMessages(ctx, history, carryover, userMessage, deferredTools, skills)
 
 	// Build the pipeline turn
 	turn := &agentcore.Turn{
@@ -514,6 +522,16 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 	turn.Tools = append(turn.Tools, coreTools...)
 	if len(deferredTools) > 0 {
 		turn.Tools = append(turn.Tools, activateToolsDefinition())
+	}
+	// Issue #550: a skill whose name matches a deferred group (e.g. skill
+	// "records" ↔ group "mcp:records") pre-activates that group, so the
+	// model can call the skill's tools in the same turn without first
+	// discovering and activating the group. Role gating is preserved: the
+	// group set comes from the role-filtered deferredTools, so a skill can
+	// never surface a group the role may not use.
+	if activated := preactivateGroupsForSkills(turn, deferredTools, skills); len(activated) > 0 {
+		log.Printf("[agent][%s] skill-matched deferred group(s) pre-activated: %s",
+			a.user.Name, strings.Join(activated, ", "))
 	}
 
 	// Buffer tokens during streaming so the output gate can evaluate the
@@ -2616,7 +2634,7 @@ func renderCarryoverContext(carryover []*store.Message) string {
 	return b.String()
 }
 
-func (a *Agent) buildMessages(ctx context.Context, history, carryover []*store.Message, currentMessage string, deferredTools []agentcore.Tool) []llm.Message {
+func (a *Agent) buildMessages(ctx context.Context, history, carryover []*store.Message, currentMessage string, deferredTools []agentcore.Tool, skills []*skillbridge.Skill) []llm.Message {
 	var msgs []llm.Message
 
 	// Build always-inject family-state and per-user memory snapshots once,
@@ -2644,15 +2662,6 @@ func (a *Agent) buildMessages(ctx context.Context, history, carryover []*store.M
 	var allBuiltinNames []string
 	for _, t := range a.builtinTools {
 		allBuiltinNames = append(allBuiltinNames, strings.TrimPrefix(t.Name, "builtin__"))
-	}
-
-	// Resolve the skill inventory fresh for THIS message: runtime
-	// `skill install|enable|disable` mutations only touch disk, so a
-	// construction-time snapshot would advertise a stale inventory until
-	// restart (FAC-42).
-	var skills []*skillbridge.Skill
-	if a.skillResolver != nil {
-		skills = a.skillResolver()
 	}
 
 	var systemPrompt string
