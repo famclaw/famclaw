@@ -187,6 +187,13 @@ type BrowserConfig struct {
 	AllowedRoles     []string `yaml:"allowed_roles,omitempty"`      // default ["parent"]
 	IdleSec          int      `yaml:"idle_seconds,omitempty"`       // per-user session idle close; default 300
 	SnapshotMaxChars int      `yaml:"snapshot_max_chars,omitempty"` // cap on browser_navigate/snapshot output; 0 = package default (5000)
+	// StateDir optionally persists each user's browser storage state (cookies,
+	// localStorage) to <state_dir>/<sanitized-user>.json so logins to
+	// booking/shopping/reservation sites survive idle session close. Empty
+	// (default) keeps the ephemeral per-session behavior. The directory is
+	// created 0700 and state files are written 0600 — they contain session
+	// cookies and must not be world-readable.
+	StateDir string `yaml:"state_dir,omitempty"`
 }
 
 // WebSearchConfig controls the built-in web_search tool. Disabled by default;
