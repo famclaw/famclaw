@@ -118,6 +118,29 @@ func TestPreactivateGroupsForSkills(t *testing.T) {
 			t.Fatalf("activated = %v, want none", got)
 		}
 	})
+
+	t.Run("explicit activate_tools after pre-activation does not duplicate defs", func(t *testing.T) {
+		turn := &agentcore.Turn{User: parent.user}
+		preactivateGroupsForSkills(turn, deferredFor(parent, turn),
+			[]*skillbridge.Skill{{Name: "records"}})
+		out, err := parent.handleActivateTools(turn, deferredFor(parent, turn),
+			map[string]any{"groups": []any{"mcp:records"}})
+		if err != nil {
+			t.Fatalf("handleActivateTools: %v", err)
+		}
+		if out != "all requested groups are already active this turn" {
+			t.Errorf("out = %q, want the already-active notice", out)
+		}
+		count := 0
+		for _, name := range toolNames(turn.Tools) {
+			if name == "record_lookup" {
+				count++
+			}
+		}
+		if count != 1 {
+			t.Errorf("record_lookup appears %d times in turn.Tools, want exactly 1", count)
+		}
+	})
 }
 
 // preactivateChatter records the wire definitions of each ChatWithTools
