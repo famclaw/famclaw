@@ -425,6 +425,38 @@ func (m *mockSender) Send(ctx context.Context, chatID string, text string) error
 
 // TestHandleSpawnAgent_TimeoutCap verifies the explicit timeout_seconds arg is
 // capped at subagentMaxTimeoutSec (1800s) and lower bounds default to 300s.
+// TestHandleSpawnAgent_NonStringPresetRejected verifies that a non-string
+// preset argument (easy for an LLM to produce, e.g. an array) is surfaced as
+// an error instead of being silently dropped and falling back to the
+// default ["web_fetch"] allowlist.
+func TestHandleSpawnAgent_NonStringPresetRejected(t *testing.T) {
+	a := &Agent{
+		user: &config.UserConfig{Name: "testuser", Role: "parent"},
+		cfg: &config.Config{
+			Users: []config.UserConfig{{Name: "testuser", Role: "parent"}},
+		},
+		scheduler: subagent.NewScheduler(2),
+	}
+
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+	}{
+		{"array preset", map[string]any{"prompt": "do the thing", "preset": []any{"research"}}},
+		{"numeric preset", map[string]any{"prompt": "do the thing", "preset": float64(2)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := a.handleSpawnAgent(context.Background(), tc.args)
+			if err == nil {
+				t.Fatal("expected error for non-string preset, got nil")
+			}
+			if !strings.Contains(err.Error(), "preset") {
+				t.Errorf("error should mention the preset argument, got: %v", err)
+			}
+		})
+	}
+}
+
 func TestHandleSpawnAgent_TimeoutCap(t *testing.T) {
 	tests := []struct {
 		name       string

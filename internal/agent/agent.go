@@ -1412,18 +1412,29 @@ func (a *Agent) handleSpawnAgent(ctx context.Context, args map[string]any) (stri
 
 	allowTools := parseStringList(args["tools"])
 	denyTools := parseStringList(args["deny_tools"])
-	// Default the subagent to web_fetch when the caller leaves tools
-	// empty — otherwise the subagent has zero tools and just answers
-	// from training data, which is the silent failure mode we saw
+	preset := ""
+	if raw, present := args["preset"]; present && raw != nil {
+		s, isStr := raw.(string)
+		if !isStr {
+			return "", fmt.Errorf("spawn_agent 'preset' must be a string (got %T: %v)", raw, raw)
+		}
+		preset = s
+	}
+	// Default the subagent to web_fetch when the caller leaves both tools
+	// and preset empty — otherwise the subagent has zero tools and just
+	// answers from training data, which is the silent failure mode we saw
 	// before v0.5.9 where the parent agent "delegated research" to a
-	// subagent that couldn't actually research anything.
-	if len(allowTools) == 0 {
+	// subagent that couldn't actually research anything. An explicit
+	// preset ("research" / "browser_task") expands to a curated
+	// allowlist inside the executor instead.
+	if len(allowTools) == 0 && preset == "" {
 		allowTools = []string{"web_fetch"}
 	}
 
 	cfg := subagent.Config{
 		Prompt:     prompt,
 		LLMProfile: profile,
+		Preset:     preset,
 		MaxTurns:   maxTurns,
 		Tools:      allowTools,
 		DenyTools:  denyTools,
