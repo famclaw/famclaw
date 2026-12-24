@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"image"
 	"image/color"
-	"image/gif"
 	"image/jpeg"
 	"io"
 	"math/rand"
@@ -357,22 +356,6 @@ func TestProcessImageAndAudioCoexist(t *testing.T) {
 	assert.True(t, hasImage, "expected an image attachment")
 }
 
-// createGradientJPEG returns a width×height gradient JPEG — small in bytes,
-// large in pixel dimensions — for resize-parity tests.
-func createGradientJPEG(width, height int) []byte {
-	img := image.NewRGBA(image.Rect(0, 0, width, height))
-	for y := 0; y < height; y++ {
-		for x := 0; x < width; x++ {
-			img.Set(x, y, color.RGBA{R: uint8(x * 255 / width), G: uint8(y * 255 / height), B: 128, A: 255})
-		}
-	}
-	var buf bytes.Buffer
-	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 90}); err != nil {
-		panic(err)
-	}
-	return buf.Bytes()
-}
-
 // createNoisyJPEG returns a deterministic random-noise JPEG. Noise is nearly
 // incompressible, so the fixture can exceed the 5MB attachment cap while the
 // resize path can still downscale it under the cap.
@@ -391,27 +374,11 @@ func createNoisyJPEG(width, height int) []byte {
 	return buf.Bytes()
 }
 
-// createGIF returns a single-frame GIF of the given dimensions. GIF cannot be
-// re-encoded by imageutil, so it must pass through the resize path unchanged.
-func createGIF(width, height int) []byte {
-	img := image.NewRGBA(image.Rect(0, 0, width, height))
-	for y := 0; y < height; y++ {
-		for x := 0; x < width; x++ {
-			img.Set(x, y, color.RGBA{R: uint8(x * 255 / width), A: 255})
-		}
-	}
-	var buf bytes.Buffer
-	if err := gif.Encode(&buf, img, nil); err != nil {
-		panic(err)
-	}
-	return buf.Bytes()
-}
-
 // TestProcessImageDownscaled verifies that a Discord image is downscaled to
 // fit imageutil's constraints before reaching the LLM — the same path the
 // Telegram gateway uses.
 func TestProcessImageDownscaled(t *testing.T) {
-	imgData := createGradientJPEG(2000, 1000)
+	imgData := imagetest.GradientJPEG(2000, 1000)
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "image/jpeg")
@@ -540,7 +507,7 @@ func TestProcessImageOverPixelBudgetSkipped(t *testing.T) {
 // imageutil cannot re-encode) passes through unchanged with its declared
 // MIME type.
 func TestProcessImageGIFPassthrough(t *testing.T) {
-	gifData := createGIF(100, 100)
+	gifData := imagetest.GIF(100, 100)
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "image/gif")

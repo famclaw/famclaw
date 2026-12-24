@@ -4,58 +4,13 @@ import (
 	"bytes"
 	"image"
 	"image/color"
-	"image/gif"
-	"image/jpeg"
 	"image/png"
-	"io"
 	"testing"
 
 	"github.com/famclaw/famclaw/internal/imagetest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-// createTestImage returns a width×height gradient JPEG.
-func createTestImage(width, height int) []byte {
-	return encodeImage(width, height, func(w io.Writer) error {
-		return jpeg.Encode(w, gradientImage(width, height), &jpeg.Options{Quality: 90})
-	})
-}
-
-// createTestPNGImage returns a width×height gradient PNG.
-func createTestPNGImage(width, height int) []byte {
-	return encodeImage(width, height, func(w io.Writer) error {
-		return png.Encode(w, gradientImage(width, height))
-	})
-}
-
-// createTestGIFImage returns a width×height single-frame GIF.
-func createTestGIFImage(width, height int) []byte {
-	return encodeImage(width, height, func(w io.Writer) error {
-		return gif.Encode(w, gradientImage(width, height), nil)
-	})
-}
-
-func gradientImage(width, height int) image.Image {
-	img := image.NewRGBA(image.Rect(0, 0, width, height))
-	for y := 0; y < height; y++ {
-		for x := 0; x < width; x++ {
-			r := uint8((x * 255) / width)
-			g := uint8((y * 255) / height)
-			b := uint8(((x + y) * 255) / (width + height))
-			img.Set(x, y, color.RGBA{r, g, b, 255})
-		}
-	}
-	return img
-}
-
-func encodeImage(width, height int, enc func(w io.Writer) error) []byte {
-	var buf bytes.Buffer
-	if err := enc(&buf); err != nil {
-		panic(err)
-	}
-	return buf.Bytes()
-}
 
 func TestResizeImage(t *testing.T) {
 	tests := []struct {
@@ -69,43 +24,43 @@ func TestResizeImage(t *testing.T) {
 	}{
 		{
 			name:  "small image re-encoded within limits",
-			input: createTestImage(50, 50),
+			input: imagetest.GradientJPEG(50, 50),
 			maxW:  1280, maxH: 720,
 			wantMIME: "image/jpeg", wantFormat: "jpeg", wantW: 50, wantH: 50,
 		},
 		{
 			name:  "landscape scaled to fit width",
-			input: createTestImage(2000, 1000),
+			input: imagetest.GradientJPEG(2000, 1000),
 			maxW:  1280, maxH: 720,
 			wantMIME: "image/jpeg", wantFormat: "jpeg", wantW: 1280, wantH: 640,
 		},
 		{
 			name:  "portrait scaled to fit height",
-			input: createTestImage(1000, 2000),
+			input: imagetest.GradientJPEG(1000, 2000),
 			maxW:  1280, maxH: 720,
 			wantMIME: "image/jpeg", wantFormat: "jpeg", wantW: 360, wantH: 720,
 		},
 		{
 			name:  "square scaled to fit both limits",
-			input: createTestImage(2000, 2000),
+			input: imagetest.GradientJPEG(2000, 2000),
 			maxW:  1280, maxH: 720,
 			wantMIME: "image/jpeg", wantFormat: "jpeg", wantW: 720, wantH: 720,
 		},
 		{
 			name:  "image at constraints keeps dimensions",
-			input: createTestImage(1280, 720),
+			input: imagetest.GradientJPEG(1280, 720),
 			maxW:  1280, maxH: 720,
 			wantMIME: "image/jpeg", wantFormat: "jpeg", wantW: 1280, wantH: 720,
 		},
 		{
 			name:  "slightly larger image scaled down",
-			input: createTestImage(1300, 750),
+			input: imagetest.GradientJPEG(1300, 750),
 			maxW:  1280, maxH: 720,
 			wantMIME: "image/jpeg", wantFormat: "jpeg", wantW: 1248, wantH: 720,
 		},
 		{
 			name:  "custom constraints honored",
-			input: createTestImage(2000, 1000),
+			input: imagetest.GradientJPEG(2000, 1000),
 			maxW:  640, maxH: 480,
 			wantMIME: "image/jpeg", wantFormat: "jpeg", wantW: 640, wantH: 320,
 		},
@@ -113,19 +68,19 @@ func TestResizeImage(t *testing.T) {
 			// 20MP: above the old 16.7MP budget, within the 64MP budget —
 			// high-resolution phone photos must be downscaled, not rejected.
 			name:  "high-res photo within budget is downscaled",
-			input: createTestImage(5000, 4000),
+			input: imagetest.GradientJPEG(5000, 4000),
 			maxW:  1280, maxH: 720,
 			wantMIME: "image/jpeg", wantFormat: "jpeg", wantW: 900, wantH: 720,
 		},
 		{
 			name:  "PNG keeps PNG format and transparency",
-			input: createTestPNGImage(2000, 1000),
+			input: imagetest.GradientPNG(2000, 1000),
 			maxW:  1280, maxH: 720,
 			wantMIME: "image/png", wantFormat: "png", wantW: 1280, wantH: 640,
 		},
 		{
 			name:  "GIF passes through unchanged",
-			input: createTestGIFImage(100, 100),
+			input: imagetest.GIF(100, 100),
 			maxW:  1280, maxH: 720,
 			wantMIME: "", wantPassthru: true,
 		},
@@ -165,7 +120,7 @@ func TestResizeImage(t *testing.T) {
 }
 
 func TestResizeImageReducesBytes(t *testing.T) {
-	large := createTestImage(2000, 1000)
+	large := imagetest.GradientJPEG(2000, 1000)
 	out, _, err := ResizeImage(large, MaxImageWidth, MaxImageHeight)
 	require.NoError(t, err)
 	assert.Less(t, len(out), len(large), "downscaled image must be smaller than the original")
