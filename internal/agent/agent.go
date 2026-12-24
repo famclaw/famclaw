@@ -2822,6 +2822,18 @@ func (a *Agent) refreshConversationSummary(ctx context.Context) {
 	if fallen <= upto {
 		return
 	}
+	// Exponential backoff guards the persistently-broken-summarizer case:
+	// after a failed refresh the next attempt is suppressed until the
+	// scheduled time, so a dead endpoint degrades to one bounded attempt
+	// per backoff window instead of one failed round trip per chat turn.
+	suppressed, err := a.db.SummaryRefreshSuppressed(a.convID, a.now())
+	if err != nil {
+		log.Printf("[agent][%s] conversation summary backoff: %v", a.user.Name, err)
+		return
+	}
+	if suppressed {
+		return
+	}
 	// Fold at most summaryBatchMax fallen messages per turn so a first
 	// refresh of a long conversation never pastes its whole history into
 	// one prompt; the backlog drains over subsequent turns.
@@ -2848,16 +2860,25 @@ func (a *Agent) refreshConversationSummary(ctx context.Context) {
 		{Role: "user", Content: buildSummaryRequest(summary, msgs)},
 	}, 0.2, summaryMaxTokens)
 	if err != nil {
-		// Coverage is NOT advanced: the same bounded batch is retried on
-		// the next turn rather than dropping those messages from the
-		// summary.
+		// Coverage is NOT advanced: the same bounded batch is retried
+		// once the backoff window elapses rather than dropping those
+		// messages from the summary. Record the failure so consecutive
+		// failures stretch the retry interval (circuit-breaker style).
+		if rerr := a.db.RecordSummaryFailure(a.convID, a.now()); rerr != nil {
+			log.Printf("[agent][%s] conversation summary backoff record: %v", a.user.Name, rerr)
+		}
 		log.Printf("[agent][%s] conversation summary refresh: %v", a.user.Name, err)
 		return
 	}
 	merged = strings.TrimSpace(merged)
 	if merged == "" {
 		// Empty output keeps the previous summary AND its coverage; the
-		// fallen messages are retried on the next turn.
+		// fallen messages are retried after the backoff window, and the
+		// empty response counts as a failure so a persistently silent
+		// summarizer does not burn a call every turn.
+		if rerr := a.db.RecordSummaryFailure(a.convID, a.now()); rerr != nil {
+			log.Printf("[agent][%s] conversation summary backoff record: %v", a.user.Name, rerr)
+		}
 		return
 	}
 	if err := a.db.SetConversationSummary(a.convID, merged, next); err != nil {

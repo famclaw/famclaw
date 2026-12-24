@@ -617,6 +617,22 @@ func (d *DB) migrate() error {
 			return fmt.Errorf("migrate add conversations summary_upto: %w", err)
 		}
 	}
+	// Guard for existing deployments that predate the summarizer failure
+	// backoff columns (PR #561 review). A persistently broken summarizer
+	// (endpoint down, bad key, missing model) must not make every chat turn
+	// pay a full failed round trip: summary_failures counts consecutive
+	// refresh failures and summary_next_attempt is the unix time before
+	// which the refresh is skipped. Legacy rows keep 0 / 0 (no backoff).
+	if _, err := d.sql.ExecContext(context.Background(), `ALTER TABLE conversations ADD COLUMN summary_failures INTEGER NOT NULL DEFAULT 0`); err != nil {
+		if !strings.Contains(err.Error(), "duplicate column name") {
+			return fmt.Errorf("migrate add conversations summary_failures: %w", err)
+		}
+	}
+	if _, err := d.sql.ExecContext(context.Background(), `ALTER TABLE conversations ADD COLUMN summary_next_attempt INTEGER NOT NULL DEFAULT 0`); err != nil {
+		if !strings.Contains(err.Error(), "duplicate column name") {
+			return fmt.Errorf("migrate add conversations summary_next_attempt: %w", err)
+		}
+	}
 
 	// Same guard for the messages-level channel_key. Carry-over isolation is
 	// enforced per MESSAGE (not per conversation anchor): a conversation_id
@@ -1237,12 +1253,65 @@ func (d *DB) ConversationSummary(convID string) (string, int, error) {
 
 // SetConversationSummary persists the compact running summary for convID and
 // records how many leading messages it covers, so the next refresh only
-// summarizes the messages that fell out of the window since then.
+// summarizes the messages that fell out of the window since then. A
+// successful save also clears the failure backoff: the next failed refresh
+// starts the exponential sequence over from the first step.
 func (d *DB) SetConversationSummary(convID, summary string, upto int) error {
-	_, err := d.sql.Exec(`UPDATE conversations SET summary = ?, summary_upto = ? WHERE id = ?`,
+	_, err := d.sql.Exec(`UPDATE conversations SET summary = ?, summary_upto = ?, summary_failures = 0, summary_next_attempt = 0 WHERE id = ?`,
 		summary, upto, convID)
 	if err != nil {
 		return fmt.Errorf("saving conversation summary for %q: %w", convID, err)
+	}
+	return nil
+}
+
+// summaryBackoffBase and summaryBackoffCap bound the exponential backoff
+// applied after consecutive summarizer refresh failures: the Nth consecutive
+// failure schedules the next attempt N*base later, capped at cap, so a
+// persistently broken summarizer degrades to one bounded attempt per 30
+// minutes instead of one per chat turn.
+const (
+	summaryBackoffBase = 2 * time.Minute
+	summaryBackoffCap  = 30 * time.Minute
+)
+
+// SummaryRefreshSuppressed reports whether convID's summarizer is inside a
+// failure backoff window (the last refresh failed and the next attempt is
+// not yet due). An unknown conversation is never suppressed.
+func (d *DB) SummaryRefreshSuppressed(convID string, now time.Time) (bool, error) {
+	var next int64
+	err := d.sql.QueryRow(`SELECT summary_next_attempt FROM conversations WHERE id = ?`, convID).
+		Scan(&next)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, fmt.Errorf("querying summary backoff for %q: %w", convID, err)
+	}
+	return now.Unix() < next, nil
+}
+
+// RecordSummaryFailure counts one consecutive failed summarizer refresh for
+// convID and schedules the next attempt with exponential backoff. Coverage
+// (summary_upto) is NOT advanced, so the bounded batch is retried once the
+// window elapses.
+func (d *DB) RecordSummaryFailure(convID string, now time.Time) error {
+	var failures int
+	err := d.sql.QueryRow(`SELECT summary_failures FROM conversations WHERE id = ?`, convID).Scan(&failures)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return fmt.Errorf("reading summary failure count for %q: %w", convID, err)
+	}
+	failures++
+	delay := time.Duration(failures) * summaryBackoffBase
+	if delay > summaryBackoffCap {
+		delay = summaryBackoffCap
+	}
+	if _, err := d.sql.Exec(`UPDATE conversations SET summary_failures = ?, summary_next_attempt = ? WHERE id = ?`,
+		failures, now.Add(delay).Unix(), convID); err != nil {
+		return fmt.Errorf("recording summary failure for %q: %w", convID, err)
 	}
 	return nil
 }

@@ -2,6 +2,7 @@ package store
 
 import (
 	"testing"
+	"time"
 )
 
 // TestConversationSummaryRoundTrip pins the persistence contract for the
@@ -166,4 +167,90 @@ func TestConversationSummaryMigrationLegacyRow(t *testing.T) {
 	if summary != "" || upto != 0 {
 		t.Errorf("legacy row got (%q, %d), want (\"\", 0)", summary, upto)
 	}
+}
+
+// TestSummaryBackoff pins the consecutive-failure backoff contract: each
+// recorded failure pushes the next attempt further out (exponential, capped),
+// a successful save clears the window, and an unknown conversation is never
+// suppressed.
+func TestSummaryBackoff(t *testing.T) {
+	db, cleanup := newTestDB(t)
+	defer cleanup()
+
+	base := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	if err := db.SaveMessage("conv-bo", "parent", "", "user", "hi", "", "allow", "telegram"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SaveMessage("conv-bo2", "parent", "", "user", "hi", "", "allow", "telegram"); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("unknown conversation is never suppressed", func(t *testing.T) {
+		suppressed, err := db.SummaryRefreshSuppressed("conv-nope", base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if suppressed {
+			t.Error("unknown conversation must not be suppressed")
+		}
+		if err := db.RecordSummaryFailure("conv-nope", base); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("first failure suppresses for one base interval", func(t *testing.T) {
+		if err := db.RecordSummaryFailure("conv-bo", base); err != nil {
+			t.Fatal(err)
+		}
+		suppressed, err := db.SummaryRefreshSuppressed("conv-bo", base.Add(summaryBackoffBase-time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !suppressed {
+			t.Error("expected suppression inside the first backoff window")
+		}
+		suppressed, err = db.SummaryRefreshSuppressed("conv-bo", base.Add(summaryBackoffBase))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if suppressed {
+			t.Error("expected no suppression once the window elapses")
+		}
+	})
+
+	t.Run("consecutive failures stretch the interval, capped", func(t *testing.T) {
+		for i := 2; i <= 20; i++ {
+			if err := db.RecordSummaryFailure("conv-bo2", base); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// 20 failures: uncapped delay would be 40m, capped at 30m.
+		suppressed, err := db.SummaryRefreshSuppressed("conv-bo2", base.Add(30*time.Minute-time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !suppressed {
+			t.Error("expected suppression inside the capped backoff window")
+		}
+		suppressed, err = db.SummaryRefreshSuppressed("conv-bo2", base.Add(30*time.Minute))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if suppressed {
+			t.Error("expected no suppression at the cap boundary")
+		}
+	})
+
+	t.Run("successful save clears the window", func(t *testing.T) {
+		if err := db.SetConversationSummary("conv-bo", "digest", 5); err != nil {
+			t.Fatal(err)
+		}
+		suppressed, err := db.SummaryRefreshSuppressed("conv-bo", base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if suppressed {
+			t.Error("a successful summary save must clear the backoff")
+		}
+	})
 }

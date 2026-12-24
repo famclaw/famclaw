@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/famclaw/famclaw/internal/gateway"
 	"github.com/famclaw/famclaw/internal/llm"
@@ -345,6 +346,81 @@ func TestChatSummaryRefreshSoftFail(t *testing.T) {
 	}
 	if summary != "" || upto != 0 {
 		t.Errorf("failed refresh must not persist a summary, got (%q, %d)", summary, upto)
+	}
+}
+
+// TestChatSummaryBackoffOnPersistentFailure pins the circuit-breaker
+// behavior for a persistently broken summarizer: the first failed refresh
+// schedules the next attempt, and turns inside the backoff window do NOT
+// re-issue the summarizer call (no per-turn round trip against a dead
+// endpoint). Once the window elapses, the bounded batch is retried.
+func TestChatSummaryBackoffOnPersistentFailure(t *testing.T) {
+	var (
+		mu           sync.Mutex
+		summaryCalls int
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/tags" {
+			json.NewEncoder(w).Encode(map[string]any{"models": []map[string]string{{"name": "test"}}})
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), "running summary") {
+			mu.Lock()
+			summaryCalls++
+			mu.Unlock()
+			w.WriteHeader(http.StatusInternalServerError)
+			fmt.Fprint(w, `{"error":"boom"}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	a := carryoverTestAgent(t, gateway.MsgContext{Gateway: "telegram", ConvID: "conv-backoff"})
+	a.llmClient = llm.NewClient(srv.URL, "test", "")
+	clock := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	a.nowFn = func() time.Time { return clock }
+
+	msgs := make([][2]string, 0, 26)
+	for i := 0; i < 13; i++ {
+		msgs = append(msgs, [2]string{"user", fmt.Sprintf("early question %d", i)},
+			[2]string{"assistant", fmt.Sprintf("early answer %d", i)})
+	}
+	seedConversation(t, a.db, "conv-backoff", "parent", "telegram", "", msgs, nil)
+
+	// Turn 1: summarizer fails, the failure is recorded.
+	if _, err := a.Chat(context.Background(), "what about the hotel?", nil); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	if summaryCalls != 1 {
+		mu.Unlock()
+		t.Fatalf("summarizer called %d times on the first turn, want 1", summaryCalls)
+	}
+	mu.Unlock()
+
+	// Turn 2 inside the backoff window: no summarizer call at all.
+	if _, err := a.Chat(context.Background(), "and the tickets?", nil); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	if summaryCalls != 1 {
+		mu.Unlock()
+		t.Fatalf("summarizer called %d times inside the backoff window, want 1 (suppressed)", summaryCalls)
+	}
+	mu.Unlock()
+
+	// After the window elapses, the bounded batch is retried.
+	clock = clock.Add(2 * time.Minute)
+	if _, err := a.Chat(context.Background(), "still there?", nil); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if summaryCalls != 2 {
+		t.Fatalf("summarizer called %d times after the backoff window, want 2 (retry)", summaryCalls)
 	}
 }
 
