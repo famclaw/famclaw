@@ -2,13 +2,12 @@ package whatsapp
 
 import (
 	"bytes"
-	"encoding/binary"
-	"hash/crc32"
 	"image"
 	"image/color"
 	"image/png"
 	"testing"
 
+	"github.com/famclaw/famclaw/internal/imagetest"
 	"github.com/famclaw/famclaw/internal/imageutil"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
@@ -168,7 +167,7 @@ func TestPrepareImage(t *testing.T) {
 		{name: "undecodable but within cap falls back", orig: []byte("not an image"), mimetype: "image/webp", wantOK: true, wantMime: "image/webp"},
 		{name: "undecodable with empty mime defaults", orig: []byte("not an image"), mimetype: "", wantOK: true, wantMime: "image/jpeg"},
 		{name: "oversized undecodable dropped", orig: oversized, mimetype: "image/png", wantOK: false},
-		{name: "over pixel budget dropped", orig: createHeaderOnlyPNG(10000, 10000), mimetype: "image/png", wantOK: false},
+		{name: "over pixel budget dropped", orig: imagetest.HeaderOnlyPNG(10000, 10000), mimetype: "image/png", wantOK: false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -193,27 +192,6 @@ func TestPrepareImage(t *testing.T) {
 			}
 		})
 	}
-}
-
-// createHeaderOnlyPNG builds a valid PNG header (IHDR+IEND) declaring the
-// given dimensions without any pixel data, so the pixel-budget guard can be
-// tested without allocating a huge image.
-func createHeaderOnlyPNG(width, height int) []byte {
-	chunk := func(typ string, data []byte) []byte {
-		out := make([]byte, 12+len(data))
-		binary.BigEndian.PutUint32(out[0:4], uint32(len(data)))
-		copy(out[4:8], typ)
-		copy(out[8:8+len(data)], data)
-		binary.BigEndian.PutUint32(out[8+len(data):], crc32.ChecksumIEEE(append([]byte(typ), data...)))
-		return out
-	}
-	ihdr := make([]byte, 13)
-	binary.BigEndian.PutUint32(ihdr[0:4], uint32(width))
-	binary.BigEndian.PutUint32(ihdr[4:8], uint32(height))
-	ihdr[8] = 8 // bit depth
-	ihdr[9] = 2 // color type: RGB
-	out := append([]byte("\x89PNG\r\n\x1a\n"), chunk("IHDR", ihdr)...)
-	return append(out, chunk("IEND", nil)...)
 }
 
 func TestPrepareAudio(t *testing.T) {

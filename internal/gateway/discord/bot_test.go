@@ -4,11 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/crc32"
 	"image"
 	"image/color"
 	"image/gif"
@@ -29,6 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/famclaw/famclaw/internal/gateway"
+	"github.com/famclaw/famclaw/internal/imagetest"
 )
 
 // testDMCtx is the standard DM identity used by attachment-processing tests.
@@ -510,33 +509,11 @@ func TestDownloadImageStreamsOverCap(t *testing.T) {
 	assert.Empty(t, data)
 }
 
-// createHeaderOnlyPNG returns a PNG carrying only a valid IHDR header (the
-// given dimensions) and IEND — no pixel data. image.DecodeConfig can parse
-// it, which lets tests exercise the pixel-budget guard without allocating a
-// huge image.
-func createHeaderOnlyPNG(width, height int) []byte {
-	chunk := func(typ string, data []byte) []byte {
-		out := make([]byte, 12+len(data))
-		binary.BigEndian.PutUint32(out[0:4], uint32(len(data)))
-		copy(out[4:8], typ)
-		copy(out[8:8+len(data)], data)
-		binary.BigEndian.PutUint32(out[8+len(data):], crc32.ChecksumIEEE(append([]byte(typ), data...)))
-		return out
-	}
-	ihdr := make([]byte, 13)
-	binary.BigEndian.PutUint32(ihdr[0:4], uint32(width))
-	binary.BigEndian.PutUint32(ihdr[4:8], uint32(height))
-	ihdr[8] = 8 // bit depth
-	ihdr[9] = 2 // color type: RGB
-	out := append([]byte("\x89PNG\r\n\x1a\n"), chunk("IHDR", ihdr)...)
-	return append(out, chunk("IEND", nil)...)
-}
-
 // TestProcessImageOverPixelBudgetSkipped verifies that an image whose decoded
 // dimensions exceed the pixel budget is skipped explicitly, never forwarded
 // at full resolution.
 func TestProcessImageOverPixelBudgetSkipped(t *testing.T) {
-	bomb := createHeaderOnlyPNG(10000, 10000) // 100MP > 64MP budget
+	bomb := imagetest.HeaderOnlyPNG(10000, 10000) // 100MP > 64MP budget
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "image/png")
