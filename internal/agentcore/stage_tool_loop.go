@@ -1131,12 +1131,10 @@ func classifyOutcomeNotes(calls []ToolResult, readOnly map[string]bool) (userNot
 		}
 	}
 
-	// recoveredByLaterSuccess reports whether a skipped call was superseded
-	// later in the SAME turn by a successful call to the same tool (issue
-	// #550): e.g. the model hit an ErrUnknownTool skip on a deferred tool,
-	// activated the group, and the retry succeeded. The user got the action
-	// they asked for, so the "couldn't be run" disclosure would be false —
-	// but the internal note stays honest about the skip having occurred.
+	// userSkipped is set only when the skip was NOT recovered by a later
+	// successful call to the same tool (issue #550), so the user-facing
+	// "couldn't be run" disclosure never fires for a recovered skip; the
+	// internal audit note still records that a skip occurred.
 
 	// Mutation notes come first — they are the safety-relevant ones: a
 	// mutating action may have partially succeeded, so the user is warned

@@ -295,8 +295,9 @@ func (a *Agent) activateDeferredByName(turn *agentcore.Turn, deferred []agentcor
 
 // preactivateGroupsForSkills is the issue #550 fix: when a skill is
 // injected into the turn's prompt and its name matches a deferred group
-// (skill "records" ↔ group "mcp:records", or an exact group-name match),
-// that group's tools are appended to the live turn immediately. The
+// (skill "records" ↔ group "mcp:records", or an exact group-name match;
+// matching is case- and whitespace-insensitive), that group's tools are
+// appended to the live turn immediately. The
 // model can then call the skill's tools in the same turn instead of
 // hitting an unknown-tool skip and having to discover activate_tools
 // first. Only groups already present in the role-filtered deferred set
@@ -312,13 +313,24 @@ func preactivateGroupsForSkills(turn *agentcore.Turn, deferred []agentcore.Tool,
 		return nil
 	}
 
+	// Match is case- and whitespace-insensitive on both sides so a skill
+	// named "Records" or " records " still fires against group "mcp:records".
+	normalized := make(map[string]string, len(available))
+	for g := range available {
+		normalized[strings.ToLower(strings.TrimSpace(g))] = g
+	}
+
 	seen := make(map[string]bool, len(skills))
 	var candidates []string
 	for _, sk := range skills {
-		if sk == nil || sk.Name == "" {
+		if sk == nil {
 			continue
 		}
-		for _, g := range []string{sk.Name, mcpGroupPrefix + sk.Name} {
+		name := strings.ToLower(strings.TrimSpace(sk.Name))
+		if name == "" {
+			continue
+		}
+		for _, g := range []string{name, mcpGroupPrefix + name} {
 			if !seen[g] {
 				seen[g] = true
 				candidates = append(candidates, g)
@@ -332,11 +344,12 @@ func preactivateGroupsForSkills(turn *agentcore.Turn, deferred []agentcore.Tool,
 		already[t.Name] = true
 	}
 	var activated []string
-	for _, g := range candidates {
-		tools, ok := available[g]
+	for _, cand := range candidates {
+		g, ok := normalized[cand]
 		if !ok {
 			continue
 		}
+		tools := available[g]
 		changed := false
 		for _, t := range tools {
 			if !already[t.Name] {

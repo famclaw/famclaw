@@ -98,6 +98,18 @@ func TestPreactivateGroupsForSkills(t *testing.T) {
 		}
 	})
 
+	t.Run("matching is case- and whitespace-insensitive", func(t *testing.T) {
+		turn := &agentcore.Turn{User: parent.user}
+		activated := preactivateGroupsForSkills(turn, deferredFor(parent, turn),
+			[]*skillbridge.Skill{{Name: "  RECORDS "}})
+		if len(activated) != 1 || activated[0] != "mcp:records" {
+			t.Fatalf("activated = %v, want [mcp:records]", activated)
+		}
+		if !hasToolName(toolNames(turn.Tools), "record_lookup") {
+			t.Errorf("turn.Tools = %v, want record_lookup offered", toolNames(turn.Tools))
+		}
+	})
+
 	t.Run("skill matching nothing is a no-op", func(t *testing.T) {
 		turn := &agentcore.Turn{User: parent.user}
 		got := preactivateGroupsForSkills(turn, deferredFor(parent, turn),
