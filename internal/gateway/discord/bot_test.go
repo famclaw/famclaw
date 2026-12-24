@@ -1,12 +1,17 @@
 package discord
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	"image/color"
+	"image/jpeg"
 	"io"
+	"math/rand"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,8 +23,10 @@ import (
 
 	"github.com/bwmarrin/discordgo"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/famclaw/famclaw/internal/gateway"
+	"github.com/famclaw/famclaw/internal/imagetest"
 )
 
 // testDMCtx is the standard DM identity used by attachment-processing tests.
@@ -347,6 +354,179 @@ func TestProcessImageAndAudioCoexist(t *testing.T) {
 	}
 	assert.True(t, hasAudio, "expected an audio attachment")
 	assert.True(t, hasImage, "expected an image attachment")
+}
+
+// createNoisyJPEG returns a deterministic random-noise JPEG. Noise is nearly
+// incompressible, so the fixture can exceed the 5MB attachment cap while the
+// resize path can still downscale it under the cap.
+func createNoisyJPEG(width, height int) []byte {
+	img := image.NewRGBA(image.Rect(0, 0, width, height))
+	rng := rand.New(rand.NewSource(42))
+	for y := 0; y < height; y++ {
+		for x := 0; x < width; x++ {
+			img.Set(x, y, color.RGBA{R: uint8(rng.Intn(256)), G: uint8(rng.Intn(256)), B: uint8(rng.Intn(256)), A: 255})
+		}
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 95}); err != nil {
+		panic(err)
+	}
+	return buf.Bytes()
+}
+
+// TestProcessImageDownscaled verifies that a Discord image is downscaled to
+// fit imageutil's constraints before reaching the LLM — the same path the
+// Telegram gateway uses.
+func TestProcessImageDownscaled(t *testing.T) {
+	imgData := imagetest.GradientJPEG(2000, 1000)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/jpeg")
+		w.Write(imgData)
+	}))
+	defer ts.Close()
+
+	bot := NewWithSandbox("fake-token", t.TempDir(), "conversation")
+	atts := []*discordgo.MessageAttachment{
+		{ContentType: "image/jpeg", URL: ts.URL, Filename: "photo.jpg", Size: len(imgData)},
+	}
+
+	attachments, _ := bot.processAttachments(context.Background(), testDMCtx, atts)
+	require.Len(t, attachments, 1)
+	assert.Equal(t, "image", attachments[0].Type)
+	assert.Equal(t, "image/jpeg", attachments[0].MIMEType)
+
+	decoded, err := base64.StdEncoding.DecodeString(attachments[0].Data)
+	require.NoError(t, err)
+	img, _, err := image.Decode(bytes.NewReader(decoded))
+	require.NoError(t, err)
+	bounds := img.Bounds()
+	assert.Equal(t, 1280, bounds.Dx())
+	assert.Equal(t, 640, bounds.Dy())
+}
+
+// TestProcessImageRescuesOversized verifies that an image exceeding the 5MB
+// attachment cap is rescued by downscaling instead of being dropped — the
+// cap applies to the post-resize payload (Telegram parity).
+func TestProcessImageRescuesOversized(t *testing.T) {
+	imgData := createNoisyJPEG(2400, 2400)
+	require.Greater(t, len(imgData), 5*1024*1024, "test fixture must exceed the 5MB cap")
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/jpeg")
+		w.Write(imgData)
+	}))
+	defer ts.Close()
+
+	bot := NewWithSandbox("fake-token", t.TempDir(), "conversation")
+	atts := []*discordgo.MessageAttachment{
+		{ContentType: "image/jpeg", URL: ts.URL, Filename: "photo.jpg", Size: len(imgData)},
+	}
+
+	attachments, _ := bot.processAttachments(context.Background(), testDMCtx, atts)
+	require.Len(t, attachments, 1, "oversized image must be rescued by downscaling")
+	assert.Equal(t, "image/jpeg", attachments[0].MIMEType)
+
+	decoded, err := base64.StdEncoding.DecodeString(attachments[0].Data)
+	require.NoError(t, err)
+	assert.LessOrEqual(t, len(decoded), 5*1024*1024, "rescued payload must fit the cap")
+	img, _, err := image.Decode(bytes.NewReader(decoded))
+	require.NoError(t, err)
+	bounds := img.Bounds()
+	assert.Equal(t, 720, bounds.Dx())
+	assert.Equal(t, 720, bounds.Dy())
+}
+
+// TestProcessImageSkipsOverDownloadCap verifies that an image whose declared
+// size exceeds the download ceiling is skipped without being downloaded.
+func TestProcessImageSkipsOverDownloadCap(t *testing.T) {
+	bot := NewWithSandbox("fake-token", t.TempDir(), "conversation")
+	atts := []*discordgo.MessageAttachment{
+		{
+			ContentType: "image/jpeg",
+			URL:         "http://nonexistent.invalid/photo",
+			Filename:    "photo.jpg",
+			Size:        maxInboundImageBytes + 1,
+		},
+	}
+
+	attachments, notes := bot.processAttachments(context.Background(), testDMCtx, atts)
+	assert.Empty(t, attachments)
+	assert.Empty(t, notes)
+}
+
+// TestDownloadImageStreamsOverCap verifies the download ceiling is enforced
+// while streaming: a server that pushes more than maxInboundImageBytes must
+// be rejected without buffering the whole body.
+func TestDownloadImageStreamsOverCap(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/jpeg")
+		chunk := make([]byte, 64*1024)
+		for written := 0; written <= maxInboundImageBytes; written += len(chunk) {
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+		}
+	}))
+	defer ts.Close()
+
+	data, err := downloadImage(context.Background(), ts.URL)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "exceeds")
+	assert.Empty(t, data)
+}
+
+// TestProcessImageOverPixelBudgetSkipped verifies that an image whose decoded
+// dimensions exceed the pixel budget is skipped explicitly, never forwarded
+// at full resolution.
+func TestProcessImageOverPixelBudgetSkipped(t *testing.T) {
+	bomb := imagetest.HeaderOnlyPNG(10000, 10000) // 100MP > 64MP budget
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		w.Write(bomb)
+	}))
+	defer ts.Close()
+
+	bot := NewWithSandbox("fake-token", t.TempDir(), "conversation")
+	atts := []*discordgo.MessageAttachment{
+		{
+			ContentType: "image/png",
+			URL:         ts.URL,
+			Filename:    "bomb.png",
+			Size:        len(bomb),
+		},
+	}
+
+	attachments, notes := bot.processAttachments(context.Background(), testDMCtx, atts)
+	assert.Empty(t, attachments)
+	assert.Empty(t, notes)
+}
+
+// TestProcessImageGIFPassthrough verifies that a GIF attachment (a format
+// imageutil cannot re-encode) passes through unchanged with its declared
+// MIME type.
+func TestProcessImageGIFPassthrough(t *testing.T) {
+	gifData := imagetest.GIF(100, 100)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/gif")
+		w.Write(gifData)
+	}))
+	defer ts.Close()
+
+	bot := NewWithSandbox("fake-token", t.TempDir(), "conversation")
+	atts := []*discordgo.MessageAttachment{
+		{ContentType: "image/gif", URL: ts.URL, Filename: "anim.gif", Size: len(gifData)},
+	}
+
+	attachments, _ := bot.processAttachments(context.Background(), testDMCtx, atts)
+	require.Len(t, attachments, 1)
+	assert.Equal(t, "image/gif", attachments[0].MIMEType)
+
+	decoded, err := base64.StdEncoding.DecodeString(attachments[0].Data)
+	require.NoError(t, err)
+	assert.Equal(t, gifData, decoded, "GIF must pass through byte-identical")
 }
 
 // TestProcessAudioAttachmentDownloadFailure verifies that when the audio

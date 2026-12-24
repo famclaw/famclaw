@@ -7,6 +7,7 @@ import (
 	"image/png"
 	"testing"
 
+	"github.com/famclaw/famclaw/internal/imagetest"
 	"github.com/famclaw/famclaw/internal/imageutil"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
@@ -152,19 +153,21 @@ func TestExtractText(t *testing.T) {
 func TestPrepareImage(t *testing.T) {
 	smallPNG := testPNG(t, 100, 80)
 	oversized := make([]byte, imageutil.MaxImageBytes+1)
+	pngMagic := []byte("\x89PNG\r\n\x1a\n")
 
 	cases := []struct {
-		name         string
-		orig         []byte
-		mimetype     string
-		wantOK       bool
-		wantMime     string
-		wantJPEGData bool
+		name      string
+		orig      []byte
+		mimetype  string
+		wantOK    bool
+		wantMime  string
+		wantMagic []byte
 	}{
-		{name: "decodable image becomes JPEG", orig: smallPNG, mimetype: "image/png", wantOK: true, wantMime: "image/jpeg", wantJPEGData: true},
+		{name: "decodable image preserves format", orig: smallPNG, mimetype: "image/png", wantOK: true, wantMime: "image/png", wantMagic: pngMagic},
 		{name: "undecodable but within cap falls back", orig: []byte("not an image"), mimetype: "image/webp", wantOK: true, wantMime: "image/webp"},
 		{name: "undecodable with empty mime defaults", orig: []byte("not an image"), mimetype: "", wantOK: true, wantMime: "image/jpeg"},
 		{name: "oversized undecodable dropped", orig: oversized, mimetype: "image/png", wantOK: false},
+		{name: "over pixel budget dropped", orig: imagetest.HeaderOnlyPNG(10000, 10000), mimetype: "image/png", wantOK: false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -184,8 +187,8 @@ func TestPrepareImage(t *testing.T) {
 			if len(data) == 0 {
 				t.Error("kept image has empty data")
 			}
-			if tc.wantJPEGData && !bytes.HasPrefix(data, []byte{0xFF, 0xD8, 0xFF}) {
-				t.Error("JPEG mime but data is not JPEG")
+			if tc.wantMagic != nil && !bytes.HasPrefix(data, tc.wantMagic) {
+				t.Errorf("mime %q but data lacks the expected magic bytes", tc.wantMime)
 			}
 		})
 	}

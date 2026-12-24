@@ -1,6 +1,7 @@
 package whatsapp
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -90,14 +91,20 @@ func extractText(m *waE2E.Message) string {
 }
 
 // prepareImage downscales a downloaded image for the multimodal path and
-// enforces the platform byte cap. ResizeImage always yields JPEG, so a
-// successful resize reports "image/jpeg"; a failed decode falls back to the
-// original bytes when they fit the cap. ok is false when the image cannot be
-// represented within limits — the caller logs and drops it.
+// enforces the platform byte cap. ResizeImage preserves the source format
+// and reports the resulting MIME type; images above the decode pixel budget
+// are dropped explicitly instead of falling back to the full-resolution
+// original. Undecodable or non-re-encodable images (GIF/WebP) fall back to
+// the original bytes with the attachment's own MIME type when they fit the
+// cap. ok is false when the image cannot be represented within limits — the
+// caller logs and drops it.
 func prepareImage(orig []byte, mimetype string) (data []byte, mime string, ok bool) {
-	resized, err := imageutil.ResizeImage(orig, imageMaxDim)
-	if err == nil && len(resized) <= imageutil.MaxImageBytes {
-		return resized, "image/jpeg", true
+	resized, resizedMime, err := imageutil.ResizeImage(orig, imageMaxDim, imageMaxDim)
+	if err == nil && resizedMime != "" && len(resized) <= imageutil.MaxImageBytes {
+		return resized, resizedMime, true
+	}
+	if errors.Is(err, imageutil.ErrPixelBudgetExceeded) {
+		return nil, "", false
 	}
 	if len(orig) <= imageutil.MaxImageBytes {
 		if mimetype == "" {

@@ -465,15 +465,15 @@ func TestHandleMessageImageAttachment(t *testing.T) {
 		t.Fatalf("attachments = %d, want 1", len(got.Attachments))
 	}
 	att := got.Attachments[0]
-	if att.Type != "image" || att.MIMEType != "image/jpeg" {
-		t.Fatalf("attachment = %s/%s, want image/image/jpeg", att.Type, att.MIMEType)
+	if att.Type != "image" || att.MIMEType != "image/png" {
+		t.Fatalf("attachment = %s/%s, want image/image/png", att.Type, att.MIMEType)
 	}
 	raw, err := base64.StdEncoding.DecodeString(att.Data)
 	if err != nil {
 		t.Fatalf("attachment data is not valid base64: %v", err)
 	}
-	if raw[0] != 0xFF || raw[1] != 0xD8 {
-		t.Error("decoded attachment is not JPEG data")
+	if raw[0] != 0x89 || raw[1] != 0x50 {
+		t.Error("decoded attachment is not PNG data")
 	}
 	if len(f.sentTexts) != 0 {
 		t.Errorf("empty reply should not send, got %v", f.sentTexts)

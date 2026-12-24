@@ -70,6 +70,12 @@ var mimeToExtensions = map[string][]string{
 // (25MB — matches the transcription max_bytes default).
 const maxAudioBytes = 25 * 1024 * 1024
 
+// maxInboundImageBytes is the largest inbound image we download in order to
+// downscale it before sending to the LLM (25MB, matching the audio cap).
+// Images that still exceed imageutil.MaxImageBytes after downscaling are
+// skipped — mirroring the Telegram gateway's resize-then-cap flow.
+const maxInboundImageBytes = 25 * 1024 * 1024
+
 // maxOutboundFileNameBytes is Discord's limit on upload filenames.
 const maxOutboundFileNameBytes = 100
 
@@ -250,9 +256,11 @@ func (b *Bot) processAttachments(ctx context.Context, msgCtx gateway.MsgContext,
 		for _, attachment := range discordAttachments {
 			// Check if it's an image attachment
 			if strings.HasPrefix(attachment.ContentType, "image/") {
-				// Validate size (5MB limit)
-				if attachment.Size > imageutil.MaxImageBytes {
-					log.Printf("[discord] image %d bytes exceeds %d cap, skipping", attachment.Size, imageutil.MaxImageBytes)
+				// Skip absurdly large declared sizes before downloading;
+				// anything under the download ceiling gets a chance to be
+				// downscaled under imageutil.MaxImageBytes.
+				if attachment.Size > maxInboundImageBytes {
+					log.Printf("[discord] image %d bytes exceeds %d cap, skipping", attachment.Size, maxInboundImageBytes)
 					continue
 				}
 
@@ -263,11 +271,43 @@ func (b *Bot) processAttachments(ctx context.Context, msgCtx gateway.MsgContext,
 					continue
 				}
 
+				// Downscale to fit the LLM's vision limits, preserving the
+				// image format (same flow as the Telegram gateway).
+				resizedData, mime, err := imageutil.ResizeImage(imageData, imageutil.MaxImageWidth, imageutil.MaxImageHeight)
+				if err != nil {
+					if errors.Is(err, imageutil.ErrPixelBudgetExceeded) {
+						// Skip explicitly rather than forwarding the
+						// full-resolution original: decoding would risk the
+						// memory budget, and forwarding would exceed the byte
+						// cap and the LLM's vision limits.
+						log.Printf("[discord] image exceeds pixel budget, skipping: %v", err)
+						continue
+					}
+					log.Printf("[discord] failed to resize image: %v", err)
+					resizedData = imageData
+				}
+				if len(resizedData) > imageutil.MaxImageBytes {
+					// Resizing inflated the payload (or the format cannot be
+					// re-encoded); prefer the smaller of the two and skip
+					// only when even the smaller exceeds the cap.
+					if len(imageData) <= imageutil.MaxImageBytes {
+						resizedData = imageData
+					} else {
+						log.Printf("[discord] image %d bytes exceeds %d cap after resize, skipping", len(resizedData), imageutil.MaxImageBytes)
+						continue
+					}
+				}
+				if mime == "" {
+					// Passed through unchanged (e.g. GIF/WebP): keep the
+					// attachment's declared content type.
+					mime = attachment.ContentType
+				}
+
 				// Base64 encode and add to attachments
 				attachments = append(attachments, gateway.Attachment{
 					Type:     "image",
-					Data:     base64.StdEncoding.EncodeToString(imageData),
-					MIMEType: attachment.ContentType,
+					Data:     base64.StdEncoding.EncodeToString(resizedData),
+					MIMEType: mime,
 				})
 				continue
 			}
@@ -437,7 +477,9 @@ func (b *Bot) dmChannelID(ctx context.Context, userID string) (string, error) {
 	return ch.ID, nil
 }
 
-// downloadImage downloads image data from a URL.
+// downloadImage downloads image data from a URL, capping the download at
+// maxInboundImageBytes so oversized images can still be downscaled before
+// reaching the LLM.
 func downloadImage(ctx context.Context, url string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
@@ -467,15 +509,16 @@ func downloadImage(ctx context.Context, url string) ([]byte, error) {
 		return nil, fmt.Errorf("downloaded file is not an image: %s", contentType)
 	}
 
-	// Read the image data
-	data, err := io.ReadAll(resp.Body)
+	// Read the image data, bounding the read at the ceiling+1 so a hostile
+	// or misbehaving server cannot stream an unbounded body into memory.
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxInboundImageBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("reading image data: %w", err)
 	}
 
-	// Validate image size (5MB limit)
-	if len(data) > imageutil.MaxImageBytes {
-		return nil, fmt.Errorf("image size %d exceeds %d byte limit", len(data), imageutil.MaxImageBytes)
+	// Validate image size against the download ceiling.
+	if int64(len(data)) > maxInboundImageBytes {
+		return nil, fmt.Errorf("image exceeds %d byte limit", maxInboundImageBytes)
 	}
 
 	return data, nil
@@ -505,15 +548,16 @@ func downloadFile(ctx context.Context, url string, maxSize int64) ([]byte, error
 		return nil, fmt.Errorf("file download failed with status: %d", resp.StatusCode)
 	}
 
-	// Read the file data
-	data, err := io.ReadAll(resp.Body)
+	// Read the file data, bounding the read at maxSize+1 so the cap is
+	// enforced while streaming rather than after full buffering.
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxSize+1))
 	if err != nil {
 		return nil, fmt.Errorf("reading file data: %w", err)
 	}
 
 	// Validate file size
 	if int64(len(data)) > maxSize {
-		return nil, fmt.Errorf("file size %d exceeds %d byte limit", len(data), maxSize)
+		return nil, fmt.Errorf("file exceeds %d byte limit", maxSize)
 	}
 
 	return data, nil
