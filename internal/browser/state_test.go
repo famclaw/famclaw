@@ -10,14 +10,19 @@ import (
 	"github.com/playwright-community/playwright-go"
 )
 
-// fakeBrowser fails NewContext when a StorageStatePath is supplied,
-// simulating an unusable saved state file.
+// fakeBrowser simulates Playwright NewContext failures: failState rejects
+// contexts created from a saved state file (corrupt-state shape),
+// failAlways simulates a transient browser error for any context.
 type fakeBrowser struct {
 	playwright.Browser
-	failState bool
+	failState  bool
+	failAlways bool
 }
 
 func (f *fakeBrowser) NewContext(opts ...playwright.BrowserNewContextOptions) (playwright.BrowserContext, error) {
+	if f.failAlways {
+		return nil, errors.New("browser disconnected")
+	}
 	if f.failState && len(opts) > 0 && opts[0].StorageStatePath != nil {
 		return nil, errors.New("corrupt storage state")
 	}
@@ -244,6 +249,8 @@ func TestGetOrCreateSession_CorruptStateFileRecovers(t *testing.T) {
 	if err := os.WriteFile(bad, []byte("{{{not json"), 0600); err != nil {
 		t.Fatalf("seed corrupt state file: %v", err)
 	}
+	// failState proves the corrupt file is quarantined before NewContext:
+	// with it bypassed, no StorageStatePath is ever handed to Playwright.
 	p := &Pool{
 		cfg:      Config{StateDir: dir},
 		browser:  &fakeBrowser{failState: true},
@@ -258,5 +265,26 @@ func TestGetOrCreateSession_CorruptStateFileRecovers(t *testing.T) {
 	}
 	if sess.statePath != bad {
 		t.Errorf("statePath = %q, want %q so a fresh state saves on close", sess.statePath, bad)
+	}
+}
+
+func TestGetOrCreateSession_TransientNewContextFailureKeepsState(t *testing.T) {
+	dir := t.TempDir()
+	good := filepath.Join(dir, "anna.json")
+	state := &playwright.StorageState{Cookies: []playwright.Cookie{{Name: "session", Value: "keepme"}}}
+	if err := saveStorageState(good, state); err != nil {
+		t.Fatalf("seed state file: %v", err)
+	}
+	p := &Pool{
+		cfg:      Config{StateDir: dir},
+		browser:  &fakeBrowser{failAlways: true},
+		sessions: make(map[string]*userSession),
+	}
+	if _, err := p.getOrCreateSession("anna"); err == nil {
+		t.Fatal("want error from transient NewContext failure, got nil")
+	}
+	// A transient browser error must not quarantine the healthy state file.
+	if _, err := os.Stat(good); err != nil {
+		t.Errorf("healthy state file was lost on transient failure: %v", err)
 	}
 }

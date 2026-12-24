@@ -3,7 +3,6 @@ package browser
 import (
 	"context"
 	"fmt"
-	"log"
 	"net/url"
 	"strconv"
 	"strings"
@@ -87,18 +86,11 @@ func (p *Pool) getOrCreateSession(user string) (*userSession, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Unusable saved state (corrupt file) is already quarantined and
+	// bypassed in contextStateOptions. A NewContext failure here is a
+	// genuine browser error — surface it without touching the state file,
+	// so a transient failure never discards the user's persisted logins.
 	bctx, err := p.browser.NewContext(opts...)
-	if err != nil && stateFile != "" {
-		// Unusable saved state (corrupt file, incompatible Playwright
-		// version, …): quarantine it and start a fresh context so the
-		// browser tool self-heals instead of failing permanently for this
-		// user until an operator deletes the file by hand.
-		if qerr := quarantineStateFile(stateFile); qerr != nil {
-			return nil, fmt.Errorf("browser: NewContext: %w (quarantine %s: %v)", err, stateFile, qerr)
-		}
-		log.Printf("[browser] unusable saved state for %q (%v); starting a fresh session", user, err)
-		bctx, err = p.browser.NewContext()
-	}
 	if err != nil {
 		return nil, fmt.Errorf("browser: NewContext: %w", err)
 	}

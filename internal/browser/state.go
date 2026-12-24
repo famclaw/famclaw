@@ -53,6 +53,18 @@ func contextStateOptions(stateDir, user string) ([]playwright.BrowserNewContextO
 		return nil, "", err
 	}
 	if _, statErr := os.Stat(sp); statErr == nil {
+		// Only quarantine on evidence the file itself is unusable: an
+		// unreadable or non-JSON-parseable state file. Transient NewContext
+		// failures (browser disconnected, timeout) must NOT discard the
+		// user's saved logins, so quarantine is decided here, not on any
+		// NewContext error.
+		if verr := validateStateFile(sp); verr != nil {
+			log.Printf("[browser] unusable state file %s: %v; quarantining", sp, verr)
+			if qerr := quarantineStateFile(sp); qerr != nil {
+				log.Printf("[browser] quarantine %s: %v; starting without saved state", sp, qerr)
+			}
+			return nil, sp, nil
+		}
 		return []playwright.BrowserNewContextOptions{{StorageStatePath: &sp}}, sp, nil
 	} else if !os.IsNotExist(statErr) {
 		// Unusable for reasons other than absence (e.g. permission denied):
@@ -61,6 +73,20 @@ func contextStateOptions(stateDir, user string) ([]playwright.BrowserNewContextO
 		log.Printf("[browser] stat state file %s: %v; starting without saved state", sp, statErr)
 	}
 	return nil, sp, nil
+}
+
+// validateStateFile confirms the saved state file at path can be read and
+// parsed as a Playwright StorageState document.
+func validateStateFile(path string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read: %w", err)
+	}
+	var state playwright.StorageState
+	if err := json.Unmarshal(data, &state); err != nil {
+		return fmt.Errorf("parse: %w", err)
+	}
+	return nil
 }
 
 // quarantineStateFile renames an unusable state file aside (suffix
