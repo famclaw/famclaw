@@ -106,6 +106,13 @@ func FamilyPipeline(deps FamilyPipelineDeps) Pipeline {
 		}))
 	}
 
+	// Strip unrenderable local markdown image links BEFORE the output gate
+	// (issue #552), so the text the gate evaluates is exactly the text that
+	// reaches the gateway.
+	if deps.AutoDeliver != nil {
+		stages = stages.Append(NewStageStripLocalImageLinks(*deps.AutoDeliver))
+	}
+
 	// Output policy
 	stages = stages.Append(NewStagePolicyOutput(deps.Evaluator))
 

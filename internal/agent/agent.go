@@ -867,7 +867,7 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 	// - If the output gate allowed unchanged, emit the individual tokens.
 	if onToken != nil {
 		raw := strings.Join(bufferedTokens, "")
-		if blocked, ok := turn.GetMeta("output_blocked"); ok && blocked.(bool) {
+		if blocked, ok := turn.GetMeta(agentcore.OutputBlockedMetaKey); ok && blocked.(bool) {
 			// Hard-blocked: safe message already in turn.Output, no emit.
 		} else if turn.Output != raw {
 			// The delivered text is not what streamed: emit the final

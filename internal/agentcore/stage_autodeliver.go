@@ -18,11 +18,6 @@ import (
 // retried turn never delivers the same file twice.
 const deliveredFilesMetaKey = "filesend_delivered_paths"
 
-// outputBlockedMetaKey is set by the output policy stage when the turn
-// output was replaced by the safe fallback; auto-delivery must not push
-// files to a conversation whose reply the gate blocked.
-const outputBlockedMetaKey = "output_blocked"
-
 // reLocalImageLink matches a markdown image link whose target is an absolute
 // local filesystem path. Chat gateways (Discord, Telegram, WhatsApp) cannot
 // render such links — the user would see the raw local path — so the stage
@@ -86,19 +81,30 @@ func deliveredSet(turn *Turn) map[string]struct{} {
 	return m
 }
 
+// NewStageStripLocalImageLinks returns a stage that replaces markdown image
+// links whose target is a deliverable local path with the link's alt text
+// (issue #552). It runs BEFORE the output policy gate in the pipeline, so
+// the text the gate evaluates is exactly the text that reaches the gateway.
+func NewStageStripLocalImageLinks(deps AutoDeliverDeps) Stage {
+	return func(_ context.Context, turn *Turn) error {
+		stripLocalImageLinks(turn, deps)
+		return nil
+	}
+}
+
 // NewStageAutoDeliverFiles returns a stage that delivers files a tool
 // produced but the model forgot to send (issue #552). It runs AFTER the
 // output policy gate: a blocked turn delivers nothing. Delivery is
 // fail-closed on the OPA tool_policy gate — the send_file tool policy is
 // evaluated for the turn's user and a denied (or unevaluable) decision skips
 // delivery — and deduplicated per turn, so an explicit send_file is never
-// sent twice and pipeline retries cannot re-deliver. The stage also strips
-// unrenderable local markdown image links from the final text. Delivery is
+// sent twice and pipeline retries cannot re-deliver. The stage never
+// mutates turn.Output (link stripping happens in NewStageStripLocalImageLinks
+// before the gate, so gated content == sent content). Delivery is
 // best-effort: a failed delivery is logged, never fails the turn.
 func NewStageAutoDeliverFiles(deps AutoDeliverDeps) Stage {
 	return func(ctx context.Context, turn *Turn) error {
-		stripLocalImageLinks(turn, deps)
-		if v, _ := turn.GetMeta(outputBlockedMetaKey); v == true {
+		if v, _ := turn.GetMeta(OutputBlockedMetaKey); v == true {
 			return nil
 		}
 		if !deps.sendFileAllowed(ctx, turn) {

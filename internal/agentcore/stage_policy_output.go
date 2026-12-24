@@ -10,6 +10,13 @@ import (
 
 const outputGateBlockedMessage = "I'm unable to send this response right now. Please try again."
 
+// OutputBlockedMetaKey is the turn-metadata key set when the output gate
+// replaces the draft with the safe fallback message. Readers (auto-delivery,
+// token drain in internal/agent) must treat a blocked turn as "nothing
+// ships". Exported so the writer and every reader share one constant
+// instead of duplicated string literals.
+const OutputBlockedMetaKey = "output_blocked"
+
 // NewStagePolicyOutput returns a stage that evaluates LLM output against the
 // OPA output policy. Fail-closed: on evaluation error or denial the turn
 // output is replaced with a user-friendly safe message and the underlying
@@ -43,7 +50,7 @@ func NewStagePolicyOutput(eval *policy.Evaluator) Stage {
 			// user — keep it in logs and emit a friendly fallback.
 			log.Printf("[stage_policy_output] output blocked: %s", dec.Reason)
 			turn.Output = outputGateBlockedMessage
-			turn.SetMeta("output_blocked", true)
+			turn.SetMeta(OutputBlockedMetaKey, true)
 			return nil
 		}
 		if len(dec.Redact) > 0 {

@@ -178,13 +178,19 @@ func TestStageAutoDeliverFiles(t *testing.T) {
 			if tc.noEvaluator {
 				f.deps.PolicyEval = nil
 			}
+			stripStage := NewStageStripLocalImageLinks(f.deps)
 			stage := NewStageAutoDeliverFiles(f.deps)
 			turn := &Turn{User: &config.UserConfig{Name: "tester", Role: "parent"}, ToolCalls: tc.toolCalls, Output: tc.output}
 			if tc.blockedOutput {
-				turn.SetMeta(outputBlockedMetaKey, true)
+				turn.SetMeta(OutputBlockedMetaKey, true)
 			}
 			for _, p := range tc.preDelivered {
 				MarkFileDelivered(turn, p)
+			}
+			// Mirror the pipeline order: strip runs before the output gate,
+			// delivery runs after it.
+			if err := stripStage(context.Background(), turn); err != nil {
+				t.Fatalf("strip stage error: %v", err)
 			}
 			if err := stage(context.Background(), turn); err != nil {
 				t.Fatalf("stage error: %v", err)
