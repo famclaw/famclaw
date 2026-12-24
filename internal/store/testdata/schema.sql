@@ -120,7 +120,7 @@ CREATE TABLE conversations (
 		user_name   TEXT NOT NULL,
 		created_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
 		updated_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
-	, channel_key TEXT NOT NULL DEFAULT '');
+	, channel_key TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL DEFAULT '', summary_upto INTEGER NOT NULL DEFAULT 0);
 
 CREATE TABLE family_fact_categories (
 		name          TEXT PRIMARY KEY,
