@@ -1370,6 +1370,19 @@ func (c *Config) LLMEndpointForProfile(profileName string) LLMEndpoint {
 // rejected, files capped at filesend.MaxFileBytes).
 type FileSendConfig struct {
 	ExtraReadDirs []string `yaml:"extra_read_dirs,omitempty"`
+	// AutoDeliver enables auto-delivery of files a tool produced (a tool
+	// result reporting a "path" inside the sandbox or extra_read_dirs) that
+	// the model forgot to send via builtin__send_file (issue #552). Enabled
+	// by default; set to false to require an explicit send_file call.
+	// Auto-delivery obeys the same OPA tool_policy role gate as
+	// send_file and never delivers on output-policy-blocked turns.
+	AutoDeliver *bool `yaml:"auto_deliver,omitempty"`
+}
+
+// AutoDeliveryEnabled reports whether auto-delivery of tool-produced files
+// is on (default true when filesend.auto_deliver is unset).
+func (c FileSendConfig) AutoDeliveryEnabled() bool {
+	return c.AutoDeliver == nil || *c.AutoDeliver
 }
 
 // FileReadConfig controls the built-in file_read tool.

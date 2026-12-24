@@ -14,6 +14,7 @@ import (
 	"github.com/famclaw/famclaw/internal/agentcore"
 	"github.com/famclaw/famclaw/internal/config"
 	"github.com/famclaw/famclaw/internal/gateway"
+	"github.com/famclaw/famclaw/internal/policy"
 )
 
 type countingFileSender struct {
@@ -25,6 +26,14 @@ func (c *countingFileSender) SendFile(_ context.Context, _ gateway.OutboundDesti
 	c.calls++
 	c.last = file
 	return nil
+}
+
+// allowAllToolPolicy is a ToolPolicyEvaluator that always allows, standing
+// in for the OPA evaluator the real agent injects.
+type allowAllToolPolicy struct{}
+
+func (allowAllToolPolicy) EvaluateToolCall(_ context.Context, _ policy.ToolCallInput) (policy.ToolDecision, error) {
+	return policy.ToolDecision{Allow: true}, nil
 }
 
 func newAutoDeliverAgent(t *testing.T, sender gateway.FileSender) (*Agent, string, string) {
@@ -51,7 +60,7 @@ func newAutoDeliverAgent(t *testing.T, sender gateway.FileSender) (*Agent, strin
 func TestAutoDeliverStageGlue(t *testing.T) {
 	sender := &countingFileSender{}
 	a, img, other := newAutoDeliverAgent(t, sender)
-	turn := &agentcore.Turn{}
+	turn := &agentcore.Turn{User: &config.UserConfig{Name: "tester", Role: "parent"}}
 
 	// The model sends image.png itself via builtin__send_file.
 	handler := a.makeBuiltinHandlerFor(turn, nil)
@@ -78,7 +87,9 @@ func TestAutoDeliverStageGlue(t *testing.T) {
 		Disposition: agentcore.DispositionAttempted,
 	}}
 
-	stage := agentcore.NewStageAutoDeliverFiles(*a.autoDeliverDeps(turn))
+	deps := *a.autoDeliverDeps(turn)
+	deps.PolicyEval = allowAllToolPolicy{}
+	stage := agentcore.NewStageAutoDeliverFiles(deps)
 	if err := stage(context.Background(), turn); err != nil {
 		t.Fatalf("auto-deliver stage: %v", err)
 	}
@@ -98,6 +109,48 @@ func TestAutoDeliverStageGlue(t *testing.T) {
 	}
 }
 
+// denyAllToolPolicy is a ToolPolicyEvaluator that always denies.
+type denyAllToolPolicy struct{}
+
+func (denyAllToolPolicy) EvaluateToolCall(_ context.Context, _ policy.ToolCallInput) (policy.ToolDecision, error) {
+	return policy.ToolDecision{Allow: false}, nil
+}
+
+// TestAutoDeliverPolicyGate pins that auto-delivery honors the same OPA
+// tool_policy role gate as an explicit send_file call: a denied decision
+// (or a missing evaluator) delivers nothing.
+func TestAutoDeliverPolicyGate(t *testing.T) {
+	tests := []struct {
+		name    string
+		policyE agentcore.ToolPolicyEvaluator
+	}{
+		{name: "tool_policy denial skips delivery", policyE: denyAllToolPolicy{}},
+		{name: "missing evaluator fails closed", policyE: nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			sender := &countingFileSender{}
+			a, img, _ := newAutoDeliverAgent(t, sender)
+			turn := &agentcore.Turn{User: &config.UserConfig{Name: "tester", Role: "child"}, ToolCalls: []agentcore.ToolResult{{
+				ToolName:    "mcp__image__generate",
+				Args:        map[string]any{},
+				Output:      `{"path":"` + img + `"}`,
+				Outcome:     agentcore.OutcomeSuccess,
+				Disposition: agentcore.DispositionAttempted,
+			}}}
+			deps := *a.autoDeliverDeps(turn)
+			deps.PolicyEval = tc.policyE
+			stage := agentcore.NewStageAutoDeliverFiles(deps)
+			if err := stage(context.Background(), turn); err != nil {
+				t.Fatalf("auto-deliver stage: %v", err)
+			}
+			if sender.calls != 0 {
+				t.Fatalf("delivered %d files despite policy denial, want 0", sender.calls)
+			}
+		})
+	}
+}
+
 // TestAutoDeliverConfinement pins that auto-delivery never escapes the
 // sandbox / filesend.extra_read_dirs boundary: a path outside both is not a
 // delivery candidate, and neither is a relative-path traversal.
@@ -108,7 +161,7 @@ func TestAutoDeliverConfinement(t *testing.T) {
 	if err := os.WriteFile(secret, []byte("secret"), 0o600); err != nil {
 		t.Fatalf("write fixture: %v", err)
 	}
-	turn := &agentcore.Turn{ToolCalls: []agentcore.ToolResult{
+	turn := &agentcore.Turn{User: &config.UserConfig{Name: "tester", Role: "parent"}, ToolCalls: []agentcore.ToolResult{
 		{
 			ToolName:    "mcp__image__generate",
 			Args:        map[string]any{},
@@ -124,7 +177,9 @@ func TestAutoDeliverConfinement(t *testing.T) {
 			Disposition: agentcore.DispositionAttempted,
 		},
 	}}
-	stage := agentcore.NewStageAutoDeliverFiles(*a.autoDeliverDeps(turn))
+	deps := *a.autoDeliverDeps(turn)
+	deps.PolicyEval = allowAllToolPolicy{}
+	stage := agentcore.NewStageAutoDeliverFiles(deps)
 	if err := stage(context.Background(), turn); err != nil {
 		t.Fatalf("auto-deliver stage: %v", err)
 	}

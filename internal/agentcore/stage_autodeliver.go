@@ -6,8 +6,9 @@ import (
 	"log"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
+
+	"github.com/famclaw/famclaw/internal/policy"
 )
 
 // deliveredFilesMetaKey is the turn-metadata key holding the set of
@@ -17,16 +18,17 @@ import (
 // retried turn never delivers the same file twice.
 const deliveredFilesMetaKey = "filesend_delivered_paths"
 
+// outputBlockedMetaKey is set by the output policy stage when the turn
+// output was replaced by the safe fallback; auto-delivery must not push
+// files to a conversation whose reply the gate blocked.
+const outputBlockedMetaKey = "output_blocked"
+
 // reLocalImageLink matches a markdown image link whose target is an absolute
 // local filesystem path. Chat gateways (Discord, Telegram, WhatsApp) cannot
 // render such links — the user would see the raw local path — so the stage
 // replaces them with their alt text when the target is a deliverable local
 // path (issue #552).
 var reLocalImageLink = regexp.MustCompile(`!\[([^\]]*)\]\((/[^)\s]+)\)`)
-
-// reEmbeddedPath is the lenient fallback for extracting a "path": "..." pair
-// from tool output that wraps JSON in prose (MCP servers often do).
-var reEmbeddedPath = regexp.MustCompile(`"path"\s*:\s*"((?:[^"\\]|\\.)*)"`)
 
 // AutoDeliverDeps carries the delivery capabilities of the auto-delivery
 // stage. Every function is injected by the caller (internal/agent), which
@@ -49,6 +51,12 @@ type AutoDeliverDeps struct {
 	// whether or not the file still exists. Such links are stripped because
 	// gateways cannot render them.
 	LocalPath func(path string) bool
+	// PolicyEval consults the OPA tool_policy rules for the send_file tool,
+	// exactly like an explicit builtin__send_file call. Auto-delivery is
+	// fail-closed: a nil evaluator, an evaluation error, or a denied
+	// decision skips delivery for the whole turn (link stripping still
+	// runs).
+	PolicyEval ToolPolicyEvaluator
 }
 
 // MarkFileDelivered records that absPath was delivered to the requester this
@@ -79,17 +87,23 @@ func deliveredSet(turn *Turn) map[string]struct{} {
 }
 
 // NewStageAutoDeliverFiles returns a stage that delivers files a tool
-// produced but the model forgot to send (issue #552). After the tool loop
-// it scans this turn's successful tool results for a "path" field pointing
-// at a file inside the conversation sandbox or a configured extra read-only
-// root, and delivers each such file through the injected Deliver closure
-// unless it was already delivered this turn (explicit send_file or an
-// earlier auto-delivery). It also strips unrenderable local markdown image
-// links from the final text. Delivery is best-effort: a failed delivery is
-// logged, never fails the turn.
+// produced but the model forgot to send (issue #552). It runs AFTER the
+// output policy gate: a blocked turn delivers nothing. Delivery is
+// fail-closed on the OPA tool_policy gate — the send_file tool policy is
+// evaluated for the turn's user and a denied (or unevaluable) decision skips
+// delivery — and deduplicated per turn, so an explicit send_file is never
+// sent twice and pipeline retries cannot re-deliver. The stage also strips
+// unrenderable local markdown image links from the final text. Delivery is
+// best-effort: a failed delivery is logged, never fails the turn.
 func NewStageAutoDeliverFiles(deps AutoDeliverDeps) Stage {
 	return func(ctx context.Context, turn *Turn) error {
 		stripLocalImageLinks(turn, deps)
+		if v, _ := turn.GetMeta(outputBlockedMetaKey); v == true {
+			return nil
+		}
+		if !deps.sendFileAllowed(ctx, turn) {
+			return nil
+		}
 		delivered := deliveredSet(turn)
 		for _, tr := range turn.ToolCalls {
 			if tr.Outcome != OutcomeSuccess || tr.Disposition != DispositionAttempted {
@@ -115,6 +129,33 @@ func NewStageAutoDeliverFiles(deps AutoDeliverDeps) Stage {
 	}
 }
 
+// sendFileAllowed applies the same OPA tool_policy role gate that an
+// explicit builtin__send_file call passes through (stage_policy_tool). It
+// fails closed: a nil evaluator, a missing user, or an evaluation error
+// denies delivery.
+func (d AutoDeliverDeps) sendFileAllowed(ctx context.Context, turn *Turn) bool {
+	if d.PolicyEval == nil {
+		log.Printf("[agentcore] auto-deliver skipped: no tool_policy evaluator wired")
+		return false
+	}
+	if turn.User == nil {
+		return false
+	}
+	decision, err := d.PolicyEval.EvaluateToolCall(ctx, policy.ToolCallInput{
+		User: policy.UserInput{
+			Role:     turn.User.Role,
+			AgeGroup: turn.User.AgeGroup,
+			Name:     turn.User.Name,
+		},
+		ToolName: "send_file",
+	})
+	if err != nil {
+		log.Printf("[agentcore] auto-deliver skipped: tool_policy eval error (fail-closed): %v", err)
+		return false
+	}
+	return decision.Allow
+}
+
 // stripLocalImageLinks replaces markdown image links whose target is an
 // absolute local path inside an allowed root with the link's alt text, so
 // gateways never render a raw local filesystem path.
@@ -131,32 +172,74 @@ func stripLocalImageLinks(turn *Turn, deps AutoDeliverDeps) {
 	})
 }
 
-// extractPathCandidates pulls candidate file paths out of a successful tool
-// result's output. It first tries a strict JSON object with a "path" string
-// field, then falls back to a lenient scan for an embedded "path": "..."
-// pair (MCP tools often wrap JSON in prose). The returned strings are the
-// raw path values — containment, existence, and size validation are the
-// caller's job (AutoDeliverDeps.Resolve), never decided here.
+// extractPathCandidates pulls the delivered-file path out of a successful
+// tool result's output. Extraction is deliberately narrow (issue #552
+// review): only a JSON object that carries a non-empty string "path" field
+// qualifies, and objects that also report an "error" field (failure/audit
+// payloads echoing a path) never do. List payloads (top-level JSON arrays,
+// e.g. file_list results) are rejected outright. Tool outputs that wrap
+// their JSON object in prose are still accepted via the first balanced
+// object span. Containment, existence, and size validation are the caller's
+// job (AutoDeliverDeps.Resolve), never decided here.
 func extractPathCandidates(output string) []string {
-	if strings.TrimSpace(output) == "" {
+	t := strings.TrimSpace(output)
+	if t == "" {
 		return nil
+	}
+	if strings.HasPrefix(t, "[") {
+		return nil
+	}
+	span := t
+	if !strings.HasPrefix(t, "{") {
+		var ok bool
+		span, ok = firstBalancedObject(t)
+		if !ok {
+			return nil
+		}
 	}
 	var obj map[string]any
-	if err := json.Unmarshal([]byte(output), &obj); err == nil {
-		if s, ok := obj["path"].(string); ok && strings.TrimSpace(s) != "" {
-			return []string{s}
-		}
+	if err := json.Unmarshal([]byte(span), &obj); err != nil {
 		return nil
 	}
-	var out []string
-	for _, m := range reEmbeddedPath.FindAllStringSubmatch(output, -1) {
-		s, err := strconv.Unquote(`"` + m[1] + `"`)
-		if err != nil {
-			s = m[1]
-		}
-		if strings.TrimSpace(s) != "" {
-			out = append(out, s)
+	if e, ok := obj["error"]; ok && e != nil {
+		return nil
+	}
+	if s, ok := obj["path"].(string); ok && strings.TrimSpace(s) != "" {
+		return []string{s}
+	}
+	return nil
+}
+
+// firstBalancedObject returns the first top-level {...} span in s, tracking
+// string literals and escape sequences so braces inside JSON string values
+// do not confuse the scan.
+func firstBalancedObject(s string) (string, bool) {
+	depth := 0
+	inString := false
+	escaped := false
+	start := -1
+	for i, r := range s {
+		switch {
+		case escaped:
+			escaped = false
+		case inString && r == '\\':
+			escaped = true
+		case r == '"':
+			inString = !inString
+		case inString:
+		case r == '{':
+			if depth == 0 {
+				start = i
+			}
+			depth++
+		case r == '}':
+			if depth > 0 {
+				depth--
+				if depth == 0 && start >= 0 {
+					return s[start : i+1], true
+				}
+			}
 		}
 	}
-	return out
+	return "", false
 }

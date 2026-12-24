@@ -5,19 +5,38 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/famclaw/famclaw/internal/config"
+	"github.com/famclaw/famclaw/internal/policy"
 )
+
+// fakeToolPolicy is a ToolPolicyEvaluator whose decision each test sets.
+type fakeToolPolicy struct {
+	allow bool
+	err   error
+	calls int
+}
+
+func (f *fakeToolPolicy) EvaluateToolCall(_ context.Context, _ policy.ToolCallInput) (policy.ToolDecision, error) {
+	f.calls++
+	if f.err != nil {
+		return policy.ToolDecision{}, f.err
+	}
+	return policy.ToolDecision{Allow: f.allow}, nil
+}
 
 // fakeAutoDeliver wires AutoDeliverDeps against real temp files with
 // call-counting delivery, so tests exercise the stage logic without the
 // gateway stack.
 type fakeAutoDeliver struct {
-	deps      AutoDeliverDeps
-	delivered []string
-	resolveOK map[string]bool
+	deps       AutoDeliverDeps
+	delivered  []string
+	resolveOK  map[string]bool
+	policyEval *fakeToolPolicy
 }
 
 func newFakeAutoDeliver() *fakeAutoDeliver {
-	f := &fakeAutoDeliver{resolveOK: map[string]bool{}}
+	f := &fakeAutoDeliver{resolveOK: map[string]bool{}, policyEval: &fakeToolPolicy{allow: true}}
 	f.deps.Resolve = func(path string) (string, bool) {
 		if f.resolveOK[path] {
 			return path, true
@@ -31,6 +50,7 @@ func newFakeAutoDeliver() *fakeAutoDeliver {
 	f.deps.LocalPath = func(path string) bool {
 		return filepath.IsAbs(path) && filepath.Clean(path) != "/etc/passwd"
 	}
+	f.deps.PolicyEval = f.policyEval
 	return f
 }
 
@@ -61,6 +81,9 @@ func TestStageAutoDeliverFiles(t *testing.T) {
 		toolCalls     []ToolResult
 		preDelivered  []string // paths recorded as delivered before the stage runs
 		output        string
+		denyPolicy    bool // tool_policy denies send_file for this role
+		noEvaluator   bool // PolicyEval not wired at all
+		blockedOutput bool // output policy already blocked this turn
 		wantDelivered []string
 		wantOutput    string
 	}{
@@ -112,6 +135,34 @@ func TestStageAutoDeliverFiles(t *testing.T) {
 			output:     "See ![logo](https://example.com/logo.png) online.",
 			wantOutput: "See ![logo](https://example.com/logo.png) online.",
 		},
+		{
+			name:          "tool_policy denial skips auto-delivery",
+			toolCalls:     []ToolResult{successToolResult(`{"path":"` + imgPath + `"}`)},
+			denyPolicy:    true,
+			wantDelivered: nil,
+		},
+		{
+			name:          "missing tool_policy evaluator fails closed",
+			toolCalls:     []ToolResult{successToolResult(`{"path":"` + imgPath + `"}`)},
+			noEvaluator:   true,
+			wantDelivered: nil,
+		},
+		{
+			name:          "output-policy-blocked turn delivers nothing",
+			toolCalls:     []ToolResult{successToolResult(`{"path":"` + imgPath + `"}`)},
+			blockedOutput: true,
+			wantDelivered: nil,
+		},
+		{
+			name:          "error payload echoing a path is not delivered",
+			toolCalls:     []ToolResult{successToolResult(`{"error":"generation failed","path":"` + imgPath + `"}`)},
+			wantDelivered: nil,
+		},
+		{
+			name:          "list payload (JSON array) is not a candidate",
+			toolCalls:     []ToolResult{successToolResult(`[{"path":"` + imgPath + `"},{"name":"other.png"}]`)},
+			wantDelivered: nil,
+		},
 	}
 
 	for _, tc := range tests {
@@ -121,8 +172,17 @@ func TestStageAutoDeliverFiles(t *testing.T) {
 			f.deps.LocalPath = func(path string) bool {
 				return filepath.IsAbs(path) && filepath.Clean(path) != "/etc/passwd"
 			}
+			if tc.denyPolicy {
+				f.policyEval.allow = false
+			}
+			if tc.noEvaluator {
+				f.deps.PolicyEval = nil
+			}
 			stage := NewStageAutoDeliverFiles(f.deps)
-			turn := &Turn{User: nil, ToolCalls: tc.toolCalls, Output: tc.output}
+			turn := &Turn{User: &config.UserConfig{Name: "tester", Role: "parent"}, ToolCalls: tc.toolCalls, Output: tc.output}
+			if tc.blockedOutput {
+				turn.SetMeta(outputBlockedMetaKey, true)
+			}
 			for _, p := range tc.preDelivered {
 				MarkFileDelivered(turn, p)
 			}
@@ -155,7 +215,7 @@ func TestStageAutoDeliverIdempotentAcrossReRuns(t *testing.T) {
 	f := newFakeAutoDeliver()
 	f.resolveOK[imgPath] = true
 	stage := NewStageAutoDeliverFiles(f.deps)
-	turn := &Turn{ToolCalls: []ToolResult{successToolResult(`{"path":"` + imgPath + `"}`)}}
+	turn := &Turn{User: &config.UserConfig{Name: "tester", Role: "parent"}, ToolCalls: []ToolResult{successToolResult(`{"path":"` + imgPath + `"}`)}}
 	for i := 0; i < 3; i++ {
 		if err := stage(context.Background(), turn); err != nil {
 			t.Fatalf("run %d: %v", i, err)

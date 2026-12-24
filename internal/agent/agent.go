@@ -553,10 +553,14 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 	}
 
 	// Auto-delivery of tool-produced files the model forgot to send
-	// (issue #552): the stage after the tool loop delivers verified files
-	// from the sandbox / filesend.extra_read_dirs unless this turn's
-	// builtin__send_file already delivered them.
-	deps.AutoDeliver = a.autoDeliverDeps(turn)
+	// (issue #552): the stage after the output policy gate delivers
+	// verified files from the sandbox / filesend.extra_read_dirs unless
+	// this turn's builtin__send_file already delivered them. Gated by the
+	// same OPA tool_policy role gate as send_file, and disabled entirely
+	// when filesend.auto_deliver is false.
+	if a.cfg.FileSend.AutoDeliveryEnabled() {
+		deps.AutoDeliver = a.autoDeliverDeps(turn)
+	}
 
 	// Wire runtime scanning if configured
 	if a.cfg.SecCheck.Enabled && a.cfg.SecCheck.RuntimeScan {
@@ -1150,6 +1154,7 @@ func (a *Agent) autoDeliverDeps(turn *agentcore.Turn) *agentcore.AutoDeliverDeps
 		LocalPath: func(path string) bool {
 			return filesend.WithinRoots(a.effectiveSandboxRoot, a.cfg.FileSend.ExtraReadDirs, path)
 		},
+		PolicyEval: a.evaluator,
 	}
 }
 
