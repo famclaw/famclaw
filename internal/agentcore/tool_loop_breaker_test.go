@@ -377,7 +377,7 @@ func TestReplanHint(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			hint := replanHint(tc.tool, tc.err)
+			hint := replanHint(tc.tool, toolFailHintThreshold, tc.err)
 			for _, want := range tc.wantHas {
 				if !strings.Contains(hint, want) {
 					t.Errorf("hint %q missing %q", hint, want)
@@ -407,7 +407,7 @@ func TestReplanHintSingleRetryCap(t *testing.T) {
 
 	hints := 0
 	for _, err := range []error{err1, err2, err3, err3} {
-		if h := b.recordFailure("mcp__calendar", err); h != "" {
+		if h := b.recordFailure("mcp__calendar", err); strings.Contains(h, "Re-plan before continuing") {
 			hints++
 		}
 	}

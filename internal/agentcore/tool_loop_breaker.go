@@ -29,6 +29,15 @@ const (
 // replanGuidance maps a sanitized failure category to the short cause phrase
 // quoted in the re-plan hint. Only stable category names and canned phrases
 // appear here: raw error strings and secrets never reach the model this way.
+const (
+	// categoryInvalidArguments and categoryMissingActivation are the
+	// argument-shape failure categories derived in failureCategory when
+	// diag.Classify has no stable class for the error. Named so the
+	// guidance map and the classifier can never drift apart.
+	categoryInvalidArguments  = "invalid_arguments"
+	categoryMissingActivation = "missing_activation"
+)
+
 var replanGuidance = map[string]string{
 	diag.ClassTimeout:           "the call timed out",
 	diag.ClassConnectionRefused: "the connection was refused",
@@ -41,8 +50,8 @@ var replanGuidance = map[string]string{
 	diag.ClassSandbox:           "the security sandbox blocked the operation",
 	diag.ClassCancelled:         "the call was cancelled",
 	diag.ClassUnavailable:       "the service is down or unreachable",
-	"invalid_arguments":         "the arguments were invalid or missing",
-	"missing_activation":        "the tool or its activation is missing",
+	categoryInvalidArguments:    "the arguments were invalid or missing",
+	categoryMissingActivation:   "the tool or its activation is missing",
 }
 
 // failureCategory returns the sanitized failure category for err: the stable
@@ -56,9 +65,9 @@ func failureCategory(err error) string {
 	msg := strings.ToLower(err.Error())
 	switch {
 	case strings.Contains(msg, "invalid"), strings.Contains(msg, "required"), strings.Contains(msg, "missing argument"):
-		return "invalid_arguments"
+		return categoryInvalidArguments
 	case strings.Contains(msg, "not activated"), strings.Contains(msg, "not available"), strings.Contains(msg, "disabled"):
-		return "missing_activation"
+		return categoryMissingActivation
 	default:
 		return diag.ClassUnknown
 	}
@@ -68,18 +77,20 @@ func failureCategory(err error) string {
 // result when the same tool has already failed toolFailHintThreshold times
 // this turn. It names the failing tool and its sanitized failure category
 // and instructs the model to re-plan: change the arguments, choose a
-// different tool, or stop and report the error honestly. This hint is the
-// one-shot recovery budget: if the next call fails again, the breaker
-// hard-blocks the tool (toolFailBreakThreshold).
-func replanHint(name string, err error) string {
+// different tool, or stop and report the error honestly. The failure count
+// is formatted from the actual count so a tuned threshold can never tell
+// the model a false number. This hint is the one-shot recovery budget: if
+// the next call fails again, the breaker hard-blocks the tool
+// (toolFailBreakThreshold).
+func replanHint(name string, fails int, err error) string {
 	guidance, ok := replanGuidance[failureCategory(err)]
 	if !ok {
 		guidance = "the call failed"
 	}
 	return fmt.Sprintf(
-		"Re-plan before continuing: %q has failed twice this turn because %s. "+
+		"Re-plan before continuing: %q has failed %d time(s) this turn because %s. "+
 			"Change the specific invalid or missing argument, choose a different tool, or stop calling this tool and report the error you received.",
-		name, guidance)
+		name, fails, guidance)
 }
 
 // toolBlockedRefusal is the tool-result content for a call refused because
@@ -136,7 +147,7 @@ func (b *toolLoopBreaker) recordFailure(name string, err error) string {
 
 	var hint string
 	if fails == toolFailHintThreshold {
-		hint = replanHint(name, err)
+		hint = replanHint(name, fails, err)
 	}
 	switch {
 	case fails >= toolFailBreakThreshold:
