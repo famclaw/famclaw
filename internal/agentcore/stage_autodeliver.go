@@ -121,12 +121,17 @@ func markDelivered(turn *Turn, absPath string) map[string]struct{} {
 //
 // The strip stage uses the plan to decide which local image links to remove
 // (only links whose target is in the plan — or already delivered — are
-// stripped, so a stripped link never promises an attachment that will not
-// arrive); the delivery stage delivers exactly the plan. Both stages derive
-// their decisions from this one deterministic function over the same Turn
-// state (the output gate changes neither tool calls, user, nor delivered
-// set), so their decisions cannot diverge. Fail-closed: a nil resolver, nil
-// evaluator, or missing user yields an empty plan.
+// stripped); the delivery stage delivers exactly the plan. Both derive their
+// decisions from this one function over the same Turn state, so they agree
+// except when the filesystem changes between the two stages (strip runs
+// before the output gate, delivery after it). Stripping cannot be conditioned
+// on the send outcome: the send is after the gate and the gate is the final
+// authority on the text that ships, so a stripped link cannot be restored
+// post-gate without sending content the gate never evaluated. A transient
+// send failure therefore leaves the alt text without its attachment (logged)
+// — still better than leaking a raw local path the gateway cannot render.
+// Fail-closed: a nil resolver, nil evaluator, or missing user yields an empty
+// plan.
 func deliveryPlan(ctx context.Context, turn *Turn, deps AutoDeliverDeps) []string {
 	if deps.Resolve == nil || deps.PolicyEval == nil || turn.User == nil {
 		return nil
@@ -229,9 +234,12 @@ func NewStageAutoDeliverFiles(deps AutoDeliverDeps) Stage {
 
 // stripLocalImageLinks replaces markdown image links whose target is a file
 // the turn will deliver (or already delivered) with the link's alt text, so
-// gateways never render a raw local filesystem path AND a stripped link never
-// promises an attachment that will not arrive. Links whose target is not in
-// the delivery plan are left intact.
+// gateways never render a raw local filesystem path. Links whose target is
+// not in the delivery plan are left intact. The condition is the plan, not
+// the send outcome: the send happens after the output gate and cannot be
+// undone there, so a transient send failure leaves the alt text without its
+// attachment (logged) — which is still preferable to leaking the raw local
+// path the gateway cannot render.
 func stripLocalImageLinks(ctx context.Context, turn *Turn, deps AutoDeliverDeps) {
 	if turn.Output == "" || deps.Resolve == nil || !strings.Contains(turn.Output, "](") {
 		return
