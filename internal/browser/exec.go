@@ -78,7 +78,19 @@ func (p *Pool) getOrCreateSession(user string) (*userSession, error) {
 		s.lastUsed = time.Now()
 		return s, nil
 	}
-	bctx, err := p.browser.NewContext()
+	// Issue #548: when a state dir is configured, resume the user's saved
+	// login state (cookies/localStorage) if a state file exists. A missing
+	// file is the normal first-run case — the context is simply created
+	// empty. A user name that would escape the state dir is rejected here.
+	opts, stateFile, err := contextStateOptions(p.cfg.StateDir, user)
+	if err != nil {
+		return nil, err
+	}
+	// Unusable saved state (corrupt file) is already quarantined and
+	// bypassed in contextStateOptions. A NewContext failure here is a
+	// genuine browser error — surface it without touching the state file,
+	// so a transient failure never discards the user's persisted logins.
+	bctx, err := p.browser.NewContext(opts...)
 	if err != nil {
 		return nil, fmt.Errorf("browser: NewContext: %w", err)
 	}
@@ -87,7 +99,7 @@ func (p *Pool) getOrCreateSession(user string) (*userSession, error) {
 		_ = bctx.Close()
 		return nil, fmt.Errorf("browser: NewPage: %w", err)
 	}
-	s := &userSession{bctx: bctx, page: page, refs: make(map[string]RefEntry), prevRefs: make(map[string]string), lastUsed: time.Now()}
+	s := &userSession{bctx: bctx, page: page, refs: make(map[string]RefEntry), prevRefs: make(map[string]string), lastUsed: time.Now(), statePath: stateFile}
 	p.sessions[user] = s
 	return s, nil
 }
