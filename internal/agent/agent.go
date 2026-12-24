@@ -2547,19 +2547,15 @@ func (a *Agent) buildPromptSnapshots(ctx context.Context) (*familystate.Snapshot
 	var fsSnap *familystate.Snapshot
 	var fcSnap *familystate.Snapshot
 	if a.familyState != nil {
-		snap, err := a.familyState.AlwaysInjectedSnapshot(ctx, knownSubjects(a.cfg))
+		// One query splits rows into the safety snapshot (Render's
+		// <family_safety> block) and the compact household summary
+		// (issue #553's <family_context> block), so each chat turn pays a
+		// single DB round-trip. Fail-soft: errors downgrade to nil blocks.
+		injSnap, hhSnap, err := a.familyState.PromptSnapshots(ctx, knownSubjects(a.cfg))
 		if err != nil {
-			log.Printf("[agent][%s] family-state snapshot error (omitting safety block): %v", a.user.Name, err)
+			log.Printf("[agent][%s] family-state snapshot error (omitting prompt blocks): %v", a.user.Name, err)
 		} else {
-			fsSnap = snap
-		}
-		// Compact household summary (issue #553): on-demand categories ride
-		// in every turn so the model need not call get_family_state for basic
-		// family awareness. Same fail-soft contract as the safety snapshot.
-		hhSnap, err := a.familyState.HouseholdSnapshot(ctx, knownSubjects(a.cfg))
-		if err != nil {
-			log.Printf("[agent][%s] household snapshot error (omitting family-context block): %v", a.user.Name, err)
-		} else {
+			fsSnap = injSnap
 			fcSnap = hhSnap
 		}
 	}

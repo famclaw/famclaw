@@ -8,10 +8,11 @@ import (
 	"strings"
 )
 
-// Snapshot is a read-only view of always-inject family facts, scoped
-// to the families' valid subjects. Built by AlwaysInjectedSnapshot
-// (safety categories) or HouseholdSnapshot (on-demand categories,
-// issue #553). A nil Snapshot is treated as empty by callers.
+// Snapshot is a read-only view of prompt-injected family facts, scoped
+// to the families' valid subjects. Built by PromptSnapshots, which splits
+// the rows into the always_inject=1 safety snapshot and the always_inject=0
+// household summary (<family_context>, issue #553). A nil Snapshot is
+// treated as empty by callers.
 type Snapshot struct {
 	// InjectedByCategory maps category name → facts for that category.
 	// Keys are categories whose always_inject column is 1.
@@ -160,10 +161,11 @@ const contextTruncationNote = "(truncated — call builtin__get_family_state for
 // every turn's system prompt so the model does not have to call
 // builtin__get_family_state for basic family awareness. Delimiters
 // inside fact values are neutralized. When the block would exceed
-// budget characters (<=0 selects DefaultContextBudget), whole
-// category lines are dropped until it fits and a truncation note
-// points at builtin__get_family_state. Returns "" for nil/empty
-// snapshots — clean no-op.
+// budget characters (<=0 selects DefaultContextBudget), lines that
+// do not fit are skipped (never aborting the scan, so one oversized
+// category cannot starve later ones) and a truncation note points at
+// builtin__get_family_state. Returns "" for nil/empty snapshots —
+// clean no-op.
 func (s *Snapshot) RenderContext(budget int) string {
 	if s == nil || s.unavailable || s.IsEmpty() {
 		return ""
@@ -209,7 +211,7 @@ func (s *Snapshot) RenderContext(budget int) string {
 	used := 0
 	for _, l := range lines {
 		if used+len(l)+1 > remaining {
-			break
+			continue
 		}
 		kept = append(kept, l)
 		used += len(l) + 1
@@ -249,57 +251,44 @@ func displaySubject(s string) string {
 	return strings.ToUpper(s[:1]) + s[1:]
 }
 
-// AlwaysInjectedSnapshot reads every fact whose category has always_inject=1
-// AND whose subject is in knownSubjects (i.e. validated against config.Users
-// names ∪ {"family"}). Orphan rows (unknown subject) are excluded from the
-// snapshot AND logged via slog.Warn so a renamed user does not silently
-// produce misattributed context (R3 council drift lock).
-func (s *Store) AlwaysInjectedSnapshot(ctx context.Context, knownSubjects map[string]bool) (*Snapshot, error) {
-	return s.snapshotOfCategories(ctx, knownSubjects, true)
-}
-
-// HouseholdSnapshot reads every fact whose category has always_inject=0
-// (the on-demand categories: pets, important_dates, shared_memories, and
-// custom ones) AND whose subject is in knownSubjects. These are the facts
-// that previously required an explicit builtin__get_family_state call; the
-// always_inject categories are covered by Render's <family_safety> block,
-// so excluding them here avoids injecting the same fact twice per turn.
-// Orphan rows are excluded and logged, same as AlwaysInjectedSnapshot.
-func (s *Store) HouseholdSnapshot(ctx context.Context, knownSubjects map[string]bool) (*Snapshot, error) {
-	return s.snapshotOfCategories(ctx, knownSubjects, false)
-}
-
-func (s *Store) snapshotOfCategories(ctx context.Context, knownSubjects map[string]bool, injected bool) (*Snapshot, error) {
-	alwaysInject := 0
-	if injected {
-		alwaysInject = 1
-	}
+// PromptSnapshots reads every visible family fact in ONE query and splits
+// the rows into the two per-turn snapshots: the always_inject=1 safety
+// snapshot (Render's <family_safety> block) and the always_inject=0
+// household summary (RenderContext's <family_context> block, issue #553).
+// Rows whose subject is not in knownSubjects are excluded and logged, so a
+// renamed user never silently produces misattributed context.
+func (s *Store) PromptSnapshots(ctx context.Context, knownSubjects map[string]bool) (injected, household *Snapshot, err error) {
 	rows, err := s.db.SQL().QueryContext(ctx, `
-		SELECT f.id, f.category, f.subject, f.label, f.value, f.recurrence, f.created_by, f.created_at, f.updated_at
+		SELECT f.id, f.category, f.subject, f.label, f.value, f.recurrence, f.created_by, f.created_at, f.updated_at, c.always_inject
 		FROM family_facts f
 		JOIN family_fact_categories c ON c.name = f.category
-		WHERE c.always_inject = ?
-		ORDER BY f.category, f.subject, f.label`, alwaysInject)
+		ORDER BY f.category, f.subject, f.label`)
 	if err != nil {
-		return nil, fmt.Errorf("snapshot query: %w", err)
+		return nil, nil, fmt.Errorf("snapshot query: %w", err)
 	}
 	defer rows.Close()
 
-	out := &Snapshot{InjectedByCategory: make(map[string][]Fact)}
+	injected = &Snapshot{InjectedByCategory: make(map[string][]Fact)}
+	household = &Snapshot{InjectedByCategory: make(map[string][]Fact)}
 	for rows.Next() {
-		f, err := scanFact(rows)
+		var alwaysInject int
+		f, err := scanFact(rows, &alwaysInject)
 		if err != nil {
-			return nil, fmt.Errorf("snapshot scan: %w", err)
+			return nil, nil, fmt.Errorf("snapshot scan: %w", err)
 		}
 		if !knownSubjects[f.Subject] {
 			slog.Warn("family_facts: subject not in config, skipping",
 				"subject", f.Subject, "category", f.Category, "id", f.ID)
 			continue
 		}
-		out.InjectedByCategory[f.Category] = append(out.InjectedByCategory[f.Category], f)
+		target := household
+		if alwaysInject == 1 {
+			target = injected
+		}
+		target.InjectedByCategory[f.Category] = append(target.InjectedByCategory[f.Category], f)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("snapshot iterate: %w", err)
+		return nil, nil, fmt.Errorf("snapshot iterate: %w", err)
 	}
-	return out, nil
+	return injected, household, nil
 }

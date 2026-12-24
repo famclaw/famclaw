@@ -72,15 +72,15 @@ func TestAlwaysInjectedSnapshot_SkipsNonInjectedAndOrphans(t *testing.T) {
 	}
 
 	known := map[string]bool{"teo": true, "family": true, "julia": true}
-	snap, err := store.AlwaysInjectedSnapshot(ctx, known)
+	injSnap, _, err := store.PromptSnapshots(ctx, known)
 	if err != nil {
 		t.Fatalf("snapshot: %v", err)
 	}
-	allergyRows := snap.InjectedByCategory["allergies"]
+	allergyRows := injSnap.InjectedByCategory["allergies"]
 	if len(allergyRows) != 1 || allergyRows[0].Subject != "teo" {
 		t.Errorf("allergies = %+v, want 1 row for teo", allergyRows)
 	}
-	if _, ok := snap.InjectedByCategory["pets"]; ok {
+	if _, ok := injSnap.InjectedByCategory["pets"]; ok {
 		t.Error("pets should not appear in always-injected snapshot")
 	}
 }
@@ -101,7 +101,7 @@ func TestHouseholdSnapshot_SkipsInjectedAndOrphans(t *testing.T) {
 	}
 
 	known := map[string]bool{"leo": true, "family": true}
-	snap, err := store.HouseholdSnapshot(ctx, known)
+	_, snap, err := store.PromptSnapshots(ctx, known)
 	if err != nil {
 		t.Fatalf("household snapshot: %v", err)
 	}
@@ -167,6 +167,15 @@ func TestRenderContext(t *testing.T) {
 			}},
 			budget: 400,
 			want:   []string{"<family_context>", "truncated", "builtin__get_family_state"},
+		},
+		{
+			name: "an oversized first category does not starve later ones",
+			snap: &Snapshot{InjectedByCategory: map[string][]Fact{
+				"aardvarks": {{Category: "aardvarks", Subject: "family", Label: "big", Value: strings.Repeat("a", 600)}},
+				"zebras":    {{Category: "zebras", Subject: "family", Label: "Zoe", Value: "horse"}},
+			}},
+			budget: 400,
+			want:   []string{"Zoe", "horse", "truncated"},
 		},
 	}
 	for _, tc := range cases {
