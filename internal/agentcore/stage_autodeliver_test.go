@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/famclaw/famclaw/internal/config"
@@ -229,6 +230,45 @@ func TestStageAutoDeliverIdempotentAcrossReRuns(t *testing.T) {
 	}
 	if len(f.delivered) != 1 {
 		t.Fatalf("delivered %d times across 3 stage runs, want 1: %v", len(f.delivered), f.delivered)
+	}
+}
+
+// TestMarkFileDeliveredIsCopyOnWrite pins the concurrency invariant behind
+// the delivered-paths set (issue #552 review): every recording stores a NEW
+// map on the turn and never mutates a previously handed-out map in place, so
+// concurrent recorders cannot trigger Go's fatal "concurrent map writes"
+// regardless of how the tool loop evolves.
+func TestMarkFileDeliveredIsCopyOnWrite(t *testing.T) {
+	turn := &Turn{}
+	MarkFileDelivered(turn, "/sandbox/a.png")
+	snapshot := deliveredSet(turn)
+	if _, ok := snapshot["/sandbox/a.png"]; !ok {
+		t.Fatalf("snapshot missing first delivery: %v", snapshot)
+	}
+	MarkFileDelivered(turn, "/sandbox/b.png")
+	if _, ok := snapshot["/sandbox/b.png"]; ok {
+		t.Errorf("previously handed-out map was mutated in place: %v", snapshot)
+	}
+	current := deliveredSet(turn)
+	if len(current) != 2 {
+		t.Fatalf("current set = %v, want 2 entries", current)
+	}
+	if _, ok := current["/sandbox/a.png"]; !ok {
+		t.Errorf("current set lost earlier entry: %v", current)
+	}
+
+	// Concurrent recorders must not race on the stored map.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			MarkFileDelivered(turn, "/sandbox/parallel-"+string(rune('a'+i))+".png")
+		}(i)
+	}
+	wg.Wait()
+	if got := len(deliveredSet(turn)); got != 10 {
+		t.Fatalf("set after concurrent recordings = %d entries, want 10", got)
 	}
 }
 

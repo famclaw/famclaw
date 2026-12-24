@@ -57,28 +57,55 @@ type AutoDeliverDeps struct {
 // MarkFileDelivered records that absPath was delivered to the requester this
 // turn, so the auto-delivery stage never sends it again (e.g. when
 // builtin__send_file already delivered it, or a pipeline retry re-runs the
-// stage). A nil turn or empty path is a no-op.
+// stage). Recording is copy-on-write (see markDelivered). A nil turn or
+// empty path is a no-op.
 func MarkFileDelivered(turn *Turn, absPath string) {
 	if turn == nil || absPath == "" {
 		return
 	}
-	set := deliveredSet(turn)
-	set[absPath] = struct{}{}
-	turn.SetMeta(deliveredFilesMetaKey, set)
+	markDelivered(turn, absPath)
 }
 
-// deliveredSet returns the turn's delivered-paths set, creating (and
-// attaching to the turn) an empty one when absent. The returned map is the
-// stored map — mutations are visible to later readers.
+// deliveredSet returns the turn's delivered-paths set for read-only use, or
+// nil when nothing has been delivered yet. Callers must not mutate the
+// returned map: recordings go through markDelivered, which stores a fresh
+// copy, so a map handed out earlier is never written to again — two
+// concurrent recorders can never hit Go's fatal "concurrent map writes" on
+// the same set, however the tool loop evolves.
 func deliveredSet(turn *Turn) map[string]struct{} {
 	if v, ok := turn.GetMeta(deliveredFilesMetaKey); ok {
 		if m, ok := v.(map[string]struct{}); ok {
 			return m
 		}
 	}
-	m := make(map[string]struct{})
-	turn.SetMeta(deliveredFilesMetaKey, m)
-	return m
+	return nil
+}
+
+// markDelivered returns a NEW delivered-paths set holding every previous
+// entry plus absPath, and stores it on the turn (copy-on-write). The
+// previously stored map is never mutated, so any reader that captured it
+// keeps a consistent snapshot. The read-copy-write happens under the turn's
+// metadata lock in one critical section, so concurrent recorders can never
+// lose an entry to a stale read.
+func markDelivered(turn *Turn, absPath string) map[string]struct{} {
+	turn.metaMu.Lock()
+	defer turn.metaMu.Unlock()
+	var prev map[string]struct{}
+	if v, ok := turn.Metadata[deliveredFilesMetaKey]; ok {
+		if m, ok := v.(map[string]struct{}); ok {
+			prev = m
+		}
+	}
+	next := make(map[string]struct{}, len(prev)+1)
+	for p := range prev {
+		next[p] = struct{}{}
+	}
+	next[absPath] = struct{}{}
+	if turn.Metadata == nil {
+		turn.Metadata = make(map[string]any)
+	}
+	turn.Metadata[deliveredFilesMetaKey] = next
+	return next
 }
 
 // NewStageStripLocalImageLinks returns a stage that replaces markdown image
@@ -127,7 +154,7 @@ func NewStageAutoDeliverFiles(deps AutoDeliverDeps) Stage {
 					log.Printf("[agentcore] auto-deliver of tool-produced file %q failed: %v", filepath.Base(absPath), err)
 					continue
 				}
-				delivered[absPath] = struct{}{}
+				delivered = markDelivered(turn, absPath)
 				log.Printf("[agentcore] auto-delivered tool-produced file %q (model did not call send_file)", filepath.Base(absPath))
 			}
 		}
