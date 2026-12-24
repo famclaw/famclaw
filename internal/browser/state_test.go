@@ -1,6 +1,7 @@
 package browser
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -8,6 +9,28 @@ import (
 
 	"github.com/playwright-community/playwright-go"
 )
+
+// fakeBrowser fails NewContext when a StorageStatePath is supplied,
+// simulating an unusable saved state file.
+type fakeBrowser struct {
+	playwright.Browser
+	failState bool
+}
+
+func (f *fakeBrowser) NewContext(opts ...playwright.BrowserNewContextOptions) (playwright.BrowserContext, error) {
+	if f.failState && len(opts) > 0 && opts[0].StorageStatePath != nil {
+		return nil, errors.New("corrupt storage state")
+	}
+	return &fakeContext{}, nil
+}
+
+type fakeContext struct {
+	playwright.BrowserContext
+}
+
+func (f *fakeContext) NewPage() (playwright.Page, error) {
+	return &struct{ playwright.Page }{}, nil
+}
 
 func TestStatePath_Confinement(t *testing.T) {
 	dir := t.TempDir()
@@ -174,4 +197,66 @@ func TestContextStateOptions(t *testing.T) {
 			t.Fatal("want error for traversal user name, got nil")
 		}
 	})
+	t.Run("stat error other than NotExist falls back without saved state", func(t *testing.T) {
+		blocker := filepath.Join(t.TempDir(), "blocker")
+		if err := os.WriteFile(blocker, []byte("x"), 0600); err != nil {
+			t.Fatalf("seed blocker file: %v", err)
+		}
+		// stateDir is a regular file, so stat(<stateDir>/anna.json) fails
+		// with ENOTDIR — not fatal, just no saved state.
+		opts, stateFile, err := contextStateOptions(blocker, "anna")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(opts) != 0 {
+			t.Errorf("got opts=%v, want none (fall back to empty context)", opts)
+		}
+		if stateFile == "" {
+			t.Error("stateFile = \"\", want the path so a fresh state can be saved on close")
+		}
+	})
+}
+
+func TestQuarantineStateFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "anna.json")
+	if err := os.WriteFile(path, []byte("corrupt"), 0600); err != nil {
+		t.Fatalf("seed state file: %v", err)
+	}
+	if err := quarantineStateFile(path); err != nil {
+		t.Fatalf("quarantineStateFile: %v", err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("original state file still exists after quarantine (stat err = %v)", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read dir: %v", err)
+	}
+	if len(entries) != 1 || !strings.HasPrefix(entries[0].Name(), "anna.json.corrupt-") {
+		t.Errorf("dir entries = %v, want one .corrupt-* quarantined file", entries)
+	}
+}
+
+func TestGetOrCreateSession_CorruptStateFileRecovers(t *testing.T) {
+	dir := t.TempDir()
+	bad := filepath.Join(dir, "anna.json")
+	if err := os.WriteFile(bad, []byte("{{{not json"), 0600); err != nil {
+		t.Fatalf("seed corrupt state file: %v", err)
+	}
+	p := &Pool{
+		cfg:      Config{StateDir: dir},
+		browser:  &fakeBrowser{failState: true},
+		sessions: make(map[string]*userSession),
+	}
+	sess, err := p.getOrCreateSession("anna")
+	if err != nil {
+		t.Fatalf("getOrCreateSession: %v", err)
+	}
+	if _, err := os.Stat(bad); !os.IsNotExist(err) {
+		t.Errorf("corrupt state file not removed (stat err = %v)", err)
+	}
+	if sess.statePath != bad {
+		t.Errorf("statePath = %q, want %q so a fresh state saves on close", sess.statePath, bad)
+	}
 }

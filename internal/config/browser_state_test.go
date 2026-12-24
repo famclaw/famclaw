@@ -46,7 +46,7 @@ func TestValidate_BrowserStateDir(t *testing.T) {
 			mut:  func(c *Config) { c.Tools.Browser.StateDir = "/var/lib/famclaw/browser-state" },
 		},
 		{
-			name: "state_dir without browser enabled -> invalid (endpoint required)",
+			name: "state_dir with browser disabled -> inert, valid",
 			mut: func(c *Config) {
 				c.Tools.Browser.Enabled = false
 				c.Tools.Browser.Endpoint = ""

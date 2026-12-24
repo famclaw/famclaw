@@ -3,9 +3,12 @@ package browser
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/famclaw/famclaw/internal/sandboxpath"
 	"github.com/playwright-community/playwright-go"
@@ -38,8 +41,9 @@ func statePath(dir, user string) (string, error) {
 // no options (ephemeral behavior, stateFile == ""). With a state dir it
 // returns the resolved state file path; when a state file already exists
 // the options carry it as StorageStatePath so the new context resumes the
-// user's login. A missing file is the normal first-run case and yields no
-// StorageStatePath. A user name that would escape the state dir is an error.
+// user's login. A missing (or stat-unreadable) file is not fatal: the
+// context is simply created without saved state. A user name that would
+// escape the state dir is an error.
 func contextStateOptions(stateDir, user string) ([]playwright.BrowserNewContextOptions, string, error) {
 	if strings.TrimSpace(stateDir) == "" {
 		return nil, "", nil
@@ -51,9 +55,25 @@ func contextStateOptions(stateDir, user string) ([]playwright.BrowserNewContextO
 	if _, statErr := os.Stat(sp); statErr == nil {
 		return []playwright.BrowserNewContextOptions{{StorageStatePath: &sp}}, sp, nil
 	} else if !os.IsNotExist(statErr) {
-		return nil, "", fmt.Errorf("browser: stat state file %s: %w", sp, statErr)
+		// Unusable for reasons other than absence (e.g. permission denied):
+		// log and continue without saved state rather than aborting session
+		// creation; the save on close is best-effort anyway.
+		log.Printf("[browser] stat state file %s: %v; starting without saved state", sp, statErr)
 	}
 	return nil, sp, nil
+}
+
+// quarantineStateFile renames an unusable state file aside (suffix
+// .corrupt-<nanos>) so the next session starts fresh instead of failing
+// permanently for this user. The quarantined file is kept for operator
+// inspection; a failed rename is returned to the caller.
+func quarantineStateFile(path string) error {
+	corrupt := path + ".corrupt-" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	if err := os.Rename(path, corrupt); err != nil {
+		return fmt.Errorf("rename %s: %w", path, err)
+	}
+	log.Printf("[browser] quarantined unusable state file %s as %s", path, corrupt)
+	return nil
 }
 
 // ensureStateDir creates the state directory (0700 — it holds session
