@@ -2535,21 +2535,32 @@ func parseStringList(v any) []string {
 	return out
 }
 
-// buildPromptSnapshots builds the always-inject family-state snapshot and the
-// per-user memory snapshot for the current user. It is the single construction
-// point shared by both prompt paths (operator-override and structured builder)
-// so the two never diverge on which stores are consulted.
+// buildPromptSnapshots builds the always-inject family-state snapshot, the
+// compact household-summary snapshot, and the per-user memory snapshot for
+// the current user. It is the single construction point shared by both prompt
+// paths (operator-override and structured builder) so the two never diverge
+// on which stores are consulted.
 //
 // A nil store yields a nil snapshot — a no-op at render time. Snapshot errors
 // are logged and downgraded to nil so a database hiccup never breaks the turn.
-func (a *Agent) buildPromptSnapshots(ctx context.Context) (*familystate.Snapshot, *usermemory.Snapshot) {
+func (a *Agent) buildPromptSnapshots(ctx context.Context) (*familystate.Snapshot, *familystate.Snapshot, *usermemory.Snapshot) {
 	var fsSnap *familystate.Snapshot
+	var fcSnap *familystate.Snapshot
 	if a.familyState != nil {
 		snap, err := a.familyState.AlwaysInjectedSnapshot(ctx, knownSubjects(a.cfg))
 		if err != nil {
 			log.Printf("[agent][%s] family-state snapshot error (omitting safety block): %v", a.user.Name, err)
 		} else {
 			fsSnap = snap
+		}
+		// Compact household summary (issue #553): on-demand categories ride
+		// in every turn so the model need not call get_family_state for basic
+		// family awareness. Same fail-soft contract as the safety snapshot.
+		hhSnap, err := a.familyState.HouseholdSnapshot(ctx, knownSubjects(a.cfg))
+		if err != nil {
+			log.Printf("[agent][%s] household snapshot error (omitting family-context block): %v", a.user.Name, err)
+		} else {
+			fcSnap = hhSnap
 		}
 	}
 
@@ -2563,7 +2574,7 @@ func (a *Agent) buildPromptSnapshots(ctx context.Context) (*familystate.Snapshot
 		}
 	}
 
-	return fsSnap, umSnap
+	return fsSnap, fcSnap, umSnap
 }
 
 // injectedGrounding renders the stored-fact snapshots that prompt.Build
@@ -2577,9 +2588,12 @@ func (a *Agent) buildPromptSnapshots(ctx context.Context) (*familystate.Snapshot
 // number) with zero tool calls. Nil-safe: disabled stores and snapshot
 // errors degrade to nil, and Render on nil returns "".
 func (a *Agent) injectedGrounding(ctx context.Context) []string {
-	fsSnap, umSnap := a.buildPromptSnapshots(ctx)
-	parts := make([]string, 0, 2)
+	fsSnap, fcSnap, umSnap := a.buildPromptSnapshots(ctx)
+	parts := make([]string, 0, 3)
 	if r := fsSnap.Render(); r != "" {
+		parts = append(parts, r)
+	}
+	if r := fcSnap.RenderContext(familystate.DefaultContextBudget); r != "" {
 		parts = append(parts, r)
 	}
 	if r := umSnap.Render(); r != "" {
@@ -2598,15 +2612,11 @@ const carryoverWindow = 24 * time.Hour
 const carryoverTailMessages = 8
 
 // carryoverNeutralizedTags lists the structural delimiters used by injected
-// system blocks (this carry-over block, the user-memory snapshot, and the
-// family-safety snapshot). Carried-over message content has these neutralized
-// so stored prior turns can never pose as another block or as system-level
-// structure. Neither tag is a substring of the other, so order is irrelevant.
-var carryoverNeutralizedTags = []string{
-	"<earlier_conversation>", "</earlier_conversation>",
-	"<user_memory>", "</user_memory>",
-	"<family_safety>", "</family_safety>",
-}
+// system blocks (this carry-over block, the user-memory snapshot, the
+// family-safety snapshot, and the family-context snapshot). Carried-over
+// message content has these neutralized so stored prior turns can never
+// pose as another block or as system-level structure.
+var carryoverNeutralizedTags = familystate.StructuralTags
 
 // renderCarryoverContext renders the previous conversation's tail as a
 // labeled, read-only context block. Returns "" when there is nothing to
@@ -2637,9 +2647,10 @@ func renderCarryoverContext(carryover []*store.Message) string {
 func (a *Agent) buildMessages(ctx context.Context, history, carryover []*store.Message, currentMessage string, deferredTools []agentcore.Tool, skills []*skillbridge.Skill) []llm.Message {
 	var msgs []llm.Message
 
-	// Build always-inject family-state and per-user memory snapshots once,
-	// shared by both prompt paths. See buildPromptSnapshots for nil/error handling.
-	fsSnap, umSnap := a.buildPromptSnapshots(ctx)
+	// Build always-inject family-state, household-summary, and per-user
+	// memory snapshots once, shared by both prompt paths. See
+	// buildPromptSnapshots for nil/error handling.
+	fsSnap, fcSnap, umSnap := a.buildPromptSnapshots(ctx)
 
 	// Collect the configured MCP tool names so the capabilities section can
 	// name them truthfully (DEP-37 P0: prevent the model from spawning a
@@ -2707,10 +2718,14 @@ func (a *Agent) buildMessages(ctx context.Context, history, carryover []*store.M
 				}
 			}
 		}
-		// Append the always-injected family-state and per-user memory blocks.
-		// Render() returns "" for nil/empty snapshots, so these are no-ops when
-		// there is nothing to inject.
+		// Append the always-injected family-state, household-summary, and
+		// per-user memory blocks. Render()/RenderContext() return "" for
+		// nil/empty snapshots, so these are no-ops when there is nothing to
+		// inject.
 		if rendered := fsSnap.Render(); rendered != "" {
+			systemPrompt += "\n\n" + rendered
+		}
+		if rendered := fcSnap.RenderContext(familystate.DefaultContextBudget); rendered != "" {
 			systemPrompt += "\n\n" + rendered
 		}
 		if rendered := umSnap.Render(); rendered != "" {
@@ -2782,6 +2797,7 @@ func (a *Agent) buildMessages(ctx context.Context, history, carryover []*store.M
 			BuiltinRegistry: allBuiltinNames,
 			MCPTools:        mcpNames,
 			FamilyState:     fsSnap,
+			FamilyContext:   fcSnap,
 			UserMemory:      umSnap,
 			// Gateway and HardBlocked left empty for now — wired by future PRs
 			// that thread gateway and policy info through Agent.

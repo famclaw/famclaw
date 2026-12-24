@@ -2492,6 +2492,88 @@ func TestBuildMessages_InjectsFamilyStateAndUserMemory(t *testing.T) {
 	})
 }
 
+func TestBuildMessages_InjectsFamilyContextWithoutToolCall(t *testing.T) {
+	// Issue #553: stored on-demand family facts (pets, important_dates, …)
+	// ride in every turn's system prompt as a compact <family_context>
+	// block, so the model does not need to call get_family_state for basic
+	// family awareness. Verified on both prompt paths.
+	db, fs, _ := seedStores(t)
+	defer db.Close()
+
+	ctx := context.Background()
+	for _, f := range []familystate.Fact{
+		{Category: "pets", Subject: "family", Label: "Stella", Value: "cat", CreatedBy: "dep"},
+		{Category: "important_dates", Subject: "leo", Label: "birthday", Value: "March 3", CreatedBy: "dep"},
+		// Orphan subject: filtered by knownSubjects (existing visibility rule).
+		{Category: "pets", Subject: "ghost", Label: "Rex", Value: "dog", CreatedBy: "dep"},
+	} {
+		if err := fs.UpsertFact(ctx, &f); err != nil {
+			t.Fatalf("seed fact: %v", err)
+		}
+	}
+
+	cfg := &config.Config{
+		Users: []config.UserConfig{
+			{Name: "dep", DisplayName: "Dep", Role: "parent"},
+			{Name: "leo", DisplayName: "Leo", Role: "child", AgeGroup: "age_13_17"},
+		},
+	}
+	a := &Agent{cfg: cfg, familyState: fs, user: &cfg.Users[0]}
+
+	wantContains := []string{"<family_context>", "Stella", "cat", "March 3"}
+	notWant := []string{"Rex"} // orphan subject must not leak into any prompt
+
+	t.Run("default_path", func(t *testing.T) {
+		msgs := a.buildMessages(ctx, nil, nil, "hi", nil)
+		sys := msgs[0].Content
+		for _, want := range wantContains {
+			if !strings.Contains(sys, want) {
+				t.Errorf("default-path system prompt missing %q:\n%s", want, sys)
+			}
+		}
+		for _, nw := range notWant {
+			if strings.Contains(sys, nw) {
+				t.Errorf("default-path system prompt must not contain %q:\n%s", nw, sys)
+			}
+		}
+	})
+
+	t.Run("override_path", func(t *testing.T) {
+		overrideCfg := &config.Config{
+			LLM: config.LLMConfig{SystemPrompt: "custom override"},
+			Users: []config.UserConfig{
+				{Name: "dep", DisplayName: "Dep", Role: "parent"},
+				{Name: "leo", DisplayName: "Leo", Role: "child", AgeGroup: "age_13_17"},
+			},
+		}
+		a2 := &Agent{cfg: overrideCfg, familyState: fs, user: &overrideCfg.Users[0]}
+		msgs := a2.buildMessages(ctx, nil, nil, "hi", nil)
+		sys := msgs[0].Content
+		for _, want := range wantContains {
+			if !strings.Contains(sys, want) {
+				t.Errorf("override-path system prompt missing %q:\n%s", want, sys)
+			}
+		}
+		for _, nw := range notWant {
+			if strings.Contains(sys, nw) {
+				t.Errorf("override-path system prompt must not contain %q:\n%s", nw, sys)
+			}
+		}
+	})
+
+	t.Run("child_sees_same_household_facts", func(t *testing.T) {
+		// Household facts are shared family scope (same visibility as the
+		// get_family_state tool, which is open to every role); only orphan
+		// subjects are filtered.
+		child := &Agent{cfg: cfg, familyState: fs, user: &cfg.Users[1]}
+		msgs := child.buildMessages(ctx, nil, nil, "hi", nil)
+		sys := msgs[0].Content
+		if !strings.Contains(sys, "<family_context>") || !strings.Contains(sys, "Stella") {
+			t.Errorf("child prompt missing household facts:\n%s", sys)
+		}
+	})
+}
+
 func TestBuildMessages_NilStoresOmitsInjection(t *testing.T) {
 	// No familyState/userMemory → prompt is byte-identical to before the
 	// injection feature (Render() returns "" for nil snapshots).
@@ -2507,6 +2589,9 @@ func TestBuildMessages_NilStoresOmitsInjection(t *testing.T) {
 		if strings.Contains(sys, tag) {
 			t.Errorf("nil stores: system prompt should not contain %q:\n%s", tag, sys)
 		}
+	}
+	if strings.Contains(sys, "<family_context>") {
+		t.Errorf("nil stores: system prompt should not contain %q:\n%s", "<family_context>", sys)
 	}
 }
 
@@ -2524,7 +2609,7 @@ func TestBuildMessages_EmptySnapshotsOmitted(t *testing.T) {
 	a := &Agent{cfg: cfg, familyState: fs, userMemory: um, user: &cfg.Users[0]}
 	msgs := a.buildMessages(context.Background(), nil, nil, "hi", nil, nil)
 	sys := msgs[0].Content
-	for _, tag := range []string{"<family_safety>", "<user_memory>", "Allergies:", "Preferences:"} {
+	for _, tag := range []string{"<family_safety>", "<user_memory>", "Allergies:", "Preferences:", "<family_context>"} {
 		if strings.Contains(sys, tag) {
 			t.Errorf("empty snapshots: system prompt should not contain %q:\n%s", tag, sys)
 		}
