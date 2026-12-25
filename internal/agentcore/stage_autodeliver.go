@@ -120,8 +120,8 @@ func markDelivered(turn *Turn, absPath string) map[string]struct{} {
 // its delivery gates pass, so the list is the single source of truth shared
 // by both auto-delivery stages:
 //
-//   - it is reported by a successful, attempted tool result
-//     (extractPathCandidates),
+//   - it is reported as the entire JSON output of a successful, attempted
+//     tool result (extractPathCandidates),
 //   - it resolves to a deliverable file (deps.Resolve: confinement,
 //     existence, regular file, size cap),
 //   - it has not already been delivered this turn (explicit send_file or a
@@ -295,31 +295,22 @@ func stripLocalImageLinks(ctx context.Context, turn *Turn, deps AutoDeliverDeps)
 
 // extractPathCandidates pulls the delivered-file path out of a successful
 // tool result's output. Extraction is deliberately narrow (issue #552
-// review): only a JSON object that carries a non-empty string "path" field
-// qualifies, and objects that also report an "error" field (failure/audit
-// payloads echoing a path) never do. List payloads (top-level JSON arrays,
-// e.g. file_list results) are rejected outright. Tool outputs that wrap
-// their JSON object in prose are still accepted via the first balanced
-// object span. Containment, existence, and size validation are the caller's
-// job (AutoDeliverDeps.Resolve), never decided here.
+// review): the ENTIRE trimmed output must be a single JSON object carrying a
+// non-empty string "path" field. Prose-wrapped JSON never qualifies — a tool
+// narrative around the object, or fetched/untrusted content that happens to
+// contain one, must not turn into a file delivery — and objects that also
+// report an "error" field (failure/audit payloads echoing a path) never do.
+// List payloads (top-level JSON arrays, e.g. file_list results) are rejected
+// by the unmarshal into an object. Containment, existence, and size
+// validation are the caller's job (AutoDeliverDeps.Resolve), never decided
+// here.
 func extractPathCandidates(output string) []string {
 	t := strings.TrimSpace(output)
 	if t == "" {
 		return nil
 	}
-	if strings.HasPrefix(t, "[") {
-		return nil
-	}
-	span := t
-	if !strings.HasPrefix(t, "{") {
-		var ok bool
-		span, ok = firstBalancedObject(t)
-		if !ok {
-			return nil
-		}
-	}
 	var obj map[string]any
-	if err := json.Unmarshal([]byte(span), &obj); err != nil {
+	if err := json.Unmarshal([]byte(t), &obj); err != nil {
 		return nil
 	}
 	if e, ok := obj["error"]; ok && e != nil {
@@ -329,38 +320,4 @@ func extractPathCandidates(output string) []string {
 		return []string{s}
 	}
 	return nil
-}
-
-// firstBalancedObject returns the first top-level {...} span in s, tracking
-// string literals and escape sequences so braces inside JSON string values
-// do not confuse the scan.
-func firstBalancedObject(s string) (string, bool) {
-	depth := 0
-	inString := false
-	escaped := false
-	start := -1
-	for i, r := range s {
-		switch {
-		case escaped:
-			escaped = false
-		case inString && r == '\\':
-			escaped = true
-		case r == '"':
-			inString = !inString
-		case inString:
-		case r == '{':
-			if depth == 0 {
-				start = i
-			}
-			depth++
-		case r == '}':
-			if depth > 0 {
-				depth--
-				if depth == 0 && start >= 0 {
-					return s[start : i+1], true
-				}
-			}
-		}
-	}
-	return "", false
 }

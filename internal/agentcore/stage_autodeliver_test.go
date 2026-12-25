@@ -124,9 +124,19 @@ func TestStageAutoDeliverFiles(t *testing.T) {
 			wantDelivered: nil,
 		},
 		{
-			name:          "path embedded in prose output is extracted",
+			name:          "path embedded in prose output is not a candidate",
 			toolCalls:     []ToolResult{successToolResult("Generated the image. Result: {\"path\": \"" + imgPath + "\"} — enjoy!")},
-			wantDelivered: []string{imgPath},
+			wantDelivered: nil,
+		},
+		{
+			name:          "JSON object with trailing prose is not a candidate",
+			toolCalls:     []ToolResult{successToolResult(`{"path":"` + imgPath + `"}` + " Done.")},
+			wantDelivered: nil,
+		},
+		{
+			name:          "fetched page content containing a path object is not a candidate",
+			toolCalls:     []ToolResult{successToolResult("<html><body>page text {\"path\": \"" + imgPath + "\"} more text</body></html>")},
+			wantDelivered: nil,
 		},
 		{
 			name:          "local markdown image link to a delivered file is stripped",
