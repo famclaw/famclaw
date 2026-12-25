@@ -32,7 +32,10 @@ const (
 //
 // Scoping is enforced server-side: userName comes from the agent session
 // (see the dispatch layer) and is never taken from LLM-supplied arguments,
-// so a call can only ever return that user's own messages.
+// so a call can only ever return messages the caller may see: their own
+// conversations (owned per conversations.user_name, which also covers legacy
+// rows) plus shared group threads they have participated in (they posted at
+// least one message there — see conversationAccessPredicate).
 //
 // query is escaped per FTS5 rules (see fts5MatchExpr) before it reaches
 // MATCH. If the primary expression still fails with an FTS5 syntax error,
@@ -71,8 +74,8 @@ func (d *DB) SearchConversations(ctx context.Context, userName, query, fromDate,
 	         FROM messages_fts
 	         JOIN messages m ON m.id = messages_fts.rowid
 	         JOIN conversations c ON c.id = m.conversation_id
-	        WHERE messages_fts MATCH ? AND c.user_name = ?`
-	args := []any{match, userName}
+	        WHERE messages_fts MATCH ? AND ` + conversationAccessPredicate
+	args := []any{match, userName, userName}
 	if from := normalizeSearchDate(fromDate); from != "" {
 		q += " AND date(m.created_at) >= ?"
 		args = append(args, from)

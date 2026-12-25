@@ -90,6 +90,7 @@ func (d *DB) migrate() error {
 		gateway         TEXT NOT NULL DEFAULT 'unknown',  -- telegram | discord | whatsapp | web
 		channel_key     TEXT NOT NULL DEFAULT '',  -- platform group/channel ID; '' for DMs
 		sender          TEXT NOT NULL DEFAULT '',  -- speaker display name for shared group turns; '' otherwise
+		user_name       TEXT NOT NULL DEFAULT '',  -- config name of the family member whose turn this row is; '' for legacy rows
 		created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 	);
 
@@ -620,6 +621,19 @@ func (d *DB) migrate() error {
 	if _, err := d.sql.ExecContext(context.Background(), `ALTER TABLE messages ADD COLUMN sender TEXT NOT NULL DEFAULT ''`); err != nil {
 		if !strings.Contains(err.Error(), "duplicate column name") {
 			return fmt.Errorf("migrate add messages sender: %w", err)
+		}
+	}
+
+	// Same guard for the messages-level user_name column. Group
+	// conversations are shared: the conversations row is owned by whoever
+	// posted first, so user-scoped lookups keyed on conversations.user_name
+	// miss threads a member only joined after the fact. Recording the
+	// posting member on every message row lets those lookups treat any
+	// conversation the member has posted in as theirs. Legacy rows keep ''
+	// and stay reachable through the conversations.user_name fallback.
+	if _, err := d.sql.ExecContext(context.Background(), `ALTER TABLE messages ADD COLUMN user_name TEXT NOT NULL DEFAULT ''`); err != nil {
+		if !strings.Contains(err.Error(), "duplicate column name") {
+			return fmt.Errorf("migrate add messages user_name: %w", err)
 		}
 	}
 	// One-time data migration: rows already marked dispatched=1 on old
@@ -1167,11 +1181,20 @@ func (d *DB) SaveMessage(convID, userName, sender, role, content, category, poli
 	d.sql.Exec(`INSERT OR IGNORE INTO conversations (id, user_name, channel_key) VALUES (?, ?, ?)`, convID, userName, chKey) //nolint:errcheck
 
 	_, err := d.sql.Exec(`
-		INSERT INTO messages (conversation_id, role, content, category, policy_action, gateway, channel_key, sender)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		convID, role, content, category, policyAction, gateway, chKey, sender)
+		INSERT INTO messages (conversation_id, role, content, category, policy_action, gateway, channel_key, sender, user_name)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		convID, role, content, category, policyAction, gateway, chKey, sender, userName)
 	return err
 }
+
+// conversationAccessPredicate scopes user-facing queries to the conversations
+// a user may see: ones they own (conversations.user_name — the row is created
+// by whoever posts first, which also keeps legacy rows reachable) plus shared
+// group threads they have participated in (they posted at least one message
+// there, recorded in messages.user_name). Queries using it must bind userName
+// twice, in that order.
+const conversationAccessPredicate = `(c.user_name = ? OR EXISTS (
+		SELECT 1 FROM messages pm WHERE pm.conversation_id = c.id AND pm.user_name = ?))`
 
 func (d *DB) GetConversationHistory(convID string, limit int) ([]*Message, error) {
 	return d.getConversationMessages(convID, nil, limit)
@@ -1265,11 +1288,11 @@ func (d *DB) PreviousConversationTail(ctx context.Context, userName, gateway, ch
 	err := d.sql.QueryRowContext(ctx, `
 		SELECT m.conversation_id FROM messages m
 		JOIN conversations c ON c.id = m.conversation_id
-		WHERE c.user_name = ? AND m.gateway = ? AND m.channel_key = ? AND m.conversation_id != ?
+		WHERE `+conversationAccessPredicate+` AND m.gateway = ? AND m.channel_key = ? AND m.conversation_id != ?
 		  AND m.created_at >= ?
 		  AND COALESCE(m.policy_action,'') IN ('', 'allow')
 		ORDER BY m.created_at DESC, m.id DESC LIMIT 1`,
-		userName, gateway, channelKey, currentConvID, since.UTC().Format("2006-01-02 15:04:05")).Scan(&prevConvID)
+		userName, userName, gateway, channelKey, currentConvID, since.UTC().Format("2006-01-02 15:04:05")).Scan(&prevConvID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
@@ -1280,14 +1303,16 @@ func (d *DB) PreviousConversationTail(ctx context.Context, userName, gateway, ch
 }
 
 // RecentMessagesByUser returns the most recent messages for a specific user across all conversations.
+// Scope follows conversationAccessPredicate: the user's own conversations plus
+// shared group threads they participated in.
 func (d *DB) RecentMessagesByUser(userName string, limit int) ([]*Message, error) {
 	rows, err := d.sql.Query(`
 		SELECT m.id, m.conversation_id, m.role, m.content, m.gateway,
 		       COALESCE(m.category,''), COALESCE(m.policy_action,''), m.created_at
 		FROM messages m
 		JOIN conversations c ON c.id = m.conversation_id
-		WHERE c.user_name = ?
-		ORDER BY m.created_at DESC LIMIT ?`, userName, limit)
+		WHERE `+conversationAccessPredicate+`
+		ORDER BY m.created_at DESC LIMIT ?`, userName, userName, limit)
 	if err != nil {
 		return nil, err
 	}
