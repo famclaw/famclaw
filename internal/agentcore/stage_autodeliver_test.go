@@ -40,15 +40,17 @@ func (f *fakeToolPolicy) EvaluateToolCall(_ context.Context, in policy.ToolCallI
 // call-counting delivery, so tests exercise the stage logic without the
 // gateway stack.
 type fakeAutoDeliver struct {
-	deps       AutoDeliverDeps
-	delivered  []string
-	resolveOK  map[string]bool
-	policyEval *fakeToolPolicy
+	deps         AutoDeliverDeps
+	delivered    []string
+	resolveOK    map[string]bool
+	resolveCalls int
+	policyEval   *fakeToolPolicy
 }
 
 func newFakeAutoDeliver() *fakeAutoDeliver {
 	f := &fakeAutoDeliver{resolveOK: map[string]bool{}, policyEval: &fakeToolPolicy{allow: true}}
 	f.deps.Resolve = func(path string) (string, bool) {
+		f.resolveCalls++
 		if f.resolveOK[path] {
 			return path, true
 		}
@@ -187,13 +189,6 @@ func TestStageAutoDeliverFiles(t *testing.T) {
 			wantDelivered:  nil,
 		},
 		{
-			name:           "local image link is preserved on a redacted turn",
-			toolCalls:      []ToolResult{successToolResult(`{"path":"` + imgPath + `"}`)},
-			redactedOutput: true,
-			output:         "Here is your image: ![a cute cat](" + imgPath + ")!",
-			wantOutput:     "Here is your image: ![a cute cat](" + imgPath + ")!",
-		},
-		{
 			name:          "missing tool_policy evaluator fails closed",
 			toolCalls:     []ToolResult{successToolResult(`{"path":"` + imgPath + `"}`)},
 			noEvaluator:   true,
@@ -281,6 +276,120 @@ func TestStageAutoDeliverIdempotentAcrossReRuns(t *testing.T) {
 	}
 	if len(f.delivered) != 1 {
 		t.Fatalf("delivered %d times across 3 stage runs, want 1: %v", len(f.delivered), f.delivered)
+	}
+}
+
+// TestAutoDeliverPlanEvaluatedOnce pins that the two auto-delivery stages
+// share one cached plan: each candidate path is Resolve-d and OPA
+// tool_policy-gated exactly once per turn, not once per stage (issue #554
+// review: the same tool_policy decision must not run twice per path per
+// turn, and the OPA round-trips must not double on the hot chat path).
+func TestAutoDeliverPlanEvaluatedOnce(t *testing.T) {
+	outbox := t.TempDir()
+	imgPath := filepath.Join(outbox, "image.png")
+	if err := os.WriteFile(imgPath, []byte("png-bytes"), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	f := newFakeAutoDeliver()
+	f.resolveOK[imgPath] = true
+	stripStage := NewStageStripLocalImageLinks(f.deps)
+	deliverStage := NewStageAutoDeliverFiles(f.deps)
+	turn := &Turn{
+		User:      &config.UserConfig{Name: "tester", Role: "parent"},
+		ToolCalls: []ToolResult{successToolResult(`{"path":"` + imgPath + `"}`)},
+	}
+	ctx := context.Background()
+	if err := stripStage(ctx, turn); err != nil {
+		t.Fatalf("strip stage error: %v", err)
+	}
+	if err := deliverStage(ctx, turn); err != nil {
+		t.Fatalf("deliver stage error: %v", err)
+	}
+	if f.resolveCalls != 1 {
+		t.Errorf("Resolve called %d times across both stages, want 1", f.resolveCalls)
+	}
+	if f.policyEval.calls != 1 {
+		t.Errorf("tool_policy evaluated %d times across both stages, want 1", f.policyEval.calls)
+	}
+	if len(f.delivered) != 1 || f.delivered[0] != imgPath {
+		t.Errorf("delivered = %v, want [%s]", f.delivered, imgPath)
+	}
+}
+
+// TestAutoDeliverPlanCacheInvalidatedOnNewToolResults pins the cache guard:
+// a pipeline re-run appends tool results to the same Turn, so the plan must
+// be recomputed from the new tool-result count rather than served stale.
+func TestAutoDeliverPlanCacheInvalidatedOnNewToolResults(t *testing.T) {
+	outbox := t.TempDir()
+	first := filepath.Join(outbox, "first.png")
+	second := filepath.Join(outbox, "second.png")
+	for _, p := range []string{first, second} {
+		if err := os.WriteFile(p, []byte("png-bytes"), 0o600); err != nil {
+			t.Fatalf("write fixture: %v", err)
+		}
+	}
+	f := newFakeAutoDeliver()
+	f.resolveOK[first] = true
+	f.resolveOK[second] = true
+	stripStage := NewStageStripLocalImageLinks(f.deps)
+	deliverStage := NewStageAutoDeliverFiles(f.deps)
+	ctx := context.Background()
+	turn := &Turn{
+		User:      &config.UserConfig{Name: "tester", Role: "parent"},
+		ToolCalls: []ToolResult{successToolResult(`{"path":"` + first + `"}`)},
+	}
+	if err := stripStage(ctx, turn); err != nil {
+		t.Fatalf("strip stage error: %v", err)
+	}
+	turn.ToolCalls = append(turn.ToolCalls, successToolResult(`{"path":"`+second+`"}`))
+	if err := deliverStage(ctx, turn); err != nil {
+		t.Fatalf("deliver stage error: %v", err)
+	}
+	if len(f.delivered) != 2 {
+		t.Fatalf("delivered = %v, want both files", f.delivered)
+	}
+}
+
+// TestAutoDeliverRedactedTurnKeepsStrippedCaption pins the accepted residual
+// behind the redaction skip (issue #554 review: "Strip/Deliver Mismatch"):
+// stripping runs BEFORE the output gate, so the plan is computed while the
+// redaction flag is still unset. On a turn the gate then redacts, delivery
+// skips by design (the gate never saw the file bytes) and the user sees the
+// alt text without the attachment — no ungated file arrives, and no raw
+// local path leaks. Neither suggested fix is available without breaking a
+// harder rule: stripping after the gate would mutate text the gate already
+// evaluated (Post-Gate rule), and re-running the gate on the stripped
+// output would double-evaluate a policy stage.
+func TestAutoDeliverRedactedTurnKeepsStrippedCaption(t *testing.T) {
+	outbox := t.TempDir()
+	imgPath := filepath.Join(outbox, "image.png")
+	if err := os.WriteFile(imgPath, []byte("png-bytes"), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	f := newFakeAutoDeliver()
+	f.resolveOK[imgPath] = true
+	stripStage := NewStageStripLocalImageLinks(f.deps)
+	deliverStage := NewStageAutoDeliverFiles(f.deps)
+	ctx := context.Background()
+	turn := &Turn{
+		User:      &config.UserConfig{Name: "tester", Role: "parent"},
+		ToolCalls: []ToolResult{successToolResult(`{"path":"` + imgPath + `"}`)},
+		Output:    "Here is your image: ![a cute cat](" + imgPath + ")!",
+	}
+	// Pre-gate: the plan is computed and the link is stripped.
+	if err := stripStage(ctx, turn); err != nil {
+		t.Fatalf("strip stage error: %v", err)
+	}
+	// The gate then allows the turn WITH redactions.
+	turn.SetMeta(OutputRedactedMetaKey, true)
+	if err := deliverStage(ctx, turn); err != nil {
+		t.Fatalf("deliver stage error: %v", err)
+	}
+	if len(f.delivered) != 0 {
+		t.Errorf("delivered = %v, want none on a redacted turn", f.delivered)
+	}
+	if want := "Here is your image: a cute cat!"; turn.Output != want {
+		t.Errorf("turn.Output = %q, want %q", turn.Output, want)
 	}
 }
 

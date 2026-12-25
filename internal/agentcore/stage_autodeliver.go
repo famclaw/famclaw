@@ -18,6 +18,21 @@ import (
 // retried turn never delivers the same file twice.
 const deliveredFilesMetaKey = "filesend_delivered_paths"
 
+// autoDeliverPlanMetaKey is the turn-metadata key caching the computed
+// delivery plan (see deliveryPlan). Both auto-delivery stages read the one
+// cached plan, so each candidate path is Resolve-d and OPA tool_policy-gated
+// exactly once per turn state instead of once per stage.
+const autoDeliverPlanMetaKey = "auto_deliver_plan"
+
+// autoDeliverPlanCache is the cached delivery plan plus the number of tool
+// results it was computed from. A pipeline re-run appends tool results to the
+// same Turn before re-running the stages, so the count guards against serving
+// a stale plan.
+type autoDeliverPlanCache struct {
+	plan      []string
+	toolCalls int
+}
+
 // maxAutoDeliveriesPerTurn caps how many distinct files one turn can push
 // through the automatic backstop (issue #552 review). A single turn can batch
 // many qualifying tool results — the tool loop runs bounded iterations and
@@ -138,12 +153,13 @@ func markDelivered(turn *Turn, absPath string) map[string]struct{} {
 //
 // The strip stage uses the plan to decide which local image links to remove
 // (only links whose target is in the plan — or already delivered — are
-// stripped); the delivery stage delivers exactly the plan. A turn the output
-// gate allowed WITH redactions yields an empty plan: redaction only ever saw
-// the reply text, so file bytes the gate never inspected are not
-// auto-attached (an explicit send_file is a model choice and is unaffected;
-// links to files an explicit send_file already delivered still strip). Both
-// derive their
+// stripped); the delivery stage delivers exactly the plan. The plan is
+// computed once per Turn state and cached on the Turn, keyed on the tool
+// result count so a re-run that appended tool results recomputes it: each
+// candidate path is Resolve-d and OPA tool_policy-gated exactly once per
+// turn instead of once per stage. Gate-outcome flags (blocked, redacted)
+// are applied by the delivery stage, not here — stripping runs before the
+// gate and cannot know its outcome. Both derive their
 // decisions from this one function over the same Turn state, so they agree
 // except when the filesystem changes between the two stages (strip runs
 // before the output gate, delivery after it). Stripping cannot be conditioned
@@ -158,8 +174,10 @@ func deliveryPlan(ctx context.Context, turn *Turn, deps AutoDeliverDeps) []strin
 	if deps.Resolve == nil || deps.PolicyEval == nil || turn.User == nil {
 		return nil
 	}
-	if v, _ := turn.GetMeta(OutputRedactedMetaKey); v == true {
-		return nil
+	if v, ok := turn.GetMeta(autoDeliverPlanMetaKey); ok {
+		if c, ok := v.(autoDeliverPlanCache); ok && c.toolCalls == len(turn.ToolCalls) {
+			return c.plan
+		}
 	}
 	delivered := deliveredSet(turn)
 	var plan []string
@@ -194,6 +212,7 @@ func deliveryPlan(ctx context.Context, turn *Turn, deps AutoDeliverDeps) []strin
 	if beyondCap > 0 {
 		log.Printf("[agentcore] auto-deliver: per-turn cap of %d reached; %d further path candidate(s) were not delivered (an explicit send_file call still delivers them)", maxAutoDeliveriesPerTurn, beyondCap)
 	}
+	turn.SetMeta(autoDeliverPlanMetaKey, autoDeliverPlanCache{plan: plan, toolCalls: len(turn.ToolCalls)})
 	return plan
 }
 
@@ -226,7 +245,13 @@ func (d AutoDeliverDeps) policyAllowsSendFile(ctx context.Context, turn *Turn, a
 // the text the gate evaluates is exactly the text that reaches the gateway.
 // A link is stripped only when its target is in the delivery plan (or was
 // already delivered); links to files that will not be sent are left intact
-// rather than silently dropping an attachment that never arrives.
+// rather than silently dropping an attachment that never arrives. The plan
+// is computed before the gate, so the gate outcome cannot be known here: a
+// turn the gate later BLOCKS ships the safe fallback instead (the stripped
+// text never reaches the user), and a turn the gate redacts delivers no
+// attachment by design — the user then sees the alt text without the file,
+// the same accepted tradeoff as a transient send failure (never leaking a
+// raw local path).
 func NewStageStripLocalImageLinks(deps AutoDeliverDeps) Stage {
 	return func(ctx context.Context, turn *Turn) error {
 		stripLocalImageLinks(ctx, turn, deps)
@@ -236,7 +261,11 @@ func NewStageStripLocalImageLinks(deps AutoDeliverDeps) Stage {
 
 // NewStageAutoDeliverFiles returns a stage that delivers the files a tool
 // produced but the model forgot to send (issue #552). It runs AFTER the
-// output policy gate: a blocked turn delivers nothing. It delivers exactly
+// output policy gate: a blocked turn delivers nothing, and a turn the gate
+// allowed WITH redactions delivers nothing either — redaction only ever saw
+// the reply text, so file bytes the gate never inspected are not
+// auto-attached (an explicit send_file remains a deliberate model choice).
+// It delivers exactly
 // deliveryPlan — each path already passed confinement, existence, the size
 // cap, the OPA tool_policy gate with its path argument, per-turn
 // de-duplication, and the per-turn delivery cap (maxAutoDeliveriesPerTurn) —
@@ -250,11 +279,18 @@ func NewStageAutoDeliverFiles(deps AutoDeliverDeps) Stage {
 		if v, _ := turn.GetMeta(OutputBlockedMetaKey); v == true {
 			return nil
 		}
+		if v, _ := turn.GetMeta(OutputRedactedMetaKey); v == true {
+			log.Printf("[agentcore] auto-deliver skipped: output gate applied redactions (the gate never saw the file bytes)")
+			return nil
+		}
 		if deps.PolicyEval == nil {
 			log.Printf("[agentcore] auto-deliver skipped: no tool_policy evaluator wired")
 			return nil
 		}
 		for _, absPath := range deliveryPlan(ctx, turn, deps) {
+			if _, done := deliveredSet(turn)[absPath]; done {
+				continue // a cached plan can postdate an explicit send_file or an earlier re-run
+			}
 			if err := deps.Deliver(ctx, absPath); err != nil {
 				log.Printf("[agentcore] auto-deliver of tool-produced file %q failed: %v", filepath.Base(absPath), err)
 				continue
