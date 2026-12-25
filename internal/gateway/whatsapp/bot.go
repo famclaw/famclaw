@@ -392,77 +392,20 @@ func (b *Bot) handleMessage(ctx context.Context, e *events.Message, handleMsg fu
 // mentionsByTriggerName reports whether text contains the configured
 // trigger name as a standalone token (case-insensitive, word boundaries
 // required — trigger "fam" must not match "family"). An empty triggerName
-// never matches; only replies to the bot trigger in that case.
+// never matches; only replies to the bot trigger in that case. Boundary
+// and fold semantics live in the shared gateway.MentionsToken so they
+// cannot drift from the Telegram mention matching.
 func mentionsByTriggerName(text, triggerName string) bool {
-	if triggerName == "" {
-		return false
-	}
-	return containsWordFold(text, triggerName)
-}
-
-// containsWordFold reports whether needle occurs in haystack as a
-// standalone token (case-insensitive), so "famclaw" does not match
-// "famclawson" or "the famclaw docs". Matching folds each candidate in
-// place instead of lowercasing the whole haystack, so offsets always
-// index the original string even when case-folding changes its byte
-// length (e.g. "İ").
-func containsWordFold(haystack, needle string) bool {
-	for i := 0; i+len(needle) <= len(haystack); i++ {
-		if !strings.EqualFold(haystack[i:i+len(needle)], needle) {
-			continue
-		}
-		end := i + len(needle)
-		leftOK := i == 0 || !isTriggerWordChar(haystack[i-1])
-		rightOK := end == len(haystack) || !isTriggerWordChar(haystack[end])
-		if leftOK && rightOK {
-			return true
-		}
-	}
-	return false
-}
-
-// isTriggerWordChar reports whether c continues a word, used as the
-// boundary guard for trigger matching.
-func isTriggerWordChar(c byte) bool {
-	return c == '_' ||
-		(c >= '0' && c <= '9') ||
-		(c >= 'a' && c <= 'z') ||
-		(c >= 'A' && c <= 'Z')
+	return gateway.MentionsToken(text, triggerName)
 }
 
 // stripTriggerName removes standalone case-insensitive occurrences of
 // triggerName from text and tidies the whitespace left behind, so the
 // prompt carries the question text only (issue #560). Tokens embedded
-// in longer words ("famclawson") are kept verbatim. Matching folds each
-// candidate in place, so offsets always index the original string even
-// when case-folding changes its byte length (e.g. "İ").
+// in longer words ("famclawson") are kept verbatim. Semantics live in
+// the shared gateway.StripToken.
 func stripTriggerName(text, triggerName string) string {
-	if triggerName == "" {
-		return text
-	}
-	var b strings.Builder
-	b.Grow(len(text))
-	i := 0
-	for i < len(text) {
-		if i+len(triggerName) <= len(text) && strings.EqualFold(text[i:i+len(triggerName)], triggerName) {
-			end := i + len(triggerName)
-			leftOK := i == 0 || !isTriggerWordChar(text[i-1])
-			rightOK := end == len(text) || !isTriggerWordChar(text[end])
-			if leftOK && rightOK {
-				i = end
-				// Consume exactly one space left behind by the removed
-				// token; runs of spaces elsewhere in the text (pasted
-				// code, aligned tables) are preserved verbatim.
-				if i < len(text) && text[i] == ' ' {
-					i++
-				}
-				continue
-			}
-		}
-		b.WriteByte(text[i])
-		i++
-	}
-	return strings.TrimSpace(b.String())
+	return gateway.StripToken(text, triggerName)
 }
 
 // isReplyToBot reports whether the message is a reply to one of the bot's

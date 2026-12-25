@@ -212,71 +212,26 @@ func utf16ToByteOffset(s string, utf16Index int) int {
 // plainTextMentionsBot reports whether text contains an @username token
 // (case-insensitive, with a username-character boundary on both sides so
 // neither "@botnameX" nor "anna@botname.example" counts as a mention of
-// "@botname"). Matching folds each candidate in place instead of
-// lowercasing the whole text, so offsets always index the original
-// string even when case-folding changes its byte length (e.g. "İ").
+// "@botname"). Boundary and fold semantics live in the shared
+// gateway.MentionsToken so they cannot drift from the WhatsApp trigger
+// matching.
 func plainTextMentionsBot(text, username string) bool {
 	if username == "" {
 		return false
 	}
-	tok := "@" + username
-	for i := 0; i+len(tok) <= len(text); i++ {
-		if !strings.EqualFold(text[i:i+len(tok)], tok) {
-			continue
-		}
-		end := i + len(tok)
-		leftOK := i == 0 || !isTelegramUsernameChar(text[i-1])
-		rightOK := end == len(text) || !isTelegramUsernameChar(text[end])
-		if leftOK && rightOK {
-			return true
-		}
-	}
-	return false
-}
-
-// isTelegramUsernameChar reports whether c continues a Telegram username
-// (usernames are [A-Za-z0-9_]).
-func isTelegramUsernameChar(c byte) bool {
-	return c == '_' ||
-		(c >= '0' && c <= '9') ||
-		(c >= 'a' && c <= 'z') ||
-		(c >= 'A' && c <= 'Z')
+	return gateway.MentionsToken(text, "@"+username)
 }
 
 // stripBotMentions removes every standalone @botUsername token from text
 // and tidies the whitespace left behind, so the prompt carries the
 // question text only (issue #560). Tokens embedded in longer usernames or
-// emails ("anna@botname.example") are kept. Matching folds each candidate
-// in place, so offsets always index the original string even when
-// case-folding changes its byte length (e.g. "İ").
+// emails ("anna@botname.example") are kept. Semantics live in the shared
+// gateway.StripToken.
 func stripBotMentions(text, username string) string {
 	if username == "" {
 		return text
 	}
-	tok := "@" + username
-	var b strings.Builder
-	b.Grow(len(text))
-	i := 0
-	for i < len(text) {
-		if i+len(tok) <= len(text) && strings.EqualFold(text[i:i+len(tok)], tok) {
-			end := i + len(tok)
-			leftOK := i == 0 || !isTelegramUsernameChar(text[i-1])
-			rightOK := end == len(text) || !isTelegramUsernameChar(text[end])
-			if leftOK && rightOK {
-				i = end
-				// Consume exactly one space left behind by the removed
-				// token; runs of spaces elsewhere in the text (pasted
-				// code, aligned tables) are preserved verbatim.
-				if i < len(text) && text[i] == ' ' {
-					i++
-				}
-				continue
-			}
-		}
-		b.WriteByte(text[i])
-		i++
-	}
-	return strings.TrimSpace(b.String())
+	return gateway.StripToken(text, "@"+username)
 }
 
 // Start begins long-polling for updates. Blocks until ctx is cancelled.
@@ -456,7 +411,13 @@ func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg
 			if mentioned {
 				content = stripBotMentions(content, b.botUsername)
 			}
-			repliesToBot := u.Message.ReplyToMessage != nil &&
+			// Guard against an unresolved identity: messages without a
+			// from field (channel posts, anonymous-admin posts) decode
+			// to From.ID == 0, so comparing against an unresolved botID
+			// of 0 would treat them as replies-to-bot and falsely turn a
+			// passive group message into a full agent turn.
+			repliesToBot := b.botID != 0 &&
+				u.Message.ReplyToMessage != nil &&
 				u.Message.ReplyToMessage.From.ID == b.botID
 			if content != "" {
 				parts = append(parts, content)
