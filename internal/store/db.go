@@ -1359,14 +1359,17 @@ func (d *DB) ConversationMessagesRange(convID string, offset, limit int) ([]*Mes
 		m := &Message{}
 		if err := rows.Scan(&m.ID, &m.ConversationID, &m.Role, &m.Content,
 			&m.Gateway, &m.Category, &m.PolicyAction, &m.CreatedAt); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("scanning message row for %q: %w", convID, err)
 		}
 		if m.PolicyAction != "" && m.PolicyAction != "allow" {
 			continue
 		}
 		msgs = append(msgs, m)
 	}
-	return msgs, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterating message range for %q: %w", convID, err)
+	}
+	return msgs, nil
 }
 
 // getConversationMessages returns up to limit messages of convID in

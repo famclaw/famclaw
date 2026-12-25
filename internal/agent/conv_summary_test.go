@@ -563,3 +563,94 @@ func TestChatNoSummarizeUnderWindow(t *testing.T) {
 		t.Errorf("summarizer called %d times for an in-window conversation, want 0", summaryCalls)
 	}
 }
+
+// TestChatSummaryDisabledByConfig pins the summary.enabled config gate: when
+// disabled, a long conversation never calls the summarizer AND any stored
+// summary is not injected into the prompt — restoring the pre-#549 behavior.
+func TestChatSummaryDisabledByConfig(t *testing.T) {
+	var (
+		mu          sync.Mutex
+		summaryReqs []string
+		chatBodies  []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/tags" {
+			json.NewEncoder(w).Encode(map[string]any{"models": []map[string]string{{"name": "test"}}})
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), "running summary") {
+			w.Header().Set("Content-Type", "text/event-stream")
+			mu.Lock()
+			summaryReqs = append(summaryReqs, string(body))
+			mu.Unlock()
+			fmt.Fprint(w, sseChunk("should never be generated"))
+			return
+		}
+		mu.Lock()
+		chatBodies = append(chatBodies, string(body))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	a := carryoverTestAgent(t, gateway.MsgContext{Gateway: "telegram", ConvID: "conv-off"})
+	a.llmClient = llm.NewClient(srv.URL, "test", "")
+	disabled := false
+	a.cfg.Summary.Enabled = &disabled
+
+	// Seed a conversation well past the 20-message window, plus a stale
+	// stored summary that must stay untouched and NOT be injected.
+	msgs := make([][2]string, 0, 26)
+	for i := 0; i < 13; i++ {
+		msgs = append(msgs, [2]string{"user", fmt.Sprintf("early question %d", i)},
+			[2]string{"assistant", fmt.Sprintf("early answer %d", i)})
+	}
+	seedConversation(t, a.db, "conv-off", "parent", "telegram", "", msgs, nil)
+	const staleSummary = "stale digest that must not surface while disabled"
+	if err := a.db.SetConversationSummary("conv-off", staleSummary, 26); err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err := a.Chat(context.Background(), "what about the hotel?", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Content == "" {
+		t.Fatal("empty response")
+	}
+
+	mu.Lock()
+	if len(summaryReqs) != 0 {
+		t.Errorf("summarizer called %d times while summary.enabled=false, want 0", len(summaryReqs))
+	}
+	for _, b := range chatBodies {
+		if strings.Contains(b, "<conversation_summary>") || strings.Contains(b, staleSummary) {
+			t.Error("main LLM request carried the summary block while disabled")
+		}
+	}
+	mu.Unlock()
+
+	// The stored summary must be untouched (refresh gated off entirely).
+	got, _, err := a.db.ConversationSummary("conv-off")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != staleSummary {
+		t.Errorf("stored summary changed while disabled: %q, want %q", got, staleSummary)
+	}
+}
+
+// TestRefreshSummaryNilDBNoPanic pins the soft-fail contract against nil-db
+// agents: NewAgent permits a nil database, so refreshConversationSummary —
+// which dereferences a.db — must return cleanly instead of panicking.
+func TestRefreshSummaryNilDBNoPanic(t *testing.T) {
+	a := carryoverTestAgent(t, gateway.MsgContext{Gateway: "telegram", ConvID: "conv-nodb"})
+	a.llmClient = llm.NewClient("http://127.0.0.1:1", "test", "") // non-nil so the guard chain reaches the db check
+	a.db = nil
+
+	// Without the a.db == nil guard this panics on the nil receiver at
+	// ConversationMessageCount; the test passing at all is the assertion.
+	a.refreshConversationSummary(context.Background())
+}

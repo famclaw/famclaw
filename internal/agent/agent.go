@@ -2807,6 +2807,14 @@ func renderConversationSummary(summary string) string {
 		summary + "\n</conversation_summary>"
 }
 
+// summaryEnabled reports whether the incremental conversation summary
+// (issue #549) is on. Unset defaults to true (feature-on); summary.enabled:
+// false disables both the refresh and the prompt injection, restoring the
+// pre-#549 behavior for latency- or token-sensitive deployments.
+func (a *Agent) summaryEnabled() bool {
+	return a.cfg != nil && a.cfg.Summary.IsEnabled()
+}
+
 // refreshConversationSummary incrementally maintains the per-conversation
 // compact summary (issue #549). When the conversation has grown past the
 // recent verbatim window, the allowed messages that fell out of the window
@@ -2816,7 +2824,10 @@ func renderConversationSummary(summary string) string {
 // error must never break the turn — the prompt simply keeps the last good
 // summary.
 func (a *Agent) refreshConversationSummary(ctx context.Context) {
-	if a.llmClient == nil {
+	// Guard the whole soft-fail contract: no LLM client, no database
+	// (NewAgent permits a nil db), or the feature disabled by config all
+	// mean "nothing to refresh" — never a panic on a nil receiver.
+	if a.llmClient == nil || a.db == nil || !a.summaryEnabled() {
 		return
 	}
 	total, err := a.db.ConversationMessageCount(a.convID)
@@ -3128,7 +3139,7 @@ func (a *Agent) buildMessagesWithSnapshots(ctx context.Context, history, carryov
 	// summary is a no-op; the block is pinned so compression cannot evict
 	// it before the model ever sees it.
 	var pinnedIdx []int
-	if a.db != nil {
+	if a.db != nil && a.summaryEnabled() {
 		if summary, _, err := a.db.ConversationSummary(a.convID); err == nil {
 			if block := renderConversationSummary(summary); block != "" {
 				pinnedIdx = append(pinnedIdx, len(msgs))

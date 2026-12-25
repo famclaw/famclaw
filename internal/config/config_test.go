@@ -307,6 +307,52 @@ func TestSandboxEnabled_IsEnabled(t *testing.T) {
 	}
 }
 
+// TestSummaryEnabled_IsEnabled pins the conversation-summary config gate
+// (issue #549): unset defaults to true (feature-on); an explicit
+// summary.enabled: false is honored.
+func TestSummaryEnabled_IsEnabled(t *testing.T) {
+	tests := []struct {
+		name        string
+		yaml        string
+		wantEnabled bool
+	}{
+		{
+			name:        "unset summary block",
+			yaml:        ``,
+			wantEnabled: true,
+		},
+		{
+			name: "enabled: false",
+			yaml: `summary:
+  enabled: false`,
+			wantEnabled: false,
+		},
+		{
+			name: "enabled: true",
+			yaml: `summary:
+  enabled: true`,
+			wantEnabled: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			configPath := filepath.Join(tmpDir, "config.yaml")
+			if err := os.WriteFile(configPath, []byte(tt.yaml), 0o600); err != nil {
+				t.Fatalf("failed to write config file: %v", err)
+			}
+			cfg, err := Load(configPath)
+			if err != nil {
+				t.Fatalf("failed to load config: %v", err)
+			}
+			applyDefaults(cfg)
+			if got := cfg.Summary.IsEnabled(); got != tt.wantEnabled {
+				t.Errorf("IsEnabled() = %v, want %v", got, tt.wantEnabled)
+			}
+		})
+	}
+}
+
 func TestValidate_SandboxRootErrors(t *testing.T) {
 	// Loopback bind keeps this test focused on the sandbox root rules;
 	// the bind/secret matrix is covered by TestValidate_ServerHost.
