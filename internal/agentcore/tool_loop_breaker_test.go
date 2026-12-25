@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"strings"
 	"testing"
 
 	"github.com/famclaw/famclaw/internal/config"
+	"github.com/famclaw/famclaw/internal/diag"
 	"github.com/famclaw/famclaw/internal/llm"
 )
 
@@ -92,7 +94,7 @@ func TestToolLoopBreaker(t *testing.T) {
 			// third trips the break; one corrective call closes the turn.
 			wantHandlerCalls: 3,
 			wantLLMCalls:     3,
-			transcriptChecks: []transcriptCheck{{callIdx: 1, substr: loopBreakerHint}},
+			transcriptChecks: []transcriptCheck{{callIdx: 1, substr: "Re-plan before continuing"}},
 			wantOutputHas:    []string{"3 failed attempts"},
 			wantFailures:     3,
 		},
@@ -201,7 +203,7 @@ func TestToolLoopBreaker(t *testing.T) {
 			// first again: no break, the turn completes normally.
 			wantHandlerCalls: 4,
 			wantLLMCalls:     4,
-			transcriptChecks: []transcriptCheck{{callIdx: 1, substr: loopBreakerHint}},
+			transcriptChecks: []transcriptCheck{{callIdx: 1, substr: "Re-plan before continuing"}},
 			wantOutputHas:    []string{"done"},
 			wantOutputNot:    []string{"Stopped calling"},
 			wantFailures:     3,
@@ -308,6 +310,112 @@ func TestToolLoopBreaker(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestReplanHint table-tests error-aware hint generation: the hint names the
+// failing tool, carries the sanitized failure category, and never leaks raw
+// error text or secrets to the model.
+func TestReplanHint(t *testing.T) {
+	cases := []struct {
+		name      string
+		tool      string
+		err       error
+		wantHas   []string
+		wantNot   []string
+		wantCateg string
+	}{
+		{
+			name:      "http 403 classifies as authentication",
+			tool:      "builtin__web_fetch",
+			err:       errors.New("fetch failed: HTTP 403 forbidden"),
+			wantHas:   []string{"builtin__web_fetch", "rejected the credentials or permission", "Re-plan before continuing"},
+			wantCateg: diag.ClassAuth,
+		},
+		{
+			name:      "http 404 classifies as not found",
+			tool:      "builtin__web_fetch",
+			err:       fmt.Errorf("GET https://example/x returned status code 404"),
+			wantHas:   []string{"was not found"},
+			wantCateg: diag.ClassNotFound,
+		},
+		{
+			name:      "timeout sentinel classifies as timeout",
+			tool:      "mcp__search",
+			err:       fmt.Errorf("calling tool: %w", context.DeadlineExceeded),
+			wantHas:   []string{"timed out"},
+			wantCateg: diag.ClassTimeout,
+		},
+		{
+			name:      "invalid argument error gets argument category",
+			tool:      "mcp__calendar",
+			err:       errors.New("invalid date format in 'start' argument"),
+			wantHas:   []string{"arguments were invalid or missing"},
+			wantCateg: "invalid_arguments",
+		},
+		{
+			name:      "missing activation error gets activation category",
+			tool:      "mcp__phone",
+			err:       errors.New("tool group not activated for this turn"),
+			wantHas:   []string{"tool or its activation is missing"},
+			wantCateg: "missing_activation",
+		},
+		{
+			name:      "unclassified error gets generic guidance",
+			tool:      "builtin__search",
+			err:       errors.New("simulated search failure"),
+			wantHas:   []string{"the call failed"},
+			wantCateg: diag.ClassUnknown,
+		},
+		{
+			name:    "secrets in the error never reach the hint",
+			tool:    "builtin__web_fetch",
+			err:     errors.New("unauthorized: invalid api key sk-test-1111111111111111 for Bearer token abcdef"),
+			wantHas: []string{"rejected the credentials or permission"},
+			wantNot: []string{"sk-test-1111111111111111", "abcdef"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hint := replanHint(tc.tool, toolFailHintThreshold, tc.err)
+			for _, want := range tc.wantHas {
+				if !strings.Contains(hint, want) {
+					t.Errorf("hint %q missing %q", hint, want)
+				}
+			}
+			for _, absent := range tc.wantNot {
+				if strings.Contains(hint, absent) {
+					t.Errorf("hint leaked secret/raw text %q: %q", absent, hint)
+				}
+			}
+			if tc.wantCateg != "" && failureCategory(tc.err) != tc.wantCateg {
+				t.Errorf("failureCategory(%v) = %q, want %q", tc.err, failureCategory(tc.err), tc.wantCateg)
+			}
+		})
+	}
+}
+
+// TestReplanHintSingleRetryCap verifies the one-shot recovery budget: the
+// hint fires exactly once per tool (at the hint threshold), a further
+// failure with a different error still breaks on the third strike, and no
+// second hint is ever issued.
+func TestReplanHintSingleRetryCap(t *testing.T) {
+	b := newToolLoopBreaker("tester")
+	err1 := errors.New("invalid date format")
+	err2 := errors.New("HTTP 403 forbidden")
+	err3 := errors.New("connection refused")
+
+	hints := 0
+	for _, err := range []error{err1, err2, err3, err3} {
+		if h := b.recordFailure("mcp__calendar", err); strings.Contains(h, "Re-plan before continuing") {
+			hints++
+		}
+	}
+	if hints != 1 {
+		t.Errorf("hint count = %d, want exactly 1 (one-shot re-plan budget)", hints)
+	}
+	if !b.isBlocked("mcp__calendar") || !b.brokeOut {
+		t.Errorf("tool not blocked after %d failures: blocked=%v brokeOut=%v", 3, b.isBlocked("mcp__calendar"), b.brokeOut)
 	}
 }
 
