@@ -19,6 +19,7 @@ func TestMentionsByTriggerName(t *testing.T) {
 		{name: "short trigger does not match longer word", text: "family dinner?", triggerName: "fam", want: false},
 		{name: "short trigger matches standalone token", text: "hey fam, what's up", triggerName: "fam", want: true},
 		{name: "trigger at end of text", text: "hey famclaw", triggerName: "famclaw", want: true},
+		{name: "trigger preceded by multi-byte char matches", text: "İstanbul famclaw dinner?", triggerName: "famclaw", want: true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -47,6 +48,7 @@ func TestStripTriggerName(t *testing.T) {
 		{name: "internal indentation preserved", text: "famclaw paste:\n    indented code", triggerName: "famclaw", want: "paste:\n    indented code"},
 		{name: "space runs away from trigger preserved", text: "famclaw a  b", triggerName: "famclaw", want: "a  b"},
 		{name: "text without trigger untouched", text: "look at this  table", triggerName: "famclaw", want: "look at this  table"},
+		{name: "trigger preceded by multi-byte char stripped", text: "İstanbul famclaw dinner?", triggerName: "famclaw", want: "İstanbul dinner?"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

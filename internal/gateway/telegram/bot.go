@@ -210,27 +210,28 @@ func utf16ToByteOffset(s string, utf16Index int) int {
 }
 
 // plainTextMentionsBot reports whether text contains an @username token
-// (case-insensitive, with a username-character boundary so "@botnameX"
-// does not count as a mention of "@botname").
+// (case-insensitive, with a username-character boundary on both sides so
+// neither "@botnameX" nor "anna@botname.example" counts as a mention of
+// "@botname"). Matching folds each candidate in place instead of
+// lowercasing the whole text, so offsets always index the original
+// string even when case-folding changes its byte length (e.g. "İ").
 func plainTextMentionsBot(text, username string) bool {
 	if username == "" {
 		return false
 	}
-	tok := strings.ToLower("@" + username)
-	lowered := strings.ToLower(text)
-	start := 0
-	for {
-		rel := strings.Index(lowered[start:], tok)
-		if rel < 0 {
-			return false
+	tok := "@" + username
+	for i := 0; i+len(tok) <= len(text); i++ {
+		if !strings.EqualFold(text[i:i+len(tok)], tok) {
+			continue
 		}
-		i := start + rel
 		end := i + len(tok)
-		if end == len(text) || !isTelegramUsernameChar(text[end]) {
+		leftOK := i == 0 || !isTelegramUsernameChar(text[i-1])
+		rightOK := end == len(text) || !isTelegramUsernameChar(text[end])
+		if leftOK && rightOK {
 			return true
 		}
-		start = end
 	}
+	return false
 }
 
 // isTelegramUsernameChar reports whether c continues a Telegram username
@@ -242,23 +243,26 @@ func isTelegramUsernameChar(c byte) bool {
 		(c >= 'A' && c <= 'Z')
 }
 
-// stripBotMentions removes every @botUsername token from text and tidies
-// the whitespace left behind, so the prompt carries the question text
-// only (issue #560). Tokens embedded in longer usernames are kept.
+// stripBotMentions removes every standalone @botUsername token from text
+// and tidies the whitespace left behind, so the prompt carries the
+// question text only (issue #560). Tokens embedded in longer usernames or
+// emails ("anna@botname.example") are kept. Matching folds each candidate
+// in place, so offsets always index the original string even when
+// case-folding changes its byte length (e.g. "İ").
 func stripBotMentions(text, username string) string {
 	if username == "" {
 		return text
 	}
-	tok := strings.ToLower("@" + username)
-	lowered := strings.ToLower(text)
+	tok := "@" + username
 	var b strings.Builder
 	b.Grow(len(text))
 	i := 0
 	for i < len(text) {
-		if rel := strings.Index(lowered[i:], tok); rel >= 0 {
-			end := i + rel + len(tok)
-			if end == len(text) || !isTelegramUsernameChar(text[end]) {
-				b.WriteString(text[i : i+rel])
+		if i+len(tok) <= len(text) && strings.EqualFold(text[i:i+len(tok)], tok) {
+			end := i + len(tok)
+			leftOK := i == 0 || !isTelegramUsernameChar(text[i-1])
+			rightOK := end == len(text) || !isTelegramUsernameChar(text[end])
+			if leftOK && rightOK {
 				i = end
 				// Consume exactly one space left behind by the removed
 				// token; runs of spaces elsewhere in the text (pasted

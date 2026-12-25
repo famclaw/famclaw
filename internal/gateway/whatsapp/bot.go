@@ -402,25 +402,23 @@ func mentionsByTriggerName(text, triggerName string) bool {
 
 // containsWordFold reports whether needle occurs in haystack as a
 // standalone token (case-insensitive), so "famclaw" does not match
-// "famclawson" or "the famclaw docs".
+// "famclawson" or "the famclaw docs". Matching folds each candidate in
+// place instead of lowercasing the whole haystack, so offsets always
+// index the original string even when case-folding changes its byte
+// length (e.g. "İ").
 func containsWordFold(haystack, needle string) bool {
-	tok := strings.ToLower(needle)
-	lowered := strings.ToLower(haystack)
-	start := 0
-	for {
-		rel := strings.Index(lowered[start:], tok)
-		if rel < 0 {
-			return false
+	for i := 0; i+len(needle) <= len(haystack); i++ {
+		if !strings.EqualFold(haystack[i:i+len(needle)], needle) {
+			continue
 		}
-		i := start + rel
-		end := i + len(tok)
+		end := i + len(needle)
 		leftOK := i == 0 || !isTriggerWordChar(haystack[i-1])
 		rightOK := end == len(haystack) || !isTriggerWordChar(haystack[end])
 		if leftOK && rightOK {
 			return true
 		}
-		start = end
 	}
+	return false
 }
 
 // isTriggerWordChar reports whether c continues a word, used as the
@@ -435,24 +433,22 @@ func isTriggerWordChar(c byte) bool {
 // stripTriggerName removes standalone case-insensitive occurrences of
 // triggerName from text and tidies the whitespace left behind, so the
 // prompt carries the question text only (issue #560). Tokens embedded
-// in longer words ("famclawson") are kept verbatim.
+// in longer words ("famclawson") are kept verbatim. Matching folds each
+// candidate in place, so offsets always index the original string even
+// when case-folding changes its byte length (e.g. "İ").
 func stripTriggerName(text, triggerName string) string {
 	if triggerName == "" {
 		return text
 	}
-	lowered := strings.ToLower(text)
-	tok := strings.ToLower(triggerName)
 	var b strings.Builder
 	b.Grow(len(text))
 	i := 0
 	for i < len(text) {
-		if rel := strings.Index(lowered[i:], tok); rel >= 0 {
-			start := i + rel
-			end := start + len(tok)
-			leftOK := start == 0 || !isTriggerWordChar(text[start-1])
+		if i+len(triggerName) <= len(text) && strings.EqualFold(text[i:i+len(triggerName)], triggerName) {
+			end := i + len(triggerName)
+			leftOK := i == 0 || !isTriggerWordChar(text[i-1])
 			rightOK := end == len(text) || !isTriggerWordChar(text[end])
 			if leftOK && rightOK {
-				b.WriteString(text[i:start])
 				i = end
 				// Consume exactly one space left behind by the removed
 				// token; runs of spaces elsewhere in the text (pasted

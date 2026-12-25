@@ -15,6 +15,8 @@ func TestPlainTextMentionsBot(t *testing.T) {
 		{name: "token at end of text", text: "hey @fambot", username: "fambot", want: true},
 		{name: "no username configured", text: "@fambot ping", username: "", want: false},
 		{name: "absent", text: "what time is dinner?", username: "fambot", want: false},
+		{name: "embedded in email-like token does not match", text: "anna@fambot.example can you check this?", username: "fambot", want: false},
+		{name: "token preceded by multi-byte char matches", text: "İstanbul @fambot dinner?", username: "fambot", want: true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -132,6 +134,8 @@ func TestStripBotMentions(t *testing.T) {
 		{name: "internal indentation preserved", text: "@fambot paste:\n    indented code", username: "fambot", want: "paste:\n    indented code"},
 		{name: "space runs away from token preserved", text: "@fambot a  b", username: "fambot", want: "a  b"},
 		{name: "text without mention untouched", text: "look at this  table", username: "fambot", want: "look at this  table"},
+		{name: "email-like token kept verbatim", text: "anna@fambot.example can you check this?", username: "fambot", want: "anna@fambot.example can you check this?"},
+		{name: "token preceded by multi-byte char stripped", text: "İstanbul @fambot dinner?", username: "fambot", want: "İstanbul dinner?"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
