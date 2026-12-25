@@ -157,10 +157,18 @@ func mentionsBot(m *tgMessage, text, username string, botID int64) bool {
 	for _, e := range m.Entities {
 		switch e.Type {
 		case "mention":
-			if username == "" || e.Offset < 0 || e.Length <= 0 || e.Offset+e.Length > len(text) {
+			if username == "" {
 				continue
 			}
-			if strings.EqualFold(text[e.Offset:e.Offset+e.Length], "@"+username) {
+			// Telegram entity offsets are UTF-16 code units; convert to
+			// byte offsets so a multi-byte or non-BMP character before
+			// the mention does not shift the slice.
+			start := utf16ToByteOffset(text, e.Offset)
+			end := utf16ToByteOffset(text, e.Offset+e.Length)
+			if start < 0 || end < 0 || end <= start || end > len(text) {
+				continue
+			}
+			if strings.EqualFold(text[start:end], "@"+username) {
 				return true
 			}
 		case "text_mention":
@@ -170,6 +178,35 @@ func mentionsBot(m *tgMessage, text, username string, botID int64) bool {
 		}
 	}
 	return plainTextMentionsBot(text, username)
+}
+
+// utf16ToByteOffset converts a UTF-16 code-unit index (Telegram's entity
+// offset unit) to a byte index in the UTF-8 string s. Returns -1 when the
+// index is negative or past the end of s.
+func utf16ToByteOffset(s string, utf16Index int) int {
+	if utf16Index < 0 {
+		return -1
+	}
+	byteIndex, units := 0, 0
+	for _, r := range s {
+		if units >= utf16Index {
+			break
+		}
+		runeLen := utf8.RuneLen(r)
+		unitLen := 1
+		if r > 0xFFFF {
+			unitLen = 2 // surrogate pair
+		}
+		if units+unitLen > utf16Index {
+			return -1 // index lands inside a surrogate pair
+		}
+		units += unitLen
+		byteIndex += runeLen
+	}
+	if units < utf16Index {
+		return -1
+	}
+	return byteIndex
 }
 
 // plainTextMentionsBot reports whether text contains an @username token

@@ -77,6 +77,33 @@ func TestMentionsBotEntities(t *testing.T) {
 			username: "fambot",
 			want:     true,
 		},
+		{
+			name: "entity offsets are UTF-16 units after a non-BMP emoji",
+			msg: tgMessage{
+				Text:     "🎉 @fambot dinner?",
+				Entities: []tgEntity{{Type: "mention", Offset: 3, Length: 7}},
+			},
+			username: "fambot",
+			want:     true,
+		},
+		{
+			name: "entity offsets after a multi-byte BMP character",
+			msg: tgMessage{
+				Text:     "héllo @fambot dinner?",
+				Entities: []tgEntity{{Type: "mention", Offset: 6, Length: 7}},
+			},
+			username: "fambot",
+			want:     true,
+		},
+		{
+			name: "entity offset past end is ignored",
+			msg: tgMessage{
+				Text:     "no mention here",
+				Entities: []tgEntity{{Type: "mention", Offset: 99, Length: 7}},
+			},
+			username: "fambot",
+			want:     false,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

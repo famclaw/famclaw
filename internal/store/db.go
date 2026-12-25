@@ -712,6 +712,15 @@ func (d *DB) migrate() error {
 		}
 	}
 
+	// Index for the shared-group-context lookup (LastMessageInChannel):
+	// gateway + channel_key + role + created_at. Created after the
+	// gateway/channel_key column guards so legacy databases upgrade
+	// cleanly; passive group capture runs this query on every
+	// non-triggering group message.
+	if _, err := d.sql.ExecContext(context.Background(), `CREATE INDEX IF NOT EXISTS idx_messages_channel_lookup ON messages(gateway, channel_key, role, created_at)`); err != nil {
+		return fmt.Errorf("migrate create messages channel lookup index: %w", err)
+	}
+
 	// Terra F7: bind web sessions to the user's stable config NAME instead of a
 	// mutable config-array position. New deployments get the column from the
 	// CREATE TABLE above; existing deployments are upgraded here. The legacy
