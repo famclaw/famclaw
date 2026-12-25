@@ -409,17 +409,46 @@ func stripTriggerName(text, triggerName string) string {
 }
 
 // isReplyToBot reports whether the message is a reply to one of the bot's
-// own messages: WhatsApp delivers replies as extendedTextMessage with a
-// contextInfo whose participant is the quoted message's author. Comparing
-// that JID against the paired device's JID (user+server, device suffix
-// ignored) detects the reply. Without a paired device (test fakes) it is
-// false, so group messages stay passive rather than falsely triggering.
+// own messages: WhatsApp delivers replies with a contextInfo whose
+// participant is the quoted message's author, carried by whichever content
+// variant the reply uses (extendedTextMessage for text replies, but also
+// imageMessage, audioMessage, videoMessage, documentMessage,
+// stickerMessage, contactMessage, locationMessage when replying to media).
+// Comparing that JID against the paired device's JID (user+server, device
+// suffix ignored) detects the reply. Without a paired device (test fakes)
+// it is false, so group messages stay passive rather than falsely
+// triggering.
 func (b *Bot) isReplyToBot(m *waE2E.Message) bool {
-	ci := m.GetExtendedTextMessage().GetContextInfo()
-	if ci == nil || b.device == nil || b.device.ID.User == "" {
+	if b.device == nil || b.device.ID.User == "" {
+		return false
+	}
+	ci := contextInfoOf(m)
+	if ci == nil {
 		return false
 	}
 	return sameUserJID(ci.GetParticipant(), b.device.ID.String())
+}
+
+// contextInfoOf extracts the reply context from whichever content variant
+// of the message carries it, so replies to media messages are not
+// mistaken for passive messages. The generated protobuf getters are
+// nil-receiver safe, so unset variants simply contribute nothing.
+func contextInfoOf(m *waE2E.Message) *waE2E.ContextInfo {
+	for _, ci := range []*waE2E.ContextInfo{
+		m.GetExtendedTextMessage().GetContextInfo(),
+		m.GetImageMessage().GetContextInfo(),
+		m.GetAudioMessage().GetContextInfo(),
+		m.GetVideoMessage().GetContextInfo(),
+		m.GetDocumentMessage().GetContextInfo(),
+		m.GetStickerMessage().GetContextInfo(),
+		m.GetContactMessage().GetContextInfo(),
+		m.GetLocationMessage().GetContextInfo(),
+	} {
+		if ci != nil {
+			return ci
+		}
+	}
+	return nil
 }
 
 // sameUserJID compares two JID strings by user and server, ignoring the

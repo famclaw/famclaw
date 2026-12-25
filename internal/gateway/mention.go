@@ -32,7 +32,9 @@ func MentionsToken(text, token string) bool {
 // prompt carries the question text only (issue #560). Tokens embedded in
 // longer words ("famclawson", "anna@botname.example") are kept verbatim,
 // and runs of spaces elsewhere in the text (pasted code, aligned tables)
-// are preserved.
+// are preserved. When the text consists solely of the token (a
+// mention-only message), the original text is returned so the turn is
+// never dispatched with empty content.
 func StripToken(text, token string) string {
 	if token == "" {
 		return text
@@ -56,7 +58,11 @@ func StripToken(text, token string) string {
 		b.WriteByte(text[i])
 		i++
 	}
-	return strings.TrimSpace(b.String())
+	stripped := strings.TrimSpace(b.String())
+	if stripped == "" {
+		return text
+	}
+	return stripped
 }
 
 // isWordChar reports whether c continues a word, used as the boundary

@@ -198,8 +198,13 @@ func stripBotMentions(content, botID string) string {
 	for _, tok := range tokens {
 		pairs = append(pairs, tok+" ", "", tok, "")
 	}
-	stripped := strings.NewReplacer(pairs...).Replace(content)
-	return strings.TrimSpace(stripped)
+	stripped := strings.TrimSpace(strings.NewReplacer(pairs...).Replace(content))
+	if stripped == "" {
+		// Mention-only message: keep the original content so the turn is
+		// never dispatched with empty text.
+		return content
+	}
+	return stripped
 }
 
 // Start connects to Discord and listens for messages. Blocks until ctx is cancelled.

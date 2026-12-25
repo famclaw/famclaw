@@ -38,6 +38,9 @@ func TestStripBotMentionsDiscord(t *testing.T) {
 		{name: "internal indentation preserved", content: "<@123> paste:\n    indented code", botID: "123", want: "paste:\n    indented code"},
 		{name: "space runs away from token preserved", content: "<@123> a  b", botID: "123", want: "a  b"},
 		{name: "text without mention untouched", content: "look at this  table", botID: "123", want: "look at this  table"},
+		{name: "mention-only message keeps original content", content: "<@123>", botID: "123", want: "<@123>"},
+		{name: "legacy mention-only keeps original content", content: "<@!123>", botID: "123", want: "<@!123>"},
+		{name: "multiple mention-only tokens keep original content", content: "<@123> <@123>", botID: "123", want: "<@123> <@123>"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

@@ -1,6 +1,13 @@
 package whatsapp
 
-import "testing"
+import (
+	"testing"
+
+	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/store"
+	"go.mau.fi/whatsmeow/types"
+	"google.golang.org/protobuf/proto"
+)
 
 func TestMentionsByTriggerName(t *testing.T) {
 	tests := []struct {
@@ -77,6 +84,40 @@ func TestSameUserJID(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := sameUserJID(tc.a, tc.b); got != tc.want {
 				t.Errorf("sameUserJID(%q, %q) = %v", tc.a, tc.b, got)
+			}
+		})
+	}
+}
+
+func TestIsReplyToBot(t *testing.T) {
+	botJID := types.NewJID("15551234567", "s.whatsapp.net")
+	botWithDevice := &Bot{device: &store.Device{ID: &botJID}}
+	botNoDevice := &Bot{}
+	quoted := &waE2E.ContextInfo{Participant: proto.String("15551234567@s.whatsapp.net")}
+	quotedOther := &waE2E.ContextInfo{Participant: proto.String("15559999999@s.whatsapp.net")}
+
+	tests := []struct {
+		name string
+		bot  *Bot
+		msg  *waE2E.Message
+		want bool
+	}{
+		{name: "text reply", bot: botWithDevice, msg: &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String("hi"), ContextInfo: quoted}}, want: true},
+		{name: "image reply", bot: botWithDevice, msg: &waE2E.Message{ImageMessage: &waE2E.ImageMessage{Caption: proto.String("look"), ContextInfo: quoted}}, want: true},
+		{name: "audio reply", bot: botWithDevice, msg: &waE2E.Message{AudioMessage: &waE2E.AudioMessage{ContextInfo: quoted}}, want: true},
+		{name: "video reply", bot: botWithDevice, msg: &waE2E.Message{VideoMessage: &waE2E.VideoMessage{ContextInfo: quoted}}, want: true},
+		{name: "document reply", bot: botWithDevice, msg: &waE2E.Message{DocumentMessage: &waE2E.DocumentMessage{ContextInfo: quoted}}, want: true},
+		{name: "sticker reply", bot: botWithDevice, msg: &waE2E.Message{StickerMessage: &waE2E.StickerMessage{ContextInfo: quoted}}, want: true},
+		{name: "contact reply", bot: botWithDevice, msg: &waE2E.Message{ContactMessage: &waE2E.ContactMessage{ContextInfo: quoted}}, want: true},
+		{name: "location reply", bot: botWithDevice, msg: &waE2E.Message{LocationMessage: &waE2E.LocationMessage{ContextInfo: quoted}}, want: true},
+		{name: "reply from another user does not count", bot: botWithDevice, msg: &waE2E.Message{ImageMessage: &waE2E.ImageMessage{ContextInfo: quotedOther}}, want: false},
+		{name: "plain message is not a reply", bot: botWithDevice, msg: &waE2E.Message{Conversation: proto.String("hello")}, want: false},
+		{name: "no paired device stays passive", bot: botNoDevice, msg: &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{ContextInfo: quoted}}, want: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.bot.isReplyToBot(tc.msg); got != tc.want {
+				t.Errorf("isReplyToBot() = %v, want %v", got, tc.want)
 			}
 		})
 	}

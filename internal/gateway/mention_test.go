@@ -47,6 +47,9 @@ func TestStripToken(t *testing.T) {
 		{name: "email-like token kept verbatim", text: "anna@fambot.example can you check this?", token: "@fambot", want: "anna@fambot.example can you check this?"},
 		{name: "embedded word kept verbatim", text: "I told famclawson about it", token: "famclaw", want: "I told famclawson about it"},
 		{name: "token preceded by multi-byte char stripped", text: "İstanbul @fambot dinner?", token: "@fambot", want: "İstanbul dinner?"},
+		{name: "mention-only message keeps original text", text: "@fambot", token: "@fambot", want: "@fambot"},
+		{name: "mention-only with padding keeps original text", text: "  @fambot  ", token: "@fambot", want: "  @fambot  "},
+		{name: "trigger-only message keeps original text", text: "famclaw", token: "famclaw", want: "famclaw"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
