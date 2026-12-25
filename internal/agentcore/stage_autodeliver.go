@@ -19,18 +19,22 @@ import (
 const deliveredFilesMetaKey = "filesend_delivered_paths"
 
 // autoDeliverPlanMetaKey is the turn-metadata key caching the computed
-// delivery plan (see deliveryPlan). Both auto-delivery stages read the one
-// cached plan, so each candidate path is Resolve-d and OPA tool_policy-gated
-// exactly once per turn state instead of once per stage.
+// delivery plan and strippable set (see deliveryPlan). Both auto-delivery
+// stages read the one cached computation, so each candidate path is Resolve-d
+// and OPA tool_policy-gated exactly once per turn state instead of once per
+// stage.
 const autoDeliverPlanMetaKey = "auto_deliver_plan"
 
-// autoDeliverPlanCache is the cached delivery plan plus the number of tool
-// results it was computed from. A pipeline re-run appends tool results to the
-// same Turn before re-running the stages, so the count guards against serving
-// a stale plan.
+// autoDeliverPlanCache is the cached delivery plan (capped — what gets sent)
+// and strippable set (uncapped — every gate-passing candidate, so a link
+// beyond the delivery cap is stripped to alt text instead of leaking a raw
+// local path), plus the number of tool results they were computed from. A
+// pipeline re-run appends tool results to the same Turn before re-running the
+// stages, so the count guards against serving a stale computation.
 type autoDeliverPlanCache struct {
-	plan      []string
-	toolCalls int
+	plan       []string
+	strippable []string
+	toolCalls  int
 }
 
 // maxAutoDeliveriesPerTurn caps how many distinct files one turn can push
@@ -39,9 +43,11 @@ type autoDeliverPlanCache struct {
 // each can carry several calls — and auto-delivery is enabled by default, so
 // the cap is a runaway safety valve against flooding a family chat. It limits
 // only the automatic backstop: an explicit send_file call the model issues is
-// never capped. The strip stage shares the capped plan, so image links beyond
-// the cap are left intact rather than promising attachments that will not
-// arrive; a cap hit is logged for operators.
+// never capped. The cap limits DELIVERY only: every gate-passing candidate
+// still joins the uncapped strippable set, so an image link beyond the cap is
+// stripped to alt text instead of shipping a raw local path the gateway
+// cannot render (issue #554 review: "Raw Path Leak"); a cap hit is logged for
+// operators.
 const maxAutoDeliveriesPerTurn = 10
 
 // reLocalImageLink matches a markdown image link whose target is an absolute
@@ -130,10 +136,11 @@ func markDelivered(turn *Turn, absPath string) map[string]struct{} {
 	return next
 }
 
-// deliveryPlan returns the ordered, de-duplicated list of absolute paths the
-// auto-delivery stage will send this turn. A path qualifies only when ALL of
-// its delivery gates pass, so the list is the single source of truth shared
-// by both auto-delivery stages:
+// deliveryPlan returns the ordered, de-duplicated absolute paths for this
+// turn: the capped delivery plan (what NewStageAutoDeliverFiles sends) and
+// the uncapped strippable set (what NewStageStripLocalImageLinks removes
+// local image links for). A candidate joins the computation once ALL of its
+// delivery gates pass:
 //
 //   - it is reported as the entire JSON output of a successful, attempted
 //     tool result (extractPathCandidates),
@@ -145,42 +152,41 @@ func markDelivered(turn *Turn, absPath string) map[string]struct{} {
 //     call passes (deps.policyAllowsSendFile, with the path as the call
 //     argument).
 //
-// At most maxAutoDeliveriesPerTurn files qualify per turn; candidates beyond
-// the cap are skipped (logged) and left to an explicit send_file if the user
-// wants them. Bounded reconsideration retries only fire on turns with zero
-// successful tool results (an empty plan), so the per-run cap is also the
-// per-turn cap in practice.
+// The per-turn cap (maxAutoDeliveriesPerTurn) limits the DELIVERY plan only:
+// gate-passing candidates beyond the cap stay in the strippable set, so
+// their image links are stripped to alt text instead of shipping raw local
+// paths (issue #554 review: "Raw Path Leak"), and a cap hit is logged.
+// Bounded reconsideration retries only fire on turns with zero successful
+// tool results (an empty plan), so the per-run cap is also the per-turn cap
+// in practice.
 //
-// The strip stage uses the plan to decide which local image links to remove
-// (only links whose target is in the plan — or already delivered — are
-// stripped); the delivery stage delivers exactly the plan. The plan is
-// computed once per Turn state and cached on the Turn, keyed on the tool
-// result count so a re-run that appended tool results recomputes it: each
-// candidate path is Resolve-d and OPA tool_policy-gated exactly once per
-// turn instead of once per stage. Gate-outcome flags (blocked, redacted)
-// are applied by the delivery stage, not here — stripping runs before the
-// gate and cannot know its outcome. Both derive their
-// decisions from this one function over the same Turn state, so they agree
-// except when the filesystem changes between the two stages (strip runs
-// before the output gate, delivery after it). Stripping cannot be conditioned
-// on the send outcome: the send is after the gate and the gate is the final
+// The computation runs once per Turn state and is cached on the Turn, keyed
+// on the tool-result count so a re-run that appended tool results recomputes
+// it: each candidate path is Resolve-d and OPA tool_policy-gated exactly
+// once per turn instead of once per stage. Gate-outcome flags (blocked,
+// redacted) are applied by the delivery stage, not here — stripping runs
+// before the gate and cannot know its outcome. Both stages derive their
+// decisions from this one computation over the same Turn state, so they agree
+// except when the filesystem changes between them (strip runs before the
+// output gate, delivery after it). Stripping cannot be conditioned on the
+// send outcome: the send is after the gate and the gate is the final
 // authority on the text that ships, so a stripped link cannot be restored
 // post-gate without sending content the gate never evaluated. A transient
 // send failure therefore leaves the alt text without its attachment (logged)
 // — still better than leaking a raw local path the gateway cannot render.
-// Fail-closed: a nil resolver, nil evaluator, or missing user yields an empty
-// plan.
-func deliveryPlan(ctx context.Context, turn *Turn, deps AutoDeliverDeps) []string {
+// Fail-closed: a nil resolver, nil evaluator, or missing user yields empty
+// results.
+func deliveryPlan(ctx context.Context, turn *Turn, deps AutoDeliverDeps) ([]string, []string) {
 	if deps.Resolve == nil || deps.PolicyEval == nil || turn.User == nil {
-		return nil
+		return nil, nil
 	}
 	if v, ok := turn.GetMeta(autoDeliverPlanMetaKey); ok {
 		if c, ok := v.(autoDeliverPlanCache); ok && c.toolCalls == len(turn.ToolCalls) {
-			return c.plan
+			return c.plan, c.strippable
 		}
 	}
 	delivered := deliveredSet(turn)
-	var plan []string
+	var plan, strippable []string
 	seen := make(map[string]struct{})
 	beyondCap := 0
 	for _, tr := range turn.ToolCalls {
@@ -188,10 +194,6 @@ func deliveryPlan(ctx context.Context, turn *Turn, deps AutoDeliverDeps) []strin
 			continue
 		}
 		for _, p := range extractPathCandidates(tr.Output) {
-			if len(plan) >= maxAutoDeliveriesPerTurn {
-				beyondCap++
-				continue
-			}
 			absPath, ok := deps.Resolve(p)
 			if !ok {
 				continue
@@ -206,14 +208,19 @@ func deliveryPlan(ctx context.Context, turn *Turn, deps AutoDeliverDeps) []strin
 				continue
 			}
 			seen[absPath] = struct{}{}
-			plan = append(plan, absPath)
+			strippable = append(strippable, absPath)
+			if len(plan) < maxAutoDeliveriesPerTurn {
+				plan = append(plan, absPath)
+			} else {
+				beyondCap++
+			}
 		}
 	}
 	if beyondCap > 0 {
-		log.Printf("[agentcore] auto-deliver: per-turn cap of %d reached; %d further path candidate(s) were not delivered (an explicit send_file call still delivers them)", maxAutoDeliveriesPerTurn, beyondCap)
+		log.Printf("[agentcore] auto-deliver: per-turn cap of %d reached; %d further gate-passing candidate(s) were not sent (their image links are still stripped so no raw local path ships; an explicit send_file call still delivers them)", maxAutoDeliveriesPerTurn, beyondCap)
 	}
-	turn.SetMeta(autoDeliverPlanMetaKey, autoDeliverPlanCache{plan: plan, toolCalls: len(turn.ToolCalls)})
-	return plan
+	turn.SetMeta(autoDeliverPlanMetaKey, autoDeliverPlanCache{plan: plan, strippable: strippable, toolCalls: len(turn.ToolCalls)})
+	return plan, strippable
 }
 
 // policyAllowsSendFile applies the same OPA tool_policy gate an explicit
@@ -243,9 +250,10 @@ func (d AutoDeliverDeps) policyAllowsSendFile(ctx context.Context, turn *Turn, a
 // links whose target is a file the turn will actually deliver with the
 // link's alt text (issue #552). It runs BEFORE the output policy gate, so
 // the text the gate evaluates is exactly the text that reaches the gateway.
-// A link is stripped only when its target is in the delivery plan (or was
-// already delivered); links to files that will not be sent are left intact
-// rather than silently dropping an attachment that never arrives. The plan
+// A link is stripped only when its target is in the turn's strippable set
+// (every gate-passing candidate — delivered, beyond the per-turn cap, or
+// already delivered); links to files that failed a gate are left intact. The
+// plan
 // is computed before the gate, so the gate outcome cannot be known here: a
 // turn the gate later BLOCKS ships the safe fallback instead (the stripped
 // text never reaches the user), and a turn the gate redacts delivers no
@@ -265,8 +273,8 @@ func NewStageStripLocalImageLinks(deps AutoDeliverDeps) Stage {
 // allowed WITH redactions delivers nothing either — redaction only ever saw
 // the reply text, so file bytes the gate never inspected are not
 // auto-attached (an explicit send_file remains a deliberate model choice).
-// It delivers exactly
-// deliveryPlan — each path already passed confinement, existence, the size
+// It delivers exactly the capped delivery plan from deliveryPlan — each path
+// already passed confinement, existence, the size
 // cap, the OPA tool_policy gate with its path argument, per-turn
 // de-duplication, and the per-turn delivery cap (maxAutoDeliveriesPerTurn) —
 // so an explicit send_file is never sent twice and pipeline retries cannot
@@ -287,7 +295,8 @@ func NewStageAutoDeliverFiles(deps AutoDeliverDeps) Stage {
 			log.Printf("[agentcore] auto-deliver skipped: no tool_policy evaluator wired")
 			return nil
 		}
-		for _, absPath := range deliveryPlan(ctx, turn, deps) {
+		plan, _ := deliveryPlan(ctx, turn, deps)
+		for _, absPath := range plan {
 			if _, done := deliveredSet(turn)[absPath]; done {
 				continue // a cached plan can postdate an explicit send_file or an earlier re-run
 			}
@@ -303,19 +312,25 @@ func NewStageAutoDeliverFiles(deps AutoDeliverDeps) Stage {
 }
 
 // stripLocalImageLinks replaces markdown image links whose target is a file
-// the turn will deliver (or already delivered) with the link's alt text, so
-// gateways never render a raw local filesystem path. Links whose target is
-// not in the delivery plan are left intact. The condition is the plan, not
-// the send outcome: the send happens after the output gate and cannot be
-// undone there, so a transient send failure leaves the alt text without its
-// attachment (logged) — which is still preferable to leaking the raw local
-// path the gateway cannot render.
+// the turn vetted for delivery (or already delivered) with the link's alt
+// text, so gateways never render a raw local filesystem path. The strippable
+// set is the UNCAPPED one from deliveryPlan — every candidate that passed
+// containment, existence, the size cap, and the OPA tool_policy gate, whether
+// or not the per-turn delivery cap lets it be sent — plus anything already
+// delivered, so a link beyond the cap becomes alt text instead of leaking a
+// raw local path (issue #554 review: "Raw Path Leak"). Links whose target
+// failed a gate (denied, missing, outside the roots) are left intact. The
+// condition is the gate-passing set, not the send outcome: the send happens
+// after the output gate and cannot be undone there, so a transient send
+// failure leaves the alt text without its attachment (logged) — which is
+// still preferable to leaking the raw local path the gateway cannot render.
 func stripLocalImageLinks(ctx context.Context, turn *Turn, deps AutoDeliverDeps) {
 	if turn.Output == "" || deps.Resolve == nil || !strings.Contains(turn.Output, "](") {
 		return
 	}
-	strippable := make(map[string]struct{})
-	for _, absPath := range deliveryPlan(ctx, turn, deps) {
+	_, gatePassed := deliveryPlan(ctx, turn, deps)
+	strippable := make(map[string]struct{}, len(gatePassed))
+	for _, absPath := range gatePassed {
 		strippable[absPath] = struct{}{}
 	}
 	for absPath := range deliveredSet(turn) {

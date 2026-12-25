@@ -469,10 +469,11 @@ func TestAutoDeliverPolicyGateReceivesPathArg(t *testing.T) {
 }
 
 // TestAutoDeliverPerTurnCap pins the per-turn runaway safety valve (issue
-// #552 review): when more distinct files qualify than the cap allows, only
-// the first maxAutoDeliveriesPerTurn are auto-delivered, and the strip stage
-// — which shares the same capped plan — leaves the links beyond the cap
-// intact, so no stripped link promises an attachment that will not arrive.
+// #552 review) and the Raw Path Leak fix (issue #554 review): when more
+// distinct gate-passing files qualify than the cap allows, only the first
+// maxAutoDeliveriesPerTurn are auto-delivered, but EVERY candidate joins the
+// uncapped strippable set — the links beyond the cap become alt text instead
+// of shipping raw local paths the gateway cannot render.
 func TestAutoDeliverPerTurnCap(t *testing.T) {
 	outbox := t.TempDir()
 	f := newFakeAutoDeliver()
@@ -514,11 +515,8 @@ func TestAutoDeliverPerTurnCap(t *testing.T) {
 		}
 	}
 	want := "Images: "
-	for i := 0; i < maxAutoDeliveriesPerTurn; i++ {
+	for i := 0; i < total; i++ {
 		want += fmt.Sprintf("c%d ", i)
-	}
-	for i := maxAutoDeliveriesPerTurn; i < total; i++ {
-		want += fmt.Sprintf("![c%d](%s) ", i, paths[i])
 	}
 	if turn.Output != want {
 		t.Errorf("turn.Output = %q, want %q", turn.Output, want)
