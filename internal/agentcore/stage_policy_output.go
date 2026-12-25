@@ -10,6 +10,22 @@ import (
 
 const outputGateBlockedMessage = "I'm unable to send this response right now. Please try again."
 
+// OutputBlockedMetaKey is the turn-metadata key set when the output gate
+// replaces the draft with the safe fallback message. Readers (auto-delivery,
+// token drain in internal/agent) must treat a blocked turn as "nothing
+// ships". Exported so the writer and every reader share one constant
+// instead of duplicated string literals.
+const OutputBlockedMetaKey = "output_blocked"
+
+// OutputRedactedMetaKey is the turn-metadata key set when the output gate
+// allowed the turn but replaced policy-flagged strings with "[redacted]".
+// Auto-delivery reads it and ships nothing: redaction only ever saw the
+// reply text, so file bytes the gate never inspected must not be
+// auto-attached on a redacted turn (an explicit send_file remains a model
+// choice). Scoped per attempt like OutputBlockedMetaKey — a clean allow on
+// a retry clears a stale flag.
+const OutputRedactedMetaKey = "output_redacted"
+
 // NewStagePolicyOutput returns a stage that evaluates LLM output against the
 // OPA output policy. Fail-closed: on evaluation error or denial the turn
 // output is replaced with a user-friendly safe message and the underlying
@@ -43,9 +59,13 @@ func NewStagePolicyOutput(eval *policy.Evaluator) Stage {
 			// user — keep it in logs and emit a friendly fallback.
 			log.Printf("[stage_policy_output] output blocked: %s", dec.Reason)
 			turn.Output = outputGateBlockedMessage
-			turn.SetMeta("output_blocked", true)
+			turn.SetMeta(OutputBlockedMetaKey, true)
 			return nil
 		}
+		// Bounded retries / reconsideration reuse this Turn: clear any block
+		// flag from an earlier attempt so a retry that now passes the gate is
+		// not still treated as blocked by auto-delivery and the token drain.
+		turn.DeleteMeta(OutputBlockedMetaKey)
 		if len(dec.Redact) > 0 {
 			out := turn.Output
 			for _, s := range dec.Redact {
@@ -55,6 +75,9 @@ func NewStagePolicyOutput(eval *policy.Evaluator) Stage {
 				out = strings.ReplaceAll(out, s, "[redacted]")
 			}
 			turn.Output = out
+			turn.SetMeta(OutputRedactedMetaKey, true)
+		} else {
+			turn.DeleteMeta(OutputRedactedMetaKey)
 		}
 		return nil
 	}

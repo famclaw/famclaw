@@ -4,6 +4,8 @@
 package agentcore
 
 import (
+	"sync"
+
 	"github.com/famclaw/famclaw/internal/classifier"
 	"github.com/famclaw/famclaw/internal/config"
 	"github.com/famclaw/famclaw/internal/policy"
@@ -31,8 +33,13 @@ type Turn struct {
 	LLMProfile string // which LLM profile to use
 	Streamed   bool   // whether the response was streamed
 
-	// Metadata lets stages pass arbitrary data forward.
+	// Metadata lets stages pass arbitrary data forward. Access goes through
+	// SetMeta/GetMeta/DeleteMeta, which serialize on metaMu so concurrent
+	// stage goroutines (e.g. parallel tool calls recording deliveries) can
+	// never race on the map itself.
 	Metadata map[string]any
+
+	metaMu sync.Mutex
 }
 
 // Message is a conversation message (mirrors llm.Message to avoid circular import).
@@ -61,15 +68,21 @@ type ToolCallFunction struct {
 }
 
 // SetMeta stores a value in the turn's metadata map (initializes if nil).
+// Safe for concurrent use.
 func (t *Turn) SetMeta(key string, value any) {
+	t.metaMu.Lock()
+	defer t.metaMu.Unlock()
 	if t.Metadata == nil {
 		t.Metadata = make(map[string]any)
 	}
 	t.Metadata[key] = value
 }
 
-// GetMeta retrieves a value from the turn's metadata map.
+// GetMeta retrieves a value from the turn's metadata map. Safe for
+// concurrent use.
 func (t *Turn) GetMeta(key string) (any, bool) {
+	t.metaMu.Lock()
+	defer t.metaMu.Unlock()
 	if t.Metadata == nil {
 		return nil, false
 	}
@@ -81,7 +94,9 @@ func (t *Turn) GetMeta(key string) (any, bool) {
 // the key is absent (delete on a nil map is safe). Stages use it to clear
 // handoff state — the tool-loop keys pending_tool_calls and llm_messages — so
 // a Turn reused by a retry does not re-execute a batch from an earlier
-// attempt.
+// attempt. Safe for concurrent use.
 func (t *Turn) DeleteMeta(key string) {
+	t.metaMu.Lock()
+	defer t.metaMu.Unlock()
 	delete(t.Metadata, key)
 }

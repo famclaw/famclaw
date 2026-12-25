@@ -94,34 +94,62 @@ var ErrNoFileSenderForGateway = errors.New("file delivery is not available on th
 // confinement rejects is retried against each configured root. They are
 // consulted only here — file_read/file_write/file_stat/file_list stay
 // sandbox-confined. Empty or unset preserves sandbox-only behavior.
-func Handle(ctx context.Context, db DB, fileSenders map[string]gateway.FileSender, actor, auditGateway, deliveryGateway string, dest gateway.OutboundDestination, sandboxRoot string, extraReadDirs []string, path, caption string) (string, error) {
+// Handle returns the confirmation string for the LLM transcript and the
+// resolved absolute path of the delivered file ("" on error), so callers can
+// record the delivery without resolving the path a second time.
+func Handle(ctx context.Context, db DB, fileSenders map[string]gateway.FileSender, actor, auditGateway, deliveryGateway string, dest gateway.OutboundDestination, sandboxRoot string, extraReadDirs []string, path, caption string) (string, string, error) {
 	if strings.TrimSpace(path) == "" {
-		return "", errors.New("send_file requires a 'path' argument")
+		return "", "", errors.New("send_file requires a 'path' argument")
 	}
 	if n := utf8.RuneCountInString(caption); n > MaxCaptionChars {
-		return "", fmt.Errorf("send_file: caption is %d characters, above the %d character limit — shorten it and retry", n, MaxCaptionChars)
+		return "", "", fmt.Errorf("send_file: caption is %d characters, above the %d character limit — shorten it and retry", n, MaxCaptionChars)
 	}
+	absPath, err := ResolvePath(sandboxRoot, extraReadDirs, path)
+	if err != nil {
+		return "", "", fmt.Errorf("resolving send_file path: %w", err)
+	}
+	out, err := DeliverResolved(ctx, db, fileSenders, actor, auditGateway, deliveryGateway, dest, absPath, path, caption)
+	if err != nil {
+		return "", "", err
+	}
+	return out, absPath, nil
+}
+
+// ResolvePath confines path to the conversation sandbox and, failing that,
+// retries an absolute path against each configured extra read-only root
+// (filesend.extra_read_dirs). It is the shared containment entry point for
+// send_file and for auto-delivery of tool-produced files: relative paths are
+// sandbox-joined only (a relative path never addresses an extra root), and
+// symlink escapes are rejected by ConfinePath.
+func ResolvePath(sandboxRoot string, extraReadDirs []string, path string) (string, error) {
 	absPath, err := ConfinePath(sandboxRoot, path)
 	if err != nil {
 		// Fail-closed fallback: only an absolute path may be retried against
-		// the configured extra read-only roots; relative paths stay
-		// sandbox-joined (a relative path never addresses an extra root).
+		// the configured extra read-only roots.
 		if len(extraReadDirs) > 0 && filepath.IsAbs(path) {
 			if altPath, altErr := confineExtraReadDir(extraReadDirs, path); altErr == nil {
-				absPath = altPath
-				err = nil
+				return altPath, nil
 			}
 		}
-		if err != nil {
-			return "", fmt.Errorf("resolving send_file path: %w", err)
-		}
+		return "", err
 	}
+	return absPath, nil
+}
+
+// DeliverResolved validates absPath (regular file, size cap), delivers it
+// through the FileSender registered for deliveryGateway, records the audit
+// entry, and returns a confirmation string for the LLM transcript.
+// auditPath is the path recorded in the audit log (the caller-supplied
+// original, which may differ from the resolved absolute path). It is the
+// shared delivery core for send_file and for auto-delivery of
+// tool-produced files, so both enforce identical checks.
+func DeliverResolved(ctx context.Context, db DB, fileSenders map[string]gateway.FileSender, actor, auditGateway, deliveryGateway string, dest gateway.OutboundDestination, absPath, auditPath, caption string) (string, error) {
 	fi, err := os.Stat(absPath)
 	if err != nil {
 		return "", fmt.Errorf("stating file: %w", err)
 	}
 	if !fi.Mode().IsRegular() {
-		return "", fmt.Errorf("send_file: %q is not a regular file", path)
+		return "", fmt.Errorf("send_file: %q is not a regular file", auditPath)
 	}
 	if fi.Size() > MaxFileBytes {
 		return "", fmt.Errorf("send_file: %q is %d bytes, above the %d byte delivery limit", filepath.Base(absPath), fi.Size(), MaxFileBytes)
@@ -156,7 +184,7 @@ func Handle(ctx context.Context, db DB, fileSenders map[string]gateway.FileSende
 	// hold sensitive data, and the transcript already records the tool call.
 	if db != nil {
 		auditArgs := map[string]any{
-			"path":    path,
+			"path":    auditPath,
 			"name":    name,
 			"bytes":   len(data),
 			"caption": caption,
@@ -210,10 +238,16 @@ func ConfinePath(sandboxRoot, path string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("computing relative path: %w", err)
 	}
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+	if escapesRoot(rel) {
 		return "", fmt.Errorf("path %q escapes sandbox root %q", path, root)
 	}
 	return absPath, nil
+}
+
+// escapesRoot reports whether a filepath.Rel result points outside the root
+// ("..", "../..." or an absolute rel path).
+func escapesRoot(rel string) bool {
+	return rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel)
 }
 
 // confineExtraReadDir resolves an absolute path against each configured

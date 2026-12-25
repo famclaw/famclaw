@@ -574,6 +574,16 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 		return a.activateDeferredByName(turn, deferredTools, name)
 	}
 
+	// Auto-delivery of tool-produced files the model forgot to send
+	// (issue #552): the stage after the output policy gate delivers
+	// verified files from the sandbox / filesend.extra_read_dirs unless
+	// this turn's builtin__send_file already delivered them. Gated by the
+	// same OPA tool_policy role gate as send_file, and disabled entirely
+	// when filesend.auto_deliver is false.
+	if a.cfg.FileSend.AutoDeliveryEnabled() {
+		deps.AutoDeliver = a.autoDeliverDeps(turn)
+	}
+
 	// Wire runtime scanning if configured
 	if a.cfg.SecCheck.Enabled && a.cfg.SecCheck.RuntimeScan {
 		deps.Quarantine = a.quarantine
@@ -885,7 +895,7 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 	// - If the output gate allowed unchanged, emit the individual tokens.
 	if onToken != nil {
 		raw := strings.Join(bufferedTokens, "")
-		if blocked, ok := turn.GetMeta("output_blocked"); ok && blocked.(bool) {
+		if blocked, ok := turn.GetMeta(agentcore.OutputBlockedMetaKey); ok && blocked.(bool) {
 			// Hard-blocked: safe message already in turn.Output, no emit.
 		} else if turn.Output != raw {
 			// The delivered text is not what streamed: emit the final
@@ -1066,20 +1076,17 @@ func (a *Agent) makeBuiltinHandlerFor(turn *agentcore.Turn, deferred []agentcore
 		case "builtin__send_file":
 			path, _ := args["path"].(string)
 			caption, _ := args["caption"].(string)
-			a.senderRegistryMu.RLock()
-			fileSenders := make(map[string]gateway.FileSender, len(a.fileSenderRegistry))
-			for k, v := range a.fileSenderRegistry {
-				fileSenders[k] = v
-			}
-			a.senderRegistryMu.RUnlock()
-			var auditDB filesend.DB
-			if a.db != nil {
-				auditDB = a.db
-			}
-			return filesend.Handle(ctx, auditDB, fileSenders, a.user.Name, a.gatewayForSave(), a.msgContext.Gateway, gateway.OutboundDestination{
+			fileSenders, auditDB := a.fileSendDeps()
+			out, absPath, err := filesend.Handle(ctx, auditDB, fileSenders, a.user.Name, a.gatewayForSave(), a.msgContext.Gateway, gateway.OutboundDestination{
 				ExternalID: a.msgContext.ExternalID,
 				GroupID:    a.msgContext.GroupID,
 			}, a.effectiveSandboxRoot, a.cfg.FileSend.ExtraReadDirs, path, caption)
+			if err == nil && absPath != "" {
+				// Record the delivery on the turn so the auto-delivery stage
+				// never sends the same file twice this turn (issue #552).
+				agentcore.MarkFileDelivered(turn, absPath)
+			}
+			return out, err
 		case "builtin__mcp_list":
 			deps := admin.Deps{DB: a.db, Cfg: a.cfg, Actor: a.user.Name, Gateway: a.auditGateway, MCP: a.pool, ConfigPath: a.configPath, Scanner: a.scanner}
 			return admin.HandleMCPList(ctx, deps, args)
@@ -1120,6 +1127,66 @@ func (a *Agent) confinePath(path string) (string, error) {
 	// Delegates to the shared containment rule (also used by send_file) so
 	// every conversation-file tool enforces identical escape checks.
 	return filesend.ConfinePath(a.effectiveSandboxRoot, path)
+}
+
+// fileSendDeps returns a snapshot of the FileSender registry and the audit
+// DB handle for file delivery. Both file-delivery paths — the explicit
+// builtin__send_file case and the auto-deliver Deliver closure — go through
+// this single helper, so registry-snapshot semantics and audit DB wiring can
+// never drift between them (issue #554 review: "Duplicated Delivery Setup").
+func (a *Agent) fileSendDeps() (map[string]gateway.FileSender, filesend.DB) {
+	a.senderRegistryMu.RLock()
+	fileSenders := make(map[string]gateway.FileSender, len(a.fileSenderRegistry))
+	for k, v := range a.fileSenderRegistry {
+		fileSenders[k] = v
+	}
+	a.senderRegistryMu.RUnlock()
+	var auditDB filesend.DB
+	if a.db != nil {
+		auditDB = a.db
+	}
+	return fileSenders, auditDB
+}
+
+// autoDeliverDeps builds the agentcore auto-delivery closures (issue #552)
+// bound to this turn: delivery goes through the same filesend containment,
+// size, and audit path as an explicit builtin__send_file call, so an
+// auto-delivered file is indistinguishable from a model-sent one except in
+// the log.
+func (a *Agent) autoDeliverDeps(turn *agentcore.Turn) *agentcore.AutoDeliverDeps {
+	dest := gateway.OutboundDestination{
+		ExternalID: a.msgContext.ExternalID,
+		GroupID:    a.msgContext.GroupID,
+	}
+	deps := &agentcore.AutoDeliverDeps{
+		Resolve: func(path string) (string, bool) {
+			absPath, err := filesend.ResolvePath(a.effectiveSandboxRoot, a.cfg.FileSend.ExtraReadDirs, path)
+			if err != nil {
+				return "", false
+			}
+			fi, err := os.Stat(absPath)
+			if err != nil || !fi.Mode().IsRegular() || fi.Size() > filesend.MaxFileBytes {
+				return "", false
+			}
+			return absPath, true
+		},
+		Deliver: func(ctx context.Context, absPath string) error {
+			fileSenders, auditDB := a.fileSendDeps()
+			if _, err := filesend.DeliverResolved(ctx, auditDB, fileSenders, a.user.Name, a.gatewayForSave(), a.msgContext.Gateway, dest, absPath, absPath, ""); err != nil {
+				return err
+			}
+			agentcore.MarkFileDelivered(turn, absPath)
+			return nil
+		},
+	}
+	// Only assign a non-nil evaluator: storing a typed-nil *policy.Evaluator
+	// in the interface would defeat the stage's `PolicyEval == nil`
+	// fail-closed guard and panic on EvaluateToolCall. With a nil agent
+	// evaluator the interface stays nil and the stage skips delivery.
+	if a.evaluator != nil {
+		deps.PolicyEval = a.evaluator
+	}
+	return deps
 }
 
 // Subagent timeout defaults / caps (in seconds).

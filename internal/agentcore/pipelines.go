@@ -52,6 +52,12 @@ type FamilyPipelineDeps struct {
 	// deferred tool (progressive disclosure, issue #540) can implicitly
 	// activate it on the live turn instead of being denied.
 	ActivateDeferred func(name string) (string, bool)
+
+	// AutoDeliver enables auto-delivery of tool-produced files the model
+	// forgot to send (issue #552). When non-nil, a stage after the tool
+	// loop delivers verified files from the sandbox / extra_read_dirs and
+	// strips unrenderable local markdown image links from the final text.
+	AutoDeliver *AutoDeliverDeps
 }
 
 // FamilyPipeline assembles the full family chat pipeline:
@@ -100,8 +106,24 @@ func FamilyPipeline(deps FamilyPipelineDeps) Pipeline {
 		}))
 	}
 
+	// Strip unrenderable local markdown image links BEFORE the output gate
+	// (issue #552), so the text the gate evaluates is exactly the text that
+	// reaches the gateway.
+	if deps.AutoDeliver != nil {
+		stages = stages.Append(NewStageStripLocalImageLinks(*deps.AutoDeliver))
+	}
+
 	// Output policy
 	stages = stages.Append(NewStagePolicyOutput(deps.Evaluator))
+
+	// Auto-deliver tool-produced files the model forgot to send (issue
+	// #552). Placed AFTER the output gate so a blocked/rewritten turn never
+	// pushes a file to the gateway, and after the tool loop so an explicit
+	// send_file earlier in the same turn is already recorded on the turn
+	// and is not duplicated.
+	if deps.AutoDeliver != nil {
+		stages = stages.Append(NewStageAutoDeliverFiles(*deps.AutoDeliver))
+	}
 
 	// Async security scan — fires goroutines, returns immediately, never blocks the turn
 	if deps.RuntimeScan && deps.Scanner != nil {
