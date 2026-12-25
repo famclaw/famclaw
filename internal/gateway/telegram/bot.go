@@ -54,6 +54,15 @@ type Bot struct {
 	// "global" writes into sandboxRoot directly, "" and "conversation"
 	// write into the per-conversation partition (see internal/sandboxpath).
 	sandboxScope string
+	// botID/botUsername identify the bot itself (from getMe at startup) so
+	// group messages can be checked for @mentions / replies to the bot
+	// (issue #560). Empty username means mention detection is unavailable
+	// and group messages stay passive. lastGetMeRetry throttles the lazy
+	// re-resolution retry so a transient startup failure does not silence
+	// groups for the whole process lifetime.
+	botID          int64
+	botUsername    string
+	lastGetMeRetry time.Time
 }
 
 // defaultEndpoint is the public Telegram Bot API host.
@@ -85,8 +94,164 @@ func NewWithSandbox(token string, sandboxRoot string, sandboxScope string) *Bot 
 
 func (b *Bot) Name() string { return "telegram" }
 
+// resolveIdentity fetches the bot's own user info (id + username) once at
+// startup so group messages can be checked for @mentions / replies to the
+// bot (issue #560). Best-effort: on failure the username stays empty,
+// mention detection is off, and group messages are captured passively
+// instead of triggering turns.
+func (b *Bot) resolveIdentity(ctx context.Context) {
+	u := fmt.Sprintf("%s/bot%s/getMe", b.endpoint, b.token)
+	req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
+	if err != nil {
+		// A malformed endpoint makes NewRequestWithContext return a
+		// *url.Error whose message embeds the full URL — including the bot
+		// token — so redact it exactly like the Do branch below.
+		log.Printf("[telegram] getMe request: %v — group mention detection disabled", notify.RedactWebhookURLInError(err))
+		return
+	}
+	resp, err := b.client.Do(req)
+	if err != nil {
+		log.Printf("[telegram] getMe: %v — group mention detection disabled", notify.RedactWebhookURLInError(err))
+		return
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	var result struct {
+		OK     bool   `json:"ok"`
+		Result tgUser `json:"result"`
+	}
+	if err := json.Unmarshal(body, &result); err != nil {
+		log.Printf("[telegram] getMe: malformed response: %v — group mention detection disabled", err)
+		return
+	}
+	if !result.OK {
+		// HTTP 200 with ok=false (e.g. revoked or malformed token): err is
+		// nil on this path, so log the API's own description instead of a
+		// nil placeholder — this is the branch that silently disables group
+		// mention gating, and the reason must be visible.
+		reason := strings.TrimSpace(string(body))
+		if len(reason) > 200 {
+			reason = reason[:200] + "…"
+		}
+		log.Printf("[telegram] getMe: API rejected request (ok=false): %s — group mention detection disabled", reason)
+		return
+	}
+	b.botID = result.Result.ID
+	b.botUsername = result.Result.Username
+	log.Printf("[telegram] connected as @%s", b.botUsername)
+}
+
+// identityRetryInterval throttles lazy getMe retries: a startup failure
+// must not silence group mention detection for the whole process
+// lifetime, but a persistently failing endpoint must not be hit on
+// every inbound message either.
+const identityRetryInterval = 5 * time.Minute
+
+// ensureIdentity retries a failed startup getMe (throttled) so a transient
+// error — DNS blip, rate limit, momentary rejection — does not leave the
+// bot unable to detect mentions in group chats until restart.
+func (b *Bot) ensureIdentity(ctx context.Context) {
+	if b.botUsername != "" || b.botID != 0 {
+		return
+	}
+	if time.Since(b.lastGetMeRetry) < identityRetryInterval {
+		return
+	}
+	b.lastGetMeRetry = time.Now()
+	b.resolveIdentity(ctx)
+}
+
+// mentionsBot reports whether a Telegram message addresses the bot: a
+// "mention" entity matching @botUsername (case-insensitive), a
+// "text_mention" entity for the bot's user, or a plain-text @botUsername
+// token (covers clients that deliver no entities). text is the message's
+// resolved content (Text or Caption for media) — entity offsets and the
+// plain-text fallback are evaluated against the same string that gets
+// stripped and sent, so a mention in a photo caption counts too.
+func mentionsBot(m *tgMessage, text, username string, botID int64) bool {
+	for _, e := range m.Entities {
+		switch e.Type {
+		case "mention":
+			if username == "" {
+				continue
+			}
+			// Telegram entity offsets are UTF-16 code units; convert to
+			// byte offsets so a multi-byte or non-BMP character before
+			// the mention does not shift the slice.
+			start := utf16ToByteOffset(text, e.Offset)
+			end := utf16ToByteOffset(text, e.Offset+e.Length)
+			if start < 0 || end < 0 || end <= start || end > len(text) {
+				continue
+			}
+			if strings.EqualFold(text[start:end], "@"+username) {
+				return true
+			}
+		case "text_mention":
+			if botID != 0 && e.User != nil && e.User.ID == botID {
+				return true
+			}
+		}
+	}
+	return plainTextMentionsBot(text, username)
+}
+
+// utf16ToByteOffset converts a UTF-16 code-unit index (Telegram's entity
+// offset unit) to a byte index in the UTF-8 string s. Returns -1 when the
+// index is negative or past the end of s.
+func utf16ToByteOffset(s string, utf16Index int) int {
+	if utf16Index < 0 {
+		return -1
+	}
+	byteIndex, units := 0, 0
+	for _, r := range s {
+		if units >= utf16Index {
+			break
+		}
+		runeLen := utf8.RuneLen(r)
+		unitLen := 1
+		if r > 0xFFFF {
+			unitLen = 2 // surrogate pair
+		}
+		if units+unitLen > utf16Index {
+			return -1 // index lands inside a surrogate pair
+		}
+		units += unitLen
+		byteIndex += runeLen
+	}
+	if units < utf16Index {
+		return -1
+	}
+	return byteIndex
+}
+
+// plainTextMentionsBot reports whether text contains an @username token
+// (case-insensitive, with a username-character boundary on both sides so
+// neither "@botnameX" nor "anna@botname.example" counts as a mention of
+// "@botname"). Boundary and fold semantics live in the shared
+// gateway.MentionsToken so they cannot drift from the WhatsApp trigger
+// matching.
+func plainTextMentionsBot(text, username string) bool {
+	if username == "" {
+		return false
+	}
+	return gateway.MentionsToken(text, "@"+username)
+}
+
+// stripBotMentions removes every standalone @botUsername token from text
+// and tidies the whitespace left behind, so the prompt carries the
+// question text only (issue #560). Tokens embedded in longer usernames or
+// emails ("anna@botname.example") are kept. Semantics live in the shared
+// gateway.StripToken.
+func stripBotMentions(text, username string) string {
+	if username == "" {
+		return text
+	}
+	return gateway.StripToken(text, "@"+username)
+}
+
 // Start begins long-polling for updates. Blocks until ctx is cancelled.
 func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg gateway.Message) gateway.Reply) error {
+	b.resolveIdentity(ctx)
 	offset := 0
 	for {
 		select {
@@ -122,12 +287,12 @@ func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg
 				// Download the photo file
 				fileInfo, err := b.getFile(ctx, photoSize.FileID)
 				if err != nil {
-					log.Printf("[telegram] failed to get file info: %v", err)
+					log.Printf("[telegram] failed to get file info: %v", notify.RedactWebhookURLInError(err))
 				} else if fileInfo != nil {
 					// Download the actual file data
 					origData, err := b.downloadFile(ctx, fileInfo.FilePath, 0)
 					if err != nil {
-						log.Printf("[telegram] failed to download file: %v", err)
+						log.Printf("[telegram] failed to download file: %v", notify.RedactWebhookURLInError(err))
 					} else {
 						// Downscale before sending so large photos fit the
 						// LLM's vision limits and the byte cap (same flow as
@@ -172,11 +337,11 @@ func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg
 			if u.Message.Voice != nil {
 				fileInfo, err := b.getFile(ctx, u.Message.Voice.FileID)
 				if err != nil {
-					log.Printf("[telegram] failed to get voice file info: %v", err)
+					log.Printf("[telegram] failed to get voice file info: %v", notify.RedactWebhookURLInError(err))
 				} else if fileInfo != nil {
 					voiceData, err := b.downloadFile(ctx, fileInfo.FilePath, 0)
 					if err != nil {
-						log.Printf("[telegram] failed to download voice: %v", err)
+						log.Printf("[telegram] failed to download voice: %v", notify.RedactWebhookURLInError(err))
 					} else {
 						audioData = voiceData
 						audioMimeType = "audio/ogg"
@@ -189,11 +354,11 @@ func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg
 			if audioData == nil && u.Message.Audio != nil {
 				fileInfo, err := b.getFile(ctx, u.Message.Audio.FileID)
 				if err != nil {
-					log.Printf("[telegram] failed to get audio file info: %v", err)
+					log.Printf("[telegram] failed to get audio file info: %v", notify.RedactWebhookURLInError(err))
 				} else if fileInfo != nil {
 					audioData, err = b.downloadFile(ctx, fileInfo.FilePath, 0)
 					if err != nil {
-						log.Printf("[telegram] failed to download audio: %v", err)
+						log.Printf("[telegram] failed to download audio: %v", notify.RedactWebhookURLInError(err))
 					} else {
 						audioMimeType = "audio/mpeg"
 						if u.Message.Audio.MimeType != "" {
@@ -248,6 +413,27 @@ func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg
 			if content == "" {
 				content = u.Message.Caption
 			}
+			// Mention/reply gating input (issue #560): detect whether the
+			// message addresses the bot and strip the @mention token so
+			// the prompt doesn't carry "@bot" noise. Detection runs
+			// against the resolved content so mentions in media captions
+			// count. If startup getMe failed, retry lazily (throttled) so
+			// a transient error doesn't silence groups until restart.
+			if isGroup {
+				b.ensureIdentity(ctx)
+			}
+			mentioned := mentionsBot(u.Message, content, b.botUsername, b.botID)
+			if mentioned {
+				content = stripBotMentions(content, b.botUsername)
+			}
+			// Guard against an unresolved identity: messages without a
+			// from field (channel posts, anonymous-admin posts) decode
+			// to From.ID == 0, so comparing against an unresolved botID
+			// of 0 would treat them as replies-to-bot and falsely turn a
+			// passive group message into a full agent turn.
+			repliesToBot := b.botID != 0 &&
+				u.Message.ReplyToMessage != nil &&
+				u.Message.ReplyToMessage.From.ID == b.botID
 			if content != "" {
 				parts = append(parts, content)
 			}
@@ -256,13 +442,15 @@ func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg
 			}
 
 			msg := gateway.Message{
-				Gateway:     "telegram",
-				ExternalID:  msgCtx.ExternalID,
-				Text:        strings.Join(parts, "\n\n"),
-				DisplayName: displayName,
-				GroupID:     groupID,
-				IsGroup:     isGroup,
-				Attachments: attachments,
+				Gateway:      "telegram",
+				ExternalID:   msgCtx.ExternalID,
+				Text:         strings.Join(parts, "\n\n"),
+				DisplayName:  displayName,
+				GroupID:      groupID,
+				IsGroup:      isGroup,
+				Attachments:  attachments,
+				MentionsBot:  mentioned,
+				RepliesToBot: repliesToBot,
 			}
 
 			// Typing indicator. Telegram's chat action expires after ~5s,
@@ -341,14 +529,25 @@ type tgUpdate struct {
 }
 
 type tgMessage struct {
-	Chat     tgChat      `json:"chat"`
-	From     tgUser      `json:"from"`
-	Text     string      `json:"text"`
-	Caption  string      `json:"caption,omitempty"`
-	Photo    []tgPhoto   `json:"photo,omitempty"`
-	Voice    *tgVoice    `json:"voice,omitempty"`
-	Audio    *tgAudio    `json:"audio,omitempty"`
-	Document *tgDocument `json:"document,omitempty"`
+	Chat           tgChat      `json:"chat"`
+	From           tgUser      `json:"from"`
+	Text           string      `json:"text"`
+	Caption        string      `json:"caption,omitempty"`
+	Photo          []tgPhoto   `json:"photo,omitempty"`
+	Voice          *tgVoice    `json:"voice,omitempty"`
+	Audio          *tgAudio    `json:"audio,omitempty"`
+	Document       *tgDocument `json:"document,omitempty"`
+	Entities       []tgEntity  `json:"entities,omitempty"`
+	ReplyToMessage *tgMessage  `json:"reply_to_message,omitempty"`
+}
+
+// tgEntity is a Telegram message entity. Only the fields needed for
+// mention detection are decoded (issue #560).
+type tgEntity struct {
+	Type   string  `json:"type"`
+	Offset int     `json:"offset"`
+	Length int     `json:"length"`
+	User   *tgUser `json:"user,omitempty"`
 }
 
 // tgDocument represents a generic file attached to a Telegram message
@@ -418,7 +617,7 @@ func (b *Bot) ingestDocument(ctx context.Context, msgCtx gateway.MsgContext, doc
 	}
 	fileInfo, err := b.getFile(ctx, doc.FileID)
 	if err != nil {
-		log.Printf("[telegram] failed to get document file info for %q: %v", name, err)
+		log.Printf("[telegram] failed to get document file info for %q: %v", name, notify.RedactWebhookURLInError(err))
 		return "Received a document, but it could not be fetched from Telegram."
 	}
 	if fileInfo == nil {

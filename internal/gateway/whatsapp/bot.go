@@ -22,6 +22,7 @@ import (
 	"github.com/mdp/qrterminal/v3"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -74,6 +75,16 @@ type Bot struct {
 	// busy group chat could allocate hundreds of MB on RPi-class targets.
 	turnSem chan struct{}
 
+	// device is the paired-device store handle: its ID (set by pairing)
+	// identifies the bot's own JID so replies to the bot's messages can be
+	// detected in groups (issue #560). Nil in tests that inject a fake
+	// session. Read at event time — pairing updates it in place.
+	device *store.Device
+	// triggerName is the optional configured plain-text group trigger
+	// (e.g. "famclaw"): a group message containing it (case-insensitive)
+	// counts as a mention. Empty disables name triggering.
+	triggerName string
+
 	handlerID  uint32
 	registered bool
 }
@@ -120,7 +131,7 @@ func sessionDSN(storePath string) string {
 // New opens (creating if needed) the whatsmeow session store at storePath and
 // builds a client for it. The store holds the paired-device credentials; keep
 // it on durable storage or the family must re-scan the QR code.
-func New(storePath string) (*Bot, error) {
+func New(storePath string, triggerName string) (*Bot, error) {
 	container, err := sqlstore.New(context.Background(), "sqlite", sessionDSN(storePath), stderrLogger{})
 	if err != nil {
 		return nil, fmt.Errorf("opening WhatsApp session store: %w", err)
@@ -133,7 +144,7 @@ func New(storePath string) (*Bot, error) {
 		return nil, fmt.Errorf("getting WhatsApp device: %w", err)
 	}
 	client := whatsmeow.NewClient(device, stderrLogger{})
-	return &Bot{client: client, container: container, turnSem: make(chan struct{}, maxConcurrentTurns)}, nil
+	return &Bot{client: client, container: container, device: device, triggerName: triggerName, turnSem: make(chan struct{}, maxConcurrentTurns)}, nil
 }
 
 // Close releases the session-store SQLite handle. Called on graceful shutdown
@@ -343,12 +354,21 @@ func (b *Bot) handleMessage(ctx context.Context, e *events.Message, handleMsg fu
 		return
 	}
 	attachments := b.buildAttachments(ctx, e.Message)
+	// Mention/reply gating input (issue #560): the configured trigger name
+	// counts as a mention and is stripped from the prompt text; a reply to
+	// one of the bot's messages also triggers.
+	mentioned := mentionsByTriggerName(text, b.triggerName)
+	if mentioned {
+		text = stripTriggerName(text, b.triggerName)
+	}
 	msg := gateway.Message{
-		Gateway:     "whatsapp",
-		ExternalID:  e.Info.Sender.String(),
-		Text:        text,
-		DisplayName: e.Info.PushName,
-		Attachments: attachments,
+		Gateway:      "whatsapp",
+		ExternalID:   e.Info.Sender.String(),
+		Text:         text,
+		DisplayName:  e.Info.PushName,
+		Attachments:  attachments,
+		MentionsBot:  mentioned,
+		RepliesToBot: b.isReplyToBot(e.Message),
 	}
 	if e.Info.IsGroup {
 		msg.IsGroup = true
@@ -367,6 +387,85 @@ func (b *Bot) handleMessage(ctx context.Context, e *events.Message, handleMsg fu
 			break
 		}
 	}
+}
+
+// mentionsByTriggerName reports whether text contains the configured
+// trigger name as a standalone token (case-insensitive, word boundaries
+// required — trigger "fam" must not match "family"). An empty triggerName
+// never matches; only replies to the bot trigger in that case. Boundary
+// and fold semantics live in the shared gateway.MentionsToken so they
+// cannot drift from the Telegram mention matching.
+func mentionsByTriggerName(text, triggerName string) bool {
+	return gateway.MentionsToken(text, triggerName)
+}
+
+// stripTriggerName removes standalone case-insensitive occurrences of
+// triggerName from text and tidies the whitespace left behind, so the
+// prompt carries the question text only (issue #560). Tokens embedded
+// in longer words ("famclawson") are kept verbatim. Semantics live in
+// the shared gateway.StripToken.
+func stripTriggerName(text, triggerName string) string {
+	return gateway.StripToken(text, triggerName)
+}
+
+// isReplyToBot reports whether the message is a reply to one of the bot's
+// own messages: WhatsApp delivers replies with a contextInfo whose
+// participant is the quoted message's author, carried by whichever content
+// variant the reply uses (extendedTextMessage for text replies, but also
+// imageMessage, audioMessage, videoMessage, documentMessage,
+// stickerMessage, contactMessage, locationMessage when replying to media).
+// Comparing that JID against the paired device's JID (user+server, device
+// suffix ignored) detects the reply. Without a paired device (test fakes)
+// it is false, so group messages stay passive rather than falsely
+// triggering.
+func (b *Bot) isReplyToBot(m *waE2E.Message) bool {
+	if b.device == nil || b.device.ID.User == "" {
+		return false
+	}
+	ci := contextInfoOf(m)
+	if ci == nil {
+		return false
+	}
+	return sameUserJID(ci.GetParticipant(), b.device.ID.String())
+}
+
+// contextInfoOf extracts the reply context from whichever content variant
+// of the message carries it, so replies to media messages are not
+// mistaken for passive messages. The generated protobuf getters are
+// nil-receiver safe, so unset variants simply contribute nothing.
+func contextInfoOf(m *waE2E.Message) *waE2E.ContextInfo {
+	for _, ci := range []*waE2E.ContextInfo{
+		m.GetExtendedTextMessage().GetContextInfo(),
+		m.GetImageMessage().GetContextInfo(),
+		m.GetAudioMessage().GetContextInfo(),
+		m.GetVideoMessage().GetContextInfo(),
+		m.GetDocumentMessage().GetContextInfo(),
+		m.GetStickerMessage().GetContextInfo(),
+		m.GetContactMessage().GetContextInfo(),
+		m.GetLocationMessage().GetContextInfo(),
+	} {
+		if ci != nil {
+			return ci
+		}
+	}
+	return nil
+}
+
+// sameUserJID compares two JID strings by user and server, ignoring the
+// device suffix ("1555:someDevice@s.whatsapp.net" == "1555@s.whatsapp.net").
+func sameUserJID(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	ja, err := types.ParseJID(a)
+	if err != nil {
+		return false
+	}
+	jb, err := types.ParseJID(b)
+	if err != nil {
+		return false
+	}
+	return ja.User == jb.User && ja.Server == jb.Server
 }
 
 // buildAttachments downloads supported media into base64 attachments: images

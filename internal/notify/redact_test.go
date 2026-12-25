@@ -91,6 +91,23 @@ func TestRedactTelegramBotToken(t *testing.T) {
 	}
 }
 
+// TestRedactUnparseableURLFallback covers a malformed endpoint (e.g. a space
+// in the host): url.Parse fails, so the host-keyed redactors cannot run and
+// the /bot<TOKEN> fallback must still hide the token.
+func TestRedactUnparseableURLFallback(t *testing.T) {
+	err := redactWebhookURLInError(errors.New(`parse "https://exa mple.invalid/bot123456:ABC/getMe": invalid character " " in host name`))
+	if err == nil {
+		t.Fatal("expected non-nil error")
+	}
+	got := err.Error()
+	if strings.Contains(got, "123456:ABC") {
+		t.Errorf("bot token not redacted in unparseable URL: %s", got)
+	}
+	if !strings.Contains(got, "bot<REDACTED>") {
+		t.Errorf("expected bot<REDACTED> fallback, got: %s", got)
+	}
+}
+
 // TestRedactMultiplePlatforms proves that a single error containing URLs from
 // two different platforms has both redacted.
 func TestRedactMultiplePlatforms(t *testing.T) {

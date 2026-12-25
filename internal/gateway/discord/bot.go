@@ -111,6 +111,55 @@ type Bot struct {
 	// for the bot's lifetime; a stale entry (bot removed from the user's DMs)
 	// is detected on send failure and invalidated with one retry (see Send).
 	dmCache sync.Map
+	// idMu guards the lazily resolved bot identity fields below; see
+	// ensureIdentity.
+	idMu        sync.Mutex
+	resolvedID  string
+	lastIDRetry time.Time
+}
+
+// identityRetryInterval throttles lazy identity retries: a failed
+// resolution must not silence group mention detection for the whole
+// process lifetime, but a persistently failing endpoint must not be hit
+// on every inbound group message either. Mirrors the Telegram gateway.
+const identityRetryInterval = 5 * time.Minute
+
+// ensureIdentity returns the bot's own user ID, preferring the session's
+// READY state. When state is not populated (ready handler not yet run,
+// session resume, state disabled) it falls back to a throttled lazy
+// /users/@me lookup, so group mention gating is not silently dead until
+// restart. Returns "" while unresolved; mention gating then stays off.
+func (b *Bot) ensureIdentity(ctx context.Context, s *discordgo.Session) string {
+	if s.State != nil && s.State.User != nil && s.State.User.ID != "" {
+		return s.State.User.ID
+	}
+	b.idMu.Lock()
+	if b.resolvedID != "" {
+		id := b.resolvedID
+		b.idMu.Unlock()
+		return id
+	}
+	if time.Since(b.lastIDRetry) < identityRetryInterval {
+		b.idMu.Unlock()
+		return ""
+	}
+	b.lastIDRetry = time.Now()
+	b.idMu.Unlock()
+
+	// The REST call runs outside the lock: a slow /users/@me must not
+	// serialize every inbound message handler that reaches this path.
+	// Concurrent callers may issue duplicate lookups; the first result to
+	// land is published and cached under the lock.
+	u, err := s.User("@me", discordgo.WithContext(ctx))
+	if err != nil || u == nil {
+		log.Printf("[discord] getMe: %v — group mention detection disabled", err)
+		return ""
+	}
+	b.idMu.Lock()
+	b.resolvedID = u.ID
+	b.idMu.Unlock()
+	log.Printf("[discord] resolved identity lazily: id=%s", u.ID)
+	return u.ID
 }
 
 // NewWithSandbox creates a Discord bot with the given token, sandbox base
@@ -123,6 +172,51 @@ func NewWithSandbox(token string, sandboxRoot string, sandboxScope string) *Bot 
 
 func (b *Bot) Name() string { return "discord" }
 
+// botMentionTokens returns the Discord mention tokens that address the
+// user with the given ID: <@ID> and the legacy nickname form <@!ID>.
+func botMentionTokens(userID string) []string {
+	return []string{"<@!" + userID + ">", "<@" + userID + ">"}
+}
+
+// mentionsBot reports whether content contains a mention of the bot.
+func mentionsBot(content, botID string) bool {
+	if botID == "" {
+		return false
+	}
+	for _, tok := range botMentionTokens(botID) {
+		if strings.Contains(content, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+// stripBotMentions removes every bot mention token from content and
+// tidies the whitespace left behind, so the prompt carries the question
+// text only (issue #560).
+func stripBotMentions(content, botID string) string {
+	if botID == "" {
+		return content
+	}
+	// NewReplacer takes old/new PAIRS — each token must map to "" to be
+	// deleted (passing tokens alone would replace one token with another).
+	// The "token+space" pair consumes exactly the one space left behind
+	// by a removed token; runs of spaces elsewhere in the content (pasted
+	// code, aligned tables) are preserved verbatim.
+	tokens := botMentionTokens(botID)
+	pairs := make([]string, 0, len(tokens)*2)
+	for _, tok := range tokens {
+		pairs = append(pairs, tok+" ", "", tok, "")
+	}
+	stripped := strings.TrimSpace(strings.NewReplacer(pairs...).Replace(content))
+	if stripped == "" {
+		// Mention-only message: keep the original content so the turn is
+		// never dispatched with empty text.
+		return content
+	}
+	return stripped
+}
+
 // Start connects to Discord and listens for messages. Blocks until ctx is cancelled.
 func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg gateway.Message) gateway.Reply) error {
 	session, err := discordgo.New("Bot " + b.token)
@@ -134,8 +228,12 @@ func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg
 	b.session = session
 
 	session.AddHandler(func(s *discordgo.Session, m *discordgo.MessageCreate) {
+		// Resolve the bot's own ID once; lazy REST fallback covers the
+		// window where READY state is not populated (issue #560 review).
+		botID := b.ensureIdentity(ctx, s)
+
 		// Ignore own messages
-		if m.Author.ID == s.State.User.ID {
+		if botID != "" && m.Author.ID == botID {
 			return
 		}
 
@@ -149,6 +247,18 @@ func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg
 		if isGroup {
 			groupID = m.ChannelID
 		}
+
+		// Mention/reply gating input (issue #560): detect whether the
+		// message addresses the bot, and strip the mention tokens so the
+		// prompt doesn't carry "@bot" noise.
+		mentioned := mentionsBot(m.Content, botID)
+		content := m.Content
+		if mentioned {
+			content = stripBotMentions(content, botID)
+		}
+		repliesToBot := m.ReferencedMessage != nil &&
+			m.ReferencedMessage.Author != nil &&
+			m.ReferencedMessage.Author.ID == botID
 
 		// Process attachments. msgCtx carries the conversation identity so
 		// file attachments land in the same per-conversation sandbox
@@ -164,8 +274,8 @@ func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg
 		// Construct the message text with file attachment notes
 		var parts []string
 		var messageText string
-		if m.Content != "" {
-			parts = append(parts, m.Content)
+		if content != "" {
+			parts = append(parts, content)
 		}
 		if len(fileAttachmentNotes) > 0 {
 			parts = append(parts, strings.Join(fileAttachmentNotes, "\n"))
@@ -173,13 +283,15 @@ func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg
 		messageText = strings.Join(parts, "\n\n")
 
 		msg := gateway.Message{
-			Gateway:     "discord",
-			ExternalID:  m.Author.ID,
-			Text:        messageText,
-			DisplayName: displayName,
-			GroupID:     groupID,
-			IsGroup:     isGroup,
-			Attachments: attachments,
+			Gateway:      "discord",
+			ExternalID:   m.Author.ID,
+			Text:         messageText,
+			DisplayName:  displayName,
+			GroupID:      groupID,
+			IsGroup:      isGroup,
+			Attachments:  attachments,
+			MentionsBot:  mentioned,
+			RepliesToBot: repliesToBot,
 		}
 
 		// Typing indicator. Discord's typing state expires after ~10s, so

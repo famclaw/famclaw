@@ -50,7 +50,7 @@ func carryoverTestAgent(t *testing.T, msgCtx gateway.MsgContext) *Agent {
 func seedConversation(t *testing.T, db *store.DB, convID, userName, gatewayName, channelKey string, msgs [][2]string, createdAt *time.Time) {
 	t.Helper()
 	for _, m := range msgs {
-		if err := db.SaveMessage(convID, userName, m[0], m[1], "", "allow", gatewayName, channelKey); err != nil {
+		if err := db.SaveMessage(convID, userName, "", m[0], m[1], "", "allow", gatewayName, channelKey); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -227,7 +227,7 @@ func TestPreviousConversationTailSkipsBlockedTurns(t *testing.T) {
 		{"assistant", "Sent to a parent for approval.", "request_approval"},
 	}
 	for _, p := range pairs {
-		if err := db.SaveMessage("conv-old", "parent", p.role, p.content, "", p.action, "telegram"); err != nil {
+		if err := db.SaveMessage("conv-old", "parent", "", p.role, p.content, "", p.action, "telegram"); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -273,7 +273,7 @@ func TestPreviousConversationTailSelectsPastBlockedConversation(t *testing.T) {
 		{"assistant", "I can't help with that."},
 	}
 	for _, m := range blocked {
-		if err := db.SaveMessage("conv-latest", "parent", m[0], m[1], "", "block", "telegram"); err != nil {
+		if err := db.SaveMessage("conv-latest", "parent", "", m[0], m[1], "", "block", "telegram"); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -314,12 +314,12 @@ func TestPreviousConversationTailMixedChannelConversation(t *testing.T) {
 		{"user", "group secret question"}, {"assistant", "group secret answer"},
 	}
 	for _, m := range dmMsgs {
-		if err := db.SaveMessage("conv-old", "parent", m[0], m[1], "", "allow", "telegram"); err != nil {
+		if err := db.SaveMessage("conv-old", "parent", "", m[0], m[1], "", "allow", "telegram"); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for _, m := range grpMsgs {
-		if err := db.SaveMessage("conv-old", "parent", m[0], m[1], "", "allow", "telegram", "grp-1"); err != nil {
+		if err := db.SaveMessage("conv-old", "parent", "", m[0], m[1], "", "allow", "telegram", "grp-1"); err != nil {
 			t.Fatal(err)
 		}
 	}

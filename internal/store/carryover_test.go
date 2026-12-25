@@ -20,7 +20,7 @@ func TestSaveMessageRegistersConversation(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = db.Close() })
 
-	if err := db.SaveMessage("conv-x", "parent", "user", "hello", "", "allow", "telegram"); err != nil {
+	if err := db.SaveMessage("conv-x", "parent", "", "user", "hello", "", "allow", "telegram"); err != nil {
 		t.Fatal(err)
 	}
 

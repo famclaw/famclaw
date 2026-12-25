@@ -133,9 +133,16 @@ users:
 #   whatsapp:
 #     enabled: true
 #     # store_path: ""  # optional: paired-session SQLite file; defaults to whatsapp.db next to the main database
+#     # trigger_name: "famclaw"  # optional plain-text group trigger: a group message
+#     #   containing it (case-insensitive) counts as a mention, like @mentioning the bot.
 #   # Coalesce rapid consecutive messages from the same user in the same
 #   # channel into a single agent turn (milliseconds; default 2000, 0 disables).
 #   message_debounce_ms: 2000
+#   # In group chats the bot answers only when @mentioned or replied to.
+#   # Set to false to restore answer-all behavior. Non-triggering group
+#   # messages are still captured silently into the group's shared history
+#   # with speaker attribution (default: true).
+#   group_require_mention: true
 
 # ── Policy engine (OPA) ───────────────────────────────────────────────────────
 # Default OPA policies are embedded in the binary. To override with custom

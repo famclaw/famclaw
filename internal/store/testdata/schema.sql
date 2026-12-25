@@ -16,6 +16,8 @@ CREATE INDEX idx_family_facts_subject  ON family_facts(subject);
 
 CREATE INDEX idx_gateway_accounts_lookup ON gateway_accounts(gateway, external_id);
 
+CREATE INDEX idx_messages_channel_lookup ON messages(gateway, channel_key, role, created_at);
+
 CREATE INDEX idx_messages_conv ON messages(conversation_id);
 
 CREATE INDEX idx_occurrences_schedule ON occurrences(schedule_id, occurrence_at);
@@ -179,6 +181,8 @@ CREATE TABLE messages (
 		policy_action   TEXT,           -- allow | block | request_approval | pending
 		gateway         TEXT NOT NULL DEFAULT 'unknown',  -- telegram | discord | whatsapp | web
 		channel_key     TEXT NOT NULL DEFAULT '',  -- platform group/channel ID; '' for DMs
+		sender          TEXT NOT NULL DEFAULT '',  -- speaker display name for shared group turns; '' otherwise
+		user_name       TEXT NOT NULL DEFAULT '',  -- config name of the family member whose turn this row is; '' for legacy rows
 		created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 	);
 

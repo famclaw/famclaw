@@ -55,10 +55,10 @@ func TestHandleSearch_ScopingAndFormatting(t *testing.T) {
 	db := newSearchDB(t)
 	ctx := context.Background()
 
-	if err := db.SaveMessage("conv-alice", "alice", "user", "planning lunch at the ramen place", "", "", "web"); err != nil {
+	if err := db.SaveMessage("conv-alice", "alice", "", "user", "planning lunch at the ramen place", "", "", "web"); err != nil {
 		t.Fatalf("seed alice: %v", err)
 	}
-	if err := db.SaveMessage("conv-bob", "bob", "assistant", "bob noted the sushi secret spot", "", "", "web"); err != nil {
+	if err := db.SaveMessage("conv-bob", "bob", "", "assistant", "bob noted the sushi secret spot", "", "", "web"); err != nil {
 		t.Fatalf("seed bob: %v", err)
 	}
 
@@ -79,7 +79,7 @@ func TestHandleSearch_ScopingAndFormatting(t *testing.T) {
 func TestHandleSearch_EmptyResult(t *testing.T) {
 	db := newSearchDB(t)
 	ctx := context.Background()
-	if err := db.SaveMessage("conv-x", "alice", "user", "nothing searchable here", "", "", "web"); err != nil {
+	if err := db.SaveMessage("conv-x", "alice", "", "user", "nothing searchable here", "", "", "web"); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
 	out, err := HandleSearch(ctx, db, "alice", "zebra", "", "", 10)
@@ -102,7 +102,7 @@ func TestHandleSearch_MaxResultsClamp(t *testing.T) {
 	db := newSearchDB(t)
 	ctx := context.Background()
 	for i := 0; i < 30; i++ {
-		if err := db.SaveMessage("conv-cap", "alice", "user",
+		if err := db.SaveMessage("conv-cap", "alice", "", "user",
 			"widget observation "+string(rune('a'+i%26))+string(rune('a'+(i/26)%26)), "", "", "web"); err != nil {
 			t.Fatalf("seed: %v", err)
 		}

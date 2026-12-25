@@ -298,7 +298,7 @@ func TestConversationIDStableAcrossMessages(t *testing.T) {
 
 			ids := make([]string, len(tc.times))
 			for i, now := range tc.times {
-				convID, lastMsg, hasLast, err := db.LastMessage(ctx, user)
+				convID, lastMsg, hasLast, err := db.LastMessage(ctx, user, "unknown")
 				if err != nil {
 					t.Fatalf("LastMessage: %v", err)
 				}
@@ -330,7 +330,7 @@ func TestConversationIDTimeoutStartsNewConversation(t *testing.T) {
 
 	now := time.Date(2024, 1, 15, 10, 0, 0, 0, time.UTC)
 	// Cold start: no prior message.
-	convID, lastMsg, hasLast, err := db.LastMessage(ctx, user)
+	convID, lastMsg, hasLast, err := db.LastMessage(ctx, user, "unknown")
 	if err != nil {
 		t.Fatalf("LastMessage (cold): %v", err)
 	}
@@ -347,7 +347,7 @@ func TestConversationIDTimeoutStartsNewConversation(t *testing.T) {
 
 	// After the idle timeout has elapsed, the next message starts fresh.
 	now2 := now.Add(ConversationIdleTimeout + time.Second)
-	convID2, lastMsg2, hasLast2, err := db.LastMessage(ctx, user)
+	convID2, lastMsg2, hasLast2, err := db.LastMessage(ctx, user, "unknown")
 	if err != nil {
 		t.Fatalf("LastMessage (warm): %v", err)
 	}
@@ -378,7 +378,7 @@ func TestLastMessage(t *testing.T) {
 		{
 			name: "has prior message",
 			setup: func(db *DB) error {
-				return db.SaveMessage("conv-abc", "emma", "user", "hello", "safe", "allow", "unknown")
+				return db.SaveMessage("conv-abc", "emma", "", "user", "hello", "safe", "allow", "unknown")
 			},
 			userName: "emma",
 			wantOk:   true,
@@ -387,7 +387,7 @@ func TestLastMessage(t *testing.T) {
 		{
 			name: "different user no messages",
 			setup: func(db *DB) error {
-				return db.SaveMessage("conv-abc", "emma", "user", "hello", "safe", "allow", "unknown")
+				return db.SaveMessage("conv-abc", "emma", "", "user", "hello", "safe", "allow", "unknown")
 			},
 			userName: "lucas",
 			wantOk:   false,
@@ -449,7 +449,7 @@ func TestLastMessage(t *testing.T) {
 			if err := tc.setup(db); err != nil {
 				t.Fatalf("setup: %v", err)
 			}
-			gotConv, got, ok, err := db.LastMessage(ctx, tc.userName)
+			gotConv, got, ok, err := db.LastMessage(ctx, tc.userName, "unknown")
 			if err != nil {
 				t.Fatalf("LastMessage: %v", err)
 			}

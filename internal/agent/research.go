@@ -212,7 +212,7 @@ func (a *Agent) finalizeResearch(ctx context.Context, agentID string, state stor
 	// Discord message must be attributed to Discord even if the agent was
 	// constructed with a different default gateway.
 	if a.db != nil && a.convID != "" {
-		if err := a.db.SaveMessage(a.convID, a.user.Name, "assistant", deliverable, "", "", gatewayOrUnknown(msgCtx.Gateway), msgCtx.GroupID); err != nil {
+		if err := a.db.SaveMessage(a.convID, a.user.Name, "", "assistant", deliverable, "", "", gatewayOrUnknown(msgCtx.Gateway), msgCtx.GroupID); err != nil {
 			log.Printf("[agent][%s] save research result to conversation %s: %v", a.user.Name, a.convID, err)
 		}
 	}

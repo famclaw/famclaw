@@ -216,7 +216,7 @@ func setupRepeatGuardChat(t *testing.T, mock *staleSearchChatter, seed [][2]stri
 	t.Cleanup(func() { _ = db.Close() })
 	const convID = "repeat-guard-conv"
 	for _, s := range seed {
-		if err := db.SaveMessage(convID, "parent", s[0], s[1], "", "allow", ""); err != nil {
+		if err := db.SaveMessage(convID, "parent", "", s[0], s[1], "", "allow", ""); err != nil {
 			t.Fatal(err)
 		}
 	}

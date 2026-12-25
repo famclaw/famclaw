@@ -59,10 +59,10 @@ func wsFeedbackSend(t *testing.T, conn *websocket.Conn, payload json.RawMessage)
 // conversation resolution reuse this conversation.
 func seedWebAnswer(t *testing.T, deps *joinSecurityDeps, convID, userName, content string) int64 {
 	t.Helper()
-	if err := deps.db.SaveMessage(convID, userName, "user", "what time does the library close?", "", "", "web"); err != nil {
+	if err := deps.db.SaveMessage(convID, userName, "", "user", "what time does the library close?", "", "", "web"); err != nil {
 		t.Fatalf("SaveMessage user: %v", err)
 	}
-	if err := deps.db.SaveMessage(convID, userName, "assistant", content, "", "allow", "web"); err != nil {
+	if err := deps.db.SaveMessage(convID, userName, "", "assistant", content, "", "allow", "web"); err != nil {
 		t.Fatalf("SaveMessage: %v", err)
 	}
 	m, err := deps.db.LatestAssistantMessage(context.Background(), userName, convID)
@@ -247,7 +247,7 @@ func TestWebChatFeedbackFrame_CountsSameTurnToolFailures(t *testing.T) {
 	ctx := context.Background()
 	convID := "conv-fb-turn"
 
-	if err := deps.db.SaveMessage(convID, "emma", "user", "what's the weather?", "", "", "web"); err != nil {
+	if err := deps.db.SaveMessage(convID, "emma", "", "user", "what's the weather?", "", "", "web"); err != nil {
 		t.Fatalf("SaveMessage question: %v", err)
 	}
 	// Cross into the next second so the tracer failure lands strictly
@@ -257,7 +257,7 @@ func TestWebChatFeedbackFrame_CountsSameTurnToolFailures(t *testing.T) {
 	// Cross another second boundary so the answer's created_at is
 	// strictly after the failure's real timestamp.
 	time.Sleep(1100 * time.Millisecond)
-	if err := deps.db.SaveMessage(convID, "emma", "assistant", "I could not check the weather.", "", "allow", "web"); err != nil {
+	if err := deps.db.SaveMessage(convID, "emma", "", "assistant", "I could not check the weather.", "", "allow", "web"); err != nil {
 		t.Fatalf("SaveMessage answer: %v", err)
 	}
 
@@ -295,7 +295,7 @@ func TestHandleDiagnostics_IncludesFeedbackSummary(t *testing.T) {
 	s.SetDiagService(diag.NewService(nil, nil, nil, nil))
 
 	ctx := context.Background()
-	if err := db.SaveMessage("conv-d", "alice", "assistant", receipt.UnverifiedResultNote+"\n\nunverified", "", "allow", "web"); err != nil {
+	if err := db.SaveMessage("conv-d", "alice", "", "assistant", receipt.UnverifiedResultNote+"\n\nunverified", "", "allow", "web"); err != nil {
 		t.Fatalf("SaveMessage: %v", err)
 	}
 	m, err := db.LatestAssistantMessage(ctx, "alice", "conv-d")

@@ -146,7 +146,7 @@ func TestSearchConversationsSync(t *testing.T) {
 	ctx := context.Background()
 
 	// insert -> found
-	if err := db.SaveMessage("conv-sync", "alice", "user", "shall we grab lunch at the ramen place", "", "", "web"); err != nil {
+	if err := db.SaveMessage("conv-sync", "alice", "", "user", "shall we grab lunch at the ramen place", "", "", "web"); err != nil {
 		t.Fatalf("save: %v", err)
 	}
 	hits, err := db.SearchConversations(ctx, "alice", "ramen", "", "", 10)
@@ -198,10 +198,10 @@ func TestSearchConversationsUserScoping(t *testing.T) {
 	defer cleanup()
 	ctx := context.Background()
 
-	if err := db.SaveMessage("conv-alice", "alice", "user", "lunch plans with the team", "", "", "web"); err != nil {
+	if err := db.SaveMessage("conv-alice", "alice", "", "user", "lunch plans with the team", "", "", "web"); err != nil {
 		t.Fatalf("seed alice: %v", err)
 	}
-	if err := db.SaveMessage("conv-bob", "bob", "user", "lunch at the secret sushi spot", "", "", "web"); err != nil {
+	if err := db.SaveMessage("conv-bob", "bob", "", "user", "lunch at the secret sushi spot", "", "", "web"); err != nil {
 		t.Fatalf("seed bob: %v", err)
 	}
 
@@ -283,7 +283,7 @@ func TestSearchConversationsMaxResultsCap(t *testing.T) {
 	ctx := context.Background()
 
 	for i := 0; i < 30; i++ {
-		if err := db.SaveMessage("conv-cap", "alice", "user",
+		if err := db.SaveMessage("conv-cap", "alice", "", "user",
 			fmt.Sprintf("widget observation number %d", i), "", "", "web"); err != nil {
 			t.Fatalf("seed %d: %v", i, err)
 		}
@@ -317,11 +317,11 @@ func TestSearchConversationsQueryEscaping(t *testing.T) {
 	defer cleanup()
 	ctx := context.Background()
 
-	if err := db.SaveMessage("conv-q", "alice", "user",
+	if err := db.SaveMessage("conv-q", "alice", "", "user",
 		"we need foo, bar and baz, and also some or-words", "", "", "web"); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
-	if err := db.SaveMessage("conv-q", "alice", "user",
+	if err := db.SaveMessage("conv-q", "alice", "", "user",
 		"the exact phrase hello world is here", "", "", "web"); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
@@ -398,7 +398,7 @@ func TestFts5IsSyntaxError(t *testing.T) {
 	db, cleanup := newTestDB(t)
 	defer cleanup()
 	ctx := context.Background()
-	if err := db.SaveMessage("conv-fts5cls", "alice", "user", "seed row for scan", "", "", "web"); err != nil {
+	if err := db.SaveMessage("conv-fts5cls", "alice", "", "user", "seed row for scan", "", "", "web"); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
 

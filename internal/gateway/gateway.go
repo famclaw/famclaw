@@ -20,6 +20,13 @@ type Message struct {
 	GroupID     string       // platform-specific group/channel ID (empty for direct messages)
 	IsGroup     bool         // true if message is from a group/channel
 	Attachments []Attachment // Attachments contains any attached media (images, etc.)
+	// MentionsBot is true when the message @mentions the bot (platform
+	// mention token/entity/JID, already stripped from Text). RepliesToBot
+	// is true when the message is a direct reply to one of the bot's
+	// messages. Together they decide whether the bot answers a group
+	// message (issue #560); DMs ignore both.
+	MentionsBot  bool
+	RepliesToBot bool
 }
 
 // Attachment represents an attached file or media.

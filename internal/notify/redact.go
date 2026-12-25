@@ -9,6 +9,12 @@ import (
 // urlInError matches a quoted URL inside a Go error message string.
 var urlInError = regexp.MustCompile(`"(https?://[^"]+)"`)
 
+// unparseableBotToken matches a Telegram-style bot token embedded in a URL
+// path ("/bot<TOKEN>/..."). Used as a fallback for quoted URLs that fail
+// url.Parse (e.g. a malformed endpoint containing a space), where the
+// host-keyed redactors above cannot run.
+var unparseableBotToken = regexp.MustCompile(`(/bot)[A-Za-z0-9:_\-]+`)
+
 // bearerToken matches Bearer/Bot auth tokens that appear in error messages.
 // ntfy (and other services) embed credentials in Authorization headers,
 // not in the URL, so a regex is appropriate here. Discord uses "Bot <token>"
@@ -82,7 +88,9 @@ func redactWebhookURLInError(err error) error {
 		raw := m[1 : len(m)-1] // strip quotes
 		u, err := url.Parse(raw)
 		if err != nil {
-			return m
+			// Unparseable URL: redact any /bot<TOKEN>/ segment anyway so a
+			// malformed endpoint cannot leak the token via the error string.
+			return unparseableBotToken.ReplaceAllString(m, "$1<REDACTED>")
 		}
 		if fn, ok := webhookRedactors[u.Host]; ok {
 			fn(u)

@@ -87,8 +87,19 @@ func TestMigrationGatewayColumn(t *testing.T) {
 		t.Errorf("gateway = %q, want %q (backfill sentinel)", m.Gateway, "unknown")
 	}
 
+	// In-flight continuity: a legacy row backfilled to 'unknown' must still
+	// anchor DM lookups on any real gateway, so upgrading does not fork
+	// every conversation once (issue #560 review).
+	convID, _, hasLast, err := db.LastMessage(context.Background(), "alice", "telegram")
+	if err != nil {
+		t.Fatalf("LastMessage: %v", err)
+	}
+	if !hasLast || convID != "conv-1" {
+		t.Errorf("LastMessage after migration = (%q, %v), want (conv-1, true)", convID, hasLast)
+	}
+
 	// New messages via SaveMessage must persist the gateway explicitly.
-	if err := db.SaveMessage("conv-1", "alice", "assistant", "hi back", "", "", "telegram"); err != nil {
+	if err := db.SaveMessage("conv-1", "alice", "", "assistant", "hi back", "", "", "telegram"); err != nil {
 		t.Fatalf("SaveMessage: %v", err)
 	}
 	msgs, err = db.GetConversationHistory("conv-1", 20)
@@ -134,7 +145,7 @@ func TestSaveMessageGateway(t *testing.T) {
 			defer cleanup()
 
 			convID := "conv-" + tc.gateway
-			if err := db.SaveMessage(convID, "alice", "user", "hi", "", "", tc.gateway); err != nil {
+			if err := db.SaveMessage(convID, "alice", "", "user", "hi", "", "", tc.gateway); err != nil {
 				t.Fatalf("SaveMessage: %v", err)
 			}
 
@@ -166,13 +177,13 @@ func TestMostRecentGatewayForUser(t *testing.T) {
 	defer cleanup()
 
 	// Save a message on Telegram, then on Discord — Discord is later.
-	if err := db.SaveMessage("conv-telegram", "alice", "user", "msg1", "", "", "telegram"); err != nil {
+	if err := db.SaveMessage("conv-telegram", "alice", "", "user", "msg1", "", "", "telegram"); err != nil {
 		t.Fatalf("SaveMessage telegram: %v", err)
 	}
 	// Ensure the Discord message has a strictly later created_at timestamp
 	// (CURRENT_TIMESTAMP has second-level granularity).
 	time.Sleep(1100 * time.Millisecond)
-	if err := db.SaveMessage("conv-discord", "alice", "user", "msg2", "", "", "discord"); err != nil {
+	if err := db.SaveMessage("conv-discord", "alice", "", "user", "msg2", "", "", "discord"); err != nil {
 		t.Fatalf("SaveMessage discord: %v", err)
 	}
 
@@ -205,7 +216,7 @@ func TestMostRecentGatewayAndExternalIDForUser(t *testing.T) {
 	ctx := context.Background()
 
 	// alice has a Telegram message and a linked Telegram account.
-	if err := db.SaveMessage("conv-tg-alice", "alice", "user", "hello", "", "", "telegram"); err != nil {
+	if err := db.SaveMessage("conv-tg-alice", "alice", "", "user", "hello", "", "", "telegram"); err != nil {
 		t.Fatalf("SaveMessage: %v", err)
 	}
 	if err := db.LinkGatewayAccount("alice", "telegram", "12345"); err != nil {
@@ -224,14 +235,14 @@ func TestMostRecentGatewayAndExternalIDForUser(t *testing.T) {
 	}
 
 	// bob has Discord messages + account, then later Telegram messages + account.
-	if err := db.SaveMessage("conv-disc-bob", "bob", "user", "hi", "", "", "discord"); err != nil {
+	if err := db.SaveMessage("conv-disc-bob", "bob", "", "user", "hi", "", "", "discord"); err != nil {
 		t.Fatalf("SaveMessage discord: %v", err)
 	}
 	if err := db.LinkGatewayAccount("bob", "discord", "d-999"); err != nil {
 		t.Fatalf("LinkGatewayAccount discord: %v", err)
 	}
 	time.Sleep(1100 * time.Millisecond)
-	if err := db.SaveMessage("conv-tg-bob", "bob", "user", "hello", "", "", "telegram"); err != nil {
+	if err := db.SaveMessage("conv-tg-bob", "bob", "", "user", "hello", "", "", "telegram"); err != nil {
 		t.Fatalf("SaveMessage telegram: %v", err)
 	}
 	if err := db.LinkGatewayAccount("bob", "telegram", "t-555"); err != nil {
@@ -262,7 +273,7 @@ func TestMostRecentGatewayAndExternalIDForUser(t *testing.T) {
 	// gateway_accounts-authoritative resolution, she is unreachable: the
 	// destination can only come from a linked account. The caller treats empty
 	// gateway/external_id as "no reachable destination."
-	if err := db.SaveMessage("conv-tg-nolink", "carol", "user", "hi", "", "", "telegram"); err != nil {
+	if err := db.SaveMessage("conv-tg-nolink", "carol", "", "user", "hi", "", "", "telegram"); err != nil {
 		t.Fatalf("SaveMessage carol: %v", err)
 	}
 	gw, extID, err = db.MostRecentGatewayAndExternalIDForUser(ctx, "carol")

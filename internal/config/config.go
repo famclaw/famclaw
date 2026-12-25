@@ -361,6 +361,27 @@ type GatewaysConfig struct {
 	// explicit 0 disables coalescing. Messages with attachments or
 	// leading "/" commands are never coalesced.
 	MessageDebounceMS *int `yaml:"message_debounce_ms,omitempty"`
+	// GroupRequireMention gates group-chat replies: when true (default),
+	// the bot only answers a group message that @mentions it or replies
+	// to one of its messages. Non-triggering group messages are still
+	// captured into the group's shared conversation history (with speaker
+	// attribution) so a mention-triggered turn can see what was discussed,
+	// but they never produce an LLM reply. Set false to answer every group
+	// message (legacy behavior).
+	GroupRequireMention *bool `yaml:"group_require_mention,omitempty"`
+}
+
+// DefaultGroupRequireMention is the group gating applied when
+// gateways.group_require_mention is unset: mention/reply-to-bot only.
+const DefaultGroupRequireMention = true
+
+// RequireMentionInGroups reports whether group replies require an
+// @mention or a reply to the bot. Unset uses DefaultGroupRequireMention.
+func (g GatewaysConfig) RequireMentionInGroups() bool {
+	if g.GroupRequireMention == nil {
+		return DefaultGroupRequireMention
+	}
+	return *g.GroupRequireMention
 }
 
 // DefaultMessageDebounceMS is the coalescing window applied when
@@ -394,6 +415,12 @@ type WhatsAppGWConfig struct {
 	// StorePath is the SQLite file holding the paired-device session
 	// credentials. Empty defaults to whatsapp.db next to the main database.
 	StorePath string `yaml:"store_path"`
+	// TriggerName is an optional plain-text trigger (e.g. "famclaw"): a
+	// group message that contains it (case-insensitive) counts as a
+	// mention even without an @mention, and the name is stripped from the
+	// prompt text. Empty (default) disables name triggering — only
+	// @mentions and replies to the bot activate the bot in groups.
+	TriggerName string `yaml:"trigger_name"`
 }
 
 type ServerConfig struct {
@@ -525,6 +552,20 @@ type UserConfig struct {
 	Color       string `yaml:"color"`
 	Model       string `yaml:"model"`                 // optional per-user model override (legacy)
 	LLMProfile  string `yaml:"llm_profile,omitempty"` // named LLM profile override
+}
+
+// SpeakerName returns the attribution stored alongside a user-role message
+// in a shared group conversation: the display name (falling back to Name).
+// History rendering prefixes it ("Alice: ...") so the model can attribute
+// speakers. Returns "" for DMs (isGroup=false) and nil receivers.
+func (u *UserConfig) SpeakerName(isGroup bool) string {
+	if !isGroup || u == nil {
+		return ""
+	}
+	if u.DisplayName != "" {
+		return u.DisplayName
+	}
+	return u.Name
 }
 
 // PoliciesConfig overrides the embedded OPA policies. Leave both

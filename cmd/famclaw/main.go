@@ -1108,7 +1108,7 @@ func main() {
 		if storePath == "" {
 			storePath = filepath.Join(filepath.Dir(cfg.Storage.DBPath), "whatsapp.db")
 		}
-		bot, err := whatsapp.New(storePath)
+		bot, err := whatsapp.New(storePath, cfg.Gateways.WhatsApp.TriggerName)
 		if err != nil {
 			// A broken session store must not take the whole process down;
 			// the gateway is skipped and the error is loud in the log.

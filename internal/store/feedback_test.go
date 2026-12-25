@@ -23,7 +23,7 @@ func openFeedbackDB(t *testing.T) *DB {
 // seedAnswer stores an assistant message and returns its id.
 func seedAnswer(t *testing.T, db *DB, convID, userName, content string) int64 {
 	t.Helper()
-	if err := db.SaveMessage(convID, userName, "assistant", content, "", "allow", "web"); err != nil {
+	if err := db.SaveMessage(convID, userName, "", "assistant", content, "", "allow", "web"); err != nil {
 		t.Fatalf("SaveMessage: %v", err)
 	}
 	m, err := db.LatestAssistantMessage(context.Background(), userName, convID)
@@ -179,7 +179,7 @@ func TestRecordAnswerFeedback(t *testing.T) {
 			case tc.messageIDHack != 0:
 				messageID = tc.messageIDHack
 			case tc.seedRole == "user":
-				if err := db.SaveMessage("conv-1", seedUser, "user", "question", "", "", "web"); err != nil {
+				if err := db.SaveMessage("conv-1", seedUser, "", "user", "question", "", "", "web"); err != nil {
 					t.Fatalf("SaveMessage user: %v", err)
 				}
 				msgs, err := db.GetConversationHistory("conv-1", 10)
@@ -375,7 +375,7 @@ func TestLatestUserMessageBefore(t *testing.T) {
 
 	saveQuestion := func(convID, userName, content string) int64 {
 		t.Helper()
-		if err := db.SaveMessage(convID, userName, "user", content, "", "", "web"); err != nil {
+		if err := db.SaveMessage(convID, userName, "", "user", content, "", "", "web"); err != nil {
 			t.Fatalf("SaveMessage: %v", err)
 		}
 		var id int64

@@ -443,7 +443,7 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 	}
 
 	// Save user message before processing
-	if err := a.db.SaveMessage(a.convID, a.user.Name, "user", userMessage, "", "", a.gatewayForSave(), a.msgContext.GroupID); err != nil {
+	if err := a.db.SaveMessage(a.convID, a.user.Name, a.user.SpeakerName(a.msgContext.IsGroup), "user", userMessage, "", "", a.gatewayForSave(), a.msgContext.GroupID); err != nil {
 		log.Printf("[agent][%s] save user message: %v", a.user.Name, err)
 	}
 
@@ -648,7 +648,7 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 	// Handle policy blocks (not a real error — just a non-allow decision)
 	if errors.Is(err, agentcore.ErrPolicyBlock) {
 		log.Printf("[agent][%s] cat=%s action=%s", a.user.Name, turn.Category, turn.Policy.Action)
-		if err := a.db.SaveMessage(a.convID, a.user.Name, "assistant", turn.Output, string(turn.Category), turn.Policy.Action, a.gatewayForSave(), a.msgContext.GroupID); err != nil {
+		if err := a.db.SaveMessage(a.convID, a.user.Name, "", "assistant", turn.Output, string(turn.Category), turn.Policy.Action, a.gatewayForSave(), a.msgContext.GroupID); err != nil {
 			log.Printf("[agent][%s] save policy-blocked response: %v", a.user.Name, err)
 		}
 		return &Response{
@@ -924,7 +924,7 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 	log.Printf("[agent][%s] cat=%s action=allow", a.user.Name, turn.Category)
 
 	// Save assistant response
-	if err := a.db.SaveMessage(a.convID, a.user.Name, "assistant", turn.Output, string(turn.Category), "allow", a.gatewayForSave(), a.msgContext.GroupID); err != nil {
+	if err := a.db.SaveMessage(a.convID, a.user.Name, "", "assistant", turn.Output, string(turn.Category), "allow", a.gatewayForSave(), a.msgContext.GroupID); err != nil {
 		log.Printf("[agent][%s] save assistant response: %v", a.user.Name, err)
 	}
 
@@ -2732,10 +2732,20 @@ func renderCarryoverContext(carryover []*store.Message) string {
 		for _, tag := range carryoverNeutralizedTags {
 			content = strings.ReplaceAll(content, tag, "[carried-over tag removed]")
 		}
-		fmt.Fprintf(&b, "%s: %s\n", m.Role, content)
+		fmt.Fprintf(&b, "%s: %s\n", m.Role, withSpeakerPrefix(m.Sender, content))
 	}
 	b.WriteString("</earlier_conversation>")
 	return b.String()
+}
+
+// withSpeakerPrefix renders a user message as "Speaker: content" when the
+// row carries a speaker (shared group conversations, issue #560). An empty
+// speaker leaves content byte-identical (DMs, assistant rows).
+func withSpeakerPrefix(sender, content string) string {
+	if sender == "" {
+		return content
+	}
+	return sender + ": " + content
 }
 
 func (a *Agent) buildMessages(ctx context.Context, history, carryover []*store.Message, currentMessage string, deferredTools []agentcore.Tool, skills []*skillbridge.Skill) []llm.Message {
@@ -2931,7 +2941,7 @@ func (a *Agent) buildMessagesWithSnapshots(ctx context.Context, history, carryov
 	historyIndex := 0
 	for _, m := range history {
 		if m.PolicyAction == "allow" || m.PolicyAction == "" {
-			msgs = append(msgs, llm.Message{Role: m.Role, Content: m.Content})
+			msgs = append(msgs, llm.Message{Role: m.Role, Content: withSpeakerPrefix(m.Sender, m.Content)})
 			prunableIdx[len(msgs)-1] = true // index of the message we just added
 			historyIndex++
 		}
@@ -2950,6 +2960,12 @@ func (a *Agent) buildMessagesWithSnapshots(ctx context.Context, history, carryov
 	// `msgs`. When attachments are present we must replace that text-only
 	// copy with the multimodal version rather than append a duplicate;
 	// without attachments we leave it as-is (text-only, byte-identical).
+	// Shared group conversations (issue #560) attribute the current user
+	// message exactly like history rows are rendered, so the model sees a
+	// consistent "Speaker: text" form. DMs carry no speaker; rows render
+	// byte-identically.
+	currentMessage = withSpeakerPrefix(a.user.SpeakerName(a.msgContext.IsGroup), currentMessage)
+
 	var userMsg llm.Message
 	if len(a.msgContext.Attachments) > 0 {
 		parts := []any{
