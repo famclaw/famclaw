@@ -1150,7 +1150,7 @@ func (a *Agent) autoDeliverDeps(turn *agentcore.Turn) *agentcore.AutoDeliverDeps
 		ExternalID: a.msgContext.ExternalID,
 		GroupID:    a.msgContext.GroupID,
 	}
-	return &agentcore.AutoDeliverDeps{
+	deps := &agentcore.AutoDeliverDeps{
 		Resolve: func(path string) (string, bool) {
 			absPath, err := filesend.ResolvePath(a.effectiveSandboxRoot, a.cfg.FileSend.ExtraReadDirs, path)
 			if err != nil {
@@ -1179,8 +1179,15 @@ func (a *Agent) autoDeliverDeps(turn *agentcore.Turn) *agentcore.AutoDeliverDeps
 			agentcore.MarkFileDelivered(turn, absPath)
 			return nil
 		},
-		PolicyEval: a.evaluator,
 	}
+	// Only assign a non-nil evaluator: storing a typed-nil *policy.Evaluator
+	// in the interface would defeat the stage's `PolicyEval == nil`
+	// fail-closed guard and panic on EvaluateToolCall. With a nil agent
+	// evaluator the interface stays nil and the stage skips delivery.
+	if a.evaluator != nil {
+		deps.PolicyEval = a.evaluator
+	}
+	return deps
 }
 
 // Subagent timeout defaults / caps (in seconds).

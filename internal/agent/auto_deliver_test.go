@@ -151,6 +151,34 @@ func TestAutoDeliverPolicyGate(t *testing.T) {
 	}
 }
 
+// TestAutoDeliverDepsNilEvaluatorStaysNilInterface pins the typed-nil fix:
+// an agent whose evaluator is nil must produce deps whose PolicyEval is a
+// true nil interface (not a typed-nil *policy.Evaluator), so the stage's
+// `PolicyEval == nil` fail-closed guard fires instead of panicking on a nil
+// receiver method call.
+func TestAutoDeliverDepsNilEvaluatorStaysNilInterface(t *testing.T) {
+	sender := &countingFileSender{}
+	a, img, _ := newAutoDeliverAgent(t, sender)
+	turn := &agentcore.Turn{User: &config.UserConfig{Name: "tester", Role: "child"}, ToolCalls: []agentcore.ToolResult{{
+		ToolName:    "mcp__image__generate",
+		Args:        map[string]any{},
+		Output:      `{"path":"` + img + `"}`,
+		Outcome:     agentcore.OutcomeSuccess,
+		Disposition: agentcore.DispositionAttempted,
+	}}}
+	deps := a.autoDeliverDeps(turn)
+	if deps.PolicyEval != nil {
+		t.Fatalf("PolicyEval = %#v, want a nil interface (typed nil would defeat the fail-closed guard)", deps.PolicyEval)
+	}
+	stage := agentcore.NewStageAutoDeliverFiles(*deps)
+	if err := stage(context.Background(), turn); err != nil {
+		t.Fatalf("auto-deliver stage: %v", err)
+	}
+	if sender.calls != 0 {
+		t.Fatalf("delivered %d files with a nil evaluator, want 0", sender.calls)
+	}
+}
+
 // TestAutoDeliverConfinement pins that auto-delivery never escapes the
 // sandbox / filesend.extra_read_dirs boundary: a path outside both is not a
 // delivery candidate, and neither is a relative-path traversal.
