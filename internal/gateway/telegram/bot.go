@@ -260,17 +260,19 @@ func stripBotMentions(text, username string) string {
 			if end == len(text) || !isTelegramUsernameChar(text[end]) {
 				b.WriteString(text[i : i+rel])
 				i = end
+				// Consume exactly one space left behind by the removed
+				// token; runs of spaces elsewhere in the text (pasted
+				// code, aligned tables) are preserved verbatim.
+				if i < len(text) && text[i] == ' ' {
+					i++
+				}
 				continue
 			}
 		}
 		b.WriteByte(text[i])
 		i++
 	}
-	stripped := strings.TrimSpace(b.String())
-	for strings.Contains(stripped, "  ") {
-		stripped = strings.ReplaceAll(stripped, "  ", " ")
-	}
-	return stripped
+	return strings.TrimSpace(b.String())
 }
 
 // Start begins long-polling for updates. Blocks until ctx is cancelled.

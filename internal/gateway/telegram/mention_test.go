@@ -129,6 +129,9 @@ func TestStripBotMentions(t *testing.T) {
 		{name: "case-insensitive strip", text: "@FAMBOT ping", username: "fambot", want: "ping"},
 		{name: "longer username kept", text: "@fambotx ping", username: "fambot", want: "@fambotx ping"},
 		{name: "no username leaves text", text: "@fambot ping", username: "", want: "@fambot ping"},
+		{name: "internal indentation preserved", text: "@fambot paste:\n    indented code", username: "fambot", want: "paste:\n    indented code"},
+		{name: "space runs away from token preserved", text: "@fambot a  b", username: "fambot", want: "a  b"},
+		{name: "text without mention untouched", text: "look at this  table", username: "fambot", want: "look at this  table"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

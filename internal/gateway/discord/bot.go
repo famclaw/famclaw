@@ -151,17 +151,16 @@ func stripBotMentions(content, botID string) string {
 	}
 	// NewReplacer takes old/new PAIRS — each token must map to "" to be
 	// deleted (passing tokens alone would replace one token with another).
+	// The "token+space" pair consumes exactly the one space left behind
+	// by a removed token; runs of spaces elsewhere in the content (pasted
+	// code, aligned tables) are preserved verbatim.
 	tokens := botMentionTokens(botID)
 	pairs := make([]string, 0, len(tokens)*2)
 	for _, tok := range tokens {
-		pairs = append(pairs, tok, "")
+		pairs = append(pairs, tok+" ", "", tok, "")
 	}
 	stripped := strings.NewReplacer(pairs...).Replace(content)
-	stripped = strings.TrimSpace(stripped)
-	for strings.Contains(stripped, "  ") {
-		stripped = strings.ReplaceAll(stripped, "  ", " ")
-	}
-	return stripped
+	return strings.TrimSpace(stripped)
 }
 
 // Start connects to Discord and listens for messages. Blocks until ctx is cancelled.

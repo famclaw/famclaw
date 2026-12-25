@@ -35,6 +35,9 @@ func TestStripBotMentionsDiscord(t *testing.T) {
 		{name: "legacy token stripped", content: "<@!123> ping", botID: "123", want: "ping"},
 		{name: "multiple tokens stripped", content: "<@123> hey <@123> ping", botID: "123", want: "hey ping"},
 		{name: "no bot ID leaves content", content: "<@123> ping", botID: "", want: "<@123> ping"},
+		{name: "internal indentation preserved", content: "<@123> paste:\n    indented code", botID: "123", want: "paste:\n    indented code"},
+		{name: "space runs away from token preserved", content: "<@123> a  b", botID: "123", want: "a  b"},
+		{name: "text without mention untouched", content: "look at this  table", botID: "123", want: "look at this  table"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

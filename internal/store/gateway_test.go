@@ -87,6 +87,17 @@ func TestMigrationGatewayColumn(t *testing.T) {
 		t.Errorf("gateway = %q, want %q (backfill sentinel)", m.Gateway, "unknown")
 	}
 
+	// In-flight continuity: a legacy row backfilled to 'unknown' must still
+	// anchor DM lookups on any real gateway, so upgrading does not fork
+	// every conversation once (issue #560 review).
+	convID, _, hasLast, err := db.LastMessage(context.Background(), "alice", "telegram")
+	if err != nil {
+		t.Fatalf("LastMessage: %v", err)
+	}
+	if !hasLast || convID != "conv-1" {
+		t.Errorf("LastMessage after migration = (%q, %v), want (conv-1, true)", convID, hasLast)
+	}
+
 	// New messages via SaveMessage must persist the gateway explicitly.
 	if err := db.SaveMessage("conv-1", "alice", "", "assistant", "hi back", "", "", "telegram"); err != nil {
 		t.Fatalf("SaveMessage: %v", err)

@@ -1358,7 +1358,7 @@ func (d *DB) LastMessage(ctx context.Context, userName, gateway string) (convID 
 	err = d.sql.QueryRowContext(ctx, `
 		SELECT m.conversation_id, m.created_at FROM messages m
 		JOIN conversations c ON m.conversation_id = c.id
-		WHERE c.user_name = ? AND m.gateway = ? AND m.channel_key = '' AND m.role = 'user'
+		WHERE c.user_name = ? AND (m.gateway = ? OR m.gateway = 'unknown') AND m.channel_key = '' AND m.role = 'user'
 		ORDER BY m.created_at DESC LIMIT 1`, userName, gateway).Scan(&convID, &ts)
 	if err == nil {
 		return convID, ts, true, nil
@@ -1378,7 +1378,7 @@ func (d *DB) LastMessage(ctx context.Context, userName, gateway string) (convID 
 func (d *DB) LastMessageInChannel(ctx context.Context, gateway, channelKey string) (convID string, ts time.Time, hasLast bool, err error) {
 	err = d.sql.QueryRowContext(ctx, `
 		SELECT m.conversation_id, m.created_at FROM messages m
-		WHERE m.gateway = ? AND m.channel_key = ? AND m.role = 'user'
+		WHERE (m.gateway = ? OR m.gateway = 'unknown') AND m.channel_key = ? AND m.role = 'user'
 		ORDER BY m.created_at DESC LIMIT 1`, gateway, channelKey).Scan(&convID, &ts)
 	if err == nil {
 		return convID, ts, true, nil

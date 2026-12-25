@@ -454,17 +454,19 @@ func stripTriggerName(text, triggerName string) string {
 			if leftOK && rightOK {
 				b.WriteString(text[i:start])
 				i = end
+				// Consume exactly one space left behind by the removed
+				// token; runs of spaces elsewhere in the text (pasted
+				// code, aligned tables) are preserved verbatim.
+				if i < len(text) && text[i] == ' ' {
+					i++
+				}
 				continue
 			}
 		}
 		b.WriteByte(text[i])
 		i++
 	}
-	stripped := strings.TrimSpace(b.String())
-	for strings.Contains(stripped, "  ") {
-		stripped = strings.ReplaceAll(stripped, "  ", " ")
-	}
-	return stripped
+	return strings.TrimSpace(b.String())
 }
 
 // isReplyToBot reports whether the message is a reply to one of the bot's

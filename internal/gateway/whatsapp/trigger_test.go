@@ -44,6 +44,9 @@ func TestStripTriggerName(t *testing.T) {
 		{name: "embedded token kept verbatim", text: "I told famclawson about it", triggerName: "famclaw", want: "I told famclawson about it"},
 		{name: "short trigger does not mangle longer word", text: "family dinner?", triggerName: "fam", want: "family dinner?"},
 		{name: "standalone short trigger stripped", text: "fam what time is it", triggerName: "fam", want: "what time is it"},
+		{name: "internal indentation preserved", text: "famclaw paste:\n    indented code", triggerName: "famclaw", want: "paste:\n    indented code"},
+		{name: "space runs away from trigger preserved", text: "famclaw a  b", triggerName: "famclaw", want: "a  b"},
+		{name: "text without trigger untouched", text: "look at this  table", triggerName: "famclaw", want: "look at this  table"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
