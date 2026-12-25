@@ -89,6 +89,10 @@ func TestStageAutoDeliverFiles(t *testing.T) {
 	if err := os.WriteFile(spacePath, []byte("png-bytes"), 0o600); err != nil {
 		t.Fatalf("write fixture: %v", err)
 	}
+	parenPath := filepath.Join(outbox, "img(1).png")
+	if err := os.WriteFile(parenPath, []byte("png-bytes"), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
 
 	tests := []struct {
 		name          string
@@ -169,6 +173,20 @@ func TestStageAutoDeliverFiles(t *testing.T) {
 			wantOutput:    "Here is your image: cat!",
 		},
 		{
+			name:          "image link with balanced parentheses in the path is stripped",
+			toolCalls:     []ToolResult{successToolResult(`{"path":"` + parenPath + `"}`)},
+			output:        "Here is your image: ![cat](" + parenPath + ")!",
+			wantDelivered: []string{parenPath},
+			wantOutput:    "Here is your image: cat!",
+		},
+		{
+			name:          "image link with balanced brackets in the alt text is stripped",
+			toolCalls:     []ToolResult{successToolResult(`{"path":"` + imgPath + `"}`)},
+			output:        "Here is your image: ![a [cute] cat](" + imgPath + ")!",
+			wantDelivered: []string{imgPath},
+			wantOutput:    "Here is your image: a [cute] cat!",
+		},
+		{
 			name:       "markdown image link outside allowed roots is preserved",
 			output:     "See ![logo](/etc/passwd) for details.",
 			wantOutput: "See ![logo](/etc/passwd) for details.",
@@ -235,6 +253,7 @@ func TestStageAutoDeliverFiles(t *testing.T) {
 			f := newFakeAutoDeliver()
 			f.resolveOK[imgPath] = true
 			f.resolveOK[spacePath] = true
+			f.resolveOK[parenPath] = true
 			if tc.denyPolicy {
 				f.policyEval.allow = false
 			}

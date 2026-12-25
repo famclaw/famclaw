@@ -94,18 +94,25 @@ var ErrNoFileSenderForGateway = errors.New("file delivery is not available on th
 // confinement rejects is retried against each configured root. They are
 // consulted only here — file_read/file_write/file_stat/file_list stay
 // sandbox-confined. Empty or unset preserves sandbox-only behavior.
-func Handle(ctx context.Context, db DB, fileSenders map[string]gateway.FileSender, actor, auditGateway, deliveryGateway string, dest gateway.OutboundDestination, sandboxRoot string, extraReadDirs []string, path, caption string) (string, error) {
+// Handle returns the confirmation string for the LLM transcript and the
+// resolved absolute path of the delivered file ("" on error), so callers can
+// record the delivery without resolving the path a second time.
+func Handle(ctx context.Context, db DB, fileSenders map[string]gateway.FileSender, actor, auditGateway, deliveryGateway string, dest gateway.OutboundDestination, sandboxRoot string, extraReadDirs []string, path, caption string) (string, string, error) {
 	if strings.TrimSpace(path) == "" {
-		return "", errors.New("send_file requires a 'path' argument")
+		return "", "", errors.New("send_file requires a 'path' argument")
 	}
 	if n := utf8.RuneCountInString(caption); n > MaxCaptionChars {
-		return "", fmt.Errorf("send_file: caption is %d characters, above the %d character limit — shorten it and retry", n, MaxCaptionChars)
+		return "", "", fmt.Errorf("send_file: caption is %d characters, above the %d character limit — shorten it and retry", n, MaxCaptionChars)
 	}
 	absPath, err := ResolvePath(sandboxRoot, extraReadDirs, path)
 	if err != nil {
-		return "", fmt.Errorf("resolving send_file path: %w", err)
+		return "", "", fmt.Errorf("resolving send_file path: %w", err)
 	}
-	return DeliverResolved(ctx, db, fileSenders, actor, auditGateway, deliveryGateway, dest, absPath, path, caption)
+	out, err := DeliverResolved(ctx, db, fileSenders, actor, auditGateway, deliveryGateway, dest, absPath, path, caption)
+	if err != nil {
+		return "", "", err
+	}
+	return out, absPath, nil
 }
 
 // ResolvePath confines path to the conversation sandbox and, failing that,

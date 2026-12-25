@@ -1076,26 +1076,15 @@ func (a *Agent) makeBuiltinHandlerFor(turn *agentcore.Turn, deferred []agentcore
 		case "builtin__send_file":
 			path, _ := args["path"].(string)
 			caption, _ := args["caption"].(string)
-			a.senderRegistryMu.RLock()
-			fileSenders := make(map[string]gateway.FileSender, len(a.fileSenderRegistry))
-			for k, v := range a.fileSenderRegistry {
-				fileSenders[k] = v
-			}
-			a.senderRegistryMu.RUnlock()
-			var auditDB filesend.DB
-			if a.db != nil {
-				auditDB = a.db
-			}
-			out, err := filesend.Handle(ctx, auditDB, fileSenders, a.user.Name, a.gatewayForSave(), a.msgContext.Gateway, gateway.OutboundDestination{
+			fileSenders, auditDB := a.fileSendDeps()
+			out, absPath, err := filesend.Handle(ctx, auditDB, fileSenders, a.user.Name, a.gatewayForSave(), a.msgContext.Gateway, gateway.OutboundDestination{
 				ExternalID: a.msgContext.ExternalID,
 				GroupID:    a.msgContext.GroupID,
 			}, a.effectiveSandboxRoot, a.cfg.FileSend.ExtraReadDirs, path, caption)
-			if err == nil {
+			if err == nil && absPath != "" {
 				// Record the delivery on the turn so the auto-delivery stage
 				// never sends the same file twice this turn (issue #552).
-				if absPath, rerr := filesend.ResolvePath(a.effectiveSandboxRoot, a.cfg.FileSend.ExtraReadDirs, path); rerr == nil {
-					agentcore.MarkFileDelivered(turn, absPath)
-				}
+				agentcore.MarkFileDelivered(turn, absPath)
 			}
 			return out, err
 		case "builtin__mcp_list":
@@ -1140,6 +1129,25 @@ func (a *Agent) confinePath(path string) (string, error) {
 	return filesend.ConfinePath(a.effectiveSandboxRoot, path)
 }
 
+// fileSendDeps returns a snapshot of the FileSender registry and the audit
+// DB handle for file delivery. Both file-delivery paths — the explicit
+// builtin__send_file case and the auto-deliver Deliver closure — go through
+// this single helper, so registry-snapshot semantics and audit DB wiring can
+// never drift between them (issue #554 review: "Duplicated Delivery Setup").
+func (a *Agent) fileSendDeps() (map[string]gateway.FileSender, filesend.DB) {
+	a.senderRegistryMu.RLock()
+	fileSenders := make(map[string]gateway.FileSender, len(a.fileSenderRegistry))
+	for k, v := range a.fileSenderRegistry {
+		fileSenders[k] = v
+	}
+	a.senderRegistryMu.RUnlock()
+	var auditDB filesend.DB
+	if a.db != nil {
+		auditDB = a.db
+	}
+	return fileSenders, auditDB
+}
+
 // autoDeliverDeps builds the agentcore auto-delivery closures (issue #552)
 // bound to this turn: delivery goes through the same filesend containment,
 // size, and audit path as an explicit builtin__send_file call, so an
@@ -1163,16 +1171,7 @@ func (a *Agent) autoDeliverDeps(turn *agentcore.Turn) *agentcore.AutoDeliverDeps
 			return absPath, true
 		},
 		Deliver: func(ctx context.Context, absPath string) error {
-			a.senderRegistryMu.RLock()
-			fileSenders := make(map[string]gateway.FileSender, len(a.fileSenderRegistry))
-			for k, v := range a.fileSenderRegistry {
-				fileSenders[k] = v
-			}
-			a.senderRegistryMu.RUnlock()
-			var auditDB filesend.DB
-			if a.db != nil {
-				auditDB = a.db
-			}
+			fileSenders, auditDB := a.fileSendDeps()
 			if _, err := filesend.DeliverResolved(ctx, auditDB, fileSenders, a.user.Name, a.gatewayForSave(), a.msgContext.Gateway, dest, absPath, absPath, ""); err != nil {
 				return err
 			}

@@ -56,8 +56,13 @@ const maxAutoDeliveriesPerTurn = 10
 // normalization live in markdownLinkTarget, not in this regex: sandbox
 // containment sanitizes the gateway/identity segments, not file names, so a
 // legitimate target may contain spaces (issue #554 review: "Incomplete Link
-// Stripping"), and the model may append a markdown title.
-var reLocalImageLink = regexp.MustCompile(`!\[([^\]]*)\]\(([^)]*)\)`)
+// Stripping"), and the model may append a markdown title. The destination
+// group also tolerates one level of balanced parentheses, so generated file
+// names like "img(1).png" are matched whole instead of truncating at the
+// first ")" and leaking the raw link (issue #554 review: "Link Stripping
+// Gap"); the alt-text group likewise tolerates one level of balanced square
+// brackets.
+var reLocalImageLink = regexp.MustCompile(`!\[((?:[^\[\]]|\[[^\[\]]*\])*)\]\(((?:[^()]|\([^()]*\))*)\)`)
 
 // markdownLinkTarget normalizes the text between a markdown image link's
 // parentheses: it trims surrounding whitespace and, when the link carries an

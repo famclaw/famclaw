@@ -330,7 +330,7 @@ func TestHandle(t *testing.T) {
 			if tc.name == "audit failure does not fail a successful delivery" {
 				db.auditErr = errors.New("db is down")
 			}
-			got, err := Handle(context.Background(), db, senders, "dep", "discord", tc.deliveryGw, tc.dest, tc.sandboxRoot, nil, tc.path, tc.caption)
+			got, _, err := Handle(context.Background(), db, senders, "dep", "discord", tc.deliveryGw, tc.dest, tc.sandboxRoot, nil, tc.path, tc.caption)
 			if tc.wantErr != "" {
 				if err == nil {
 					t.Fatalf("Handle = %q, want error containing %q", got, tc.wantErr)
@@ -377,13 +377,34 @@ func TestHandle(t *testing.T) {
 // conversation sandbox is disabled: nothing may be delivered.
 func TestHandleEmptySandboxRoot(t *testing.T) {
 	senders := map[string]gateway.FileSender{"discord": &fakeSender{}}
-	_, err := Handle(context.Background(), nil, senders, "dep", "discord", "discord",
+	_, _, err := Handle(context.Background(), nil, senders, "dep", "discord", "discord",
 		gateway.OutboundDestination{ExternalID: "u"}, "", nil, "report.md", "")
 	if err == nil {
 		t.Fatal("Handle with empty sandbox root must fail")
 	}
 	if !strings.Contains(err.Error(), "sandbox root not configured") {
 		t.Errorf("error = %q, want sandbox root not configured", err)
+	}
+}
+
+// TestHandleReturnsResolvedPath pins that Handle reports the resolved
+// absolute path alongside the confirmation, so callers (builtin__send_file's
+// delivered-paths recording) never re-resolve the path and cannot diverge
+// from the delivery (issue #554 review: "Duplicated Delivery Setup").
+func TestHandleReturnsResolvedPath(t *testing.T) {
+	senders := map[string]gateway.FileSender{"discord": &fakeSender{}}
+	sandboxRoot, name := newSandbox(t, "report.md", "hello report")
+	_, absPath, err := Handle(context.Background(), nil, senders, "dep", "discord", "discord",
+		gateway.OutboundDestination{ExternalID: "u"}, sandboxRoot, nil, name, "")
+	if err != nil {
+		t.Fatalf("Handle error: %v", err)
+	}
+	want, werr := ResolvePath(sandboxRoot, nil, name)
+	if werr != nil {
+		t.Fatalf("ResolvePath error: %v", werr)
+	}
+	if absPath != want {
+		t.Errorf("Handle absPath = %q, want %q", absPath, want)
 	}
 }
 
@@ -482,7 +503,7 @@ func TestHandleExtraReadDirs(t *testing.T) {
 			sender.err = nil
 			db.args = nil
 			db.auditErr = nil
-			got, err := Handle(context.Background(), db, senders, "dep", "discord", "discord", dest, sandboxRoot, tc.extraReadDirs, tc.path, "")
+			got, _, err := Handle(context.Background(), db, senders, "dep", "discord", "discord", dest, sandboxRoot, tc.extraReadDirs, tc.path, "")
 			if tc.wantErr != "" {
 				if err == nil {
 					t.Fatalf("Handle = %q, want error containing %q", got, tc.wantErr)
