@@ -134,22 +134,32 @@ func (b *Bot) ensureIdentity(ctx context.Context, s *discordgo.Session) string {
 		return s.State.User.ID
 	}
 	b.idMu.Lock()
-	defer b.idMu.Unlock()
 	if b.resolvedID != "" {
-		return b.resolvedID
+		id := b.resolvedID
+		b.idMu.Unlock()
+		return id
 	}
 	if time.Since(b.lastIDRetry) < identityRetryInterval {
+		b.idMu.Unlock()
 		return ""
 	}
 	b.lastIDRetry = time.Now()
+	b.idMu.Unlock()
+
+	// The REST call runs outside the lock: a slow /users/@me must not
+	// serialize every inbound message handler that reaches this path.
+	// Concurrent callers may issue duplicate lookups; the first result to
+	// land is published and cached under the lock.
 	u, err := s.User("@me", discordgo.WithContext(ctx))
 	if err != nil || u == nil {
 		log.Printf("[discord] getMe: %v — group mention detection disabled", err)
 		return ""
 	}
+	b.idMu.Lock()
 	b.resolvedID = u.ID
+	b.idMu.Unlock()
 	log.Printf("[discord] resolved identity lazily: id=%s", u.ID)
-	return b.resolvedID
+	return u.ID
 }
 
 // NewWithSandbox creates a Discord bot with the given token, sandbox base

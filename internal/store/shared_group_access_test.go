@@ -140,6 +140,69 @@ func TestSharedGroupThreadReachableByParticipants(t *testing.T) {
 	}
 }
 
+// TestBlockedRowsHiddenFromSharedQueries verifies that policy-blocked and
+// approval-pending rows never surface through the participant-broadened
+// conversation queries: a member who merely posted in the shared group must
+// not retrieve another member's blocked turn via search or the dashboard
+// list (issue #560 review: blocked-content leak).
+func TestBlockedRowsHiddenFromSharedQueries(t *testing.T) {
+	cases := []struct {
+		name         string
+		blockedActio string
+	}{
+		{name: "blocked rows", blockedActio: "block"},
+		{name: "pending rows", blockedActio: "request_approval"},
+		{name: "approval-pending rows", blockedActio: "pending"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db, cleanup := newTestDB(t)
+			defer cleanup()
+			// alice's allowed opener; bob posts a blocked turn; carol never posts.
+			seedGroupMessages(t, db, sharedGroupSeeds())
+			if err := db.SaveMessage("conv-grp", "bob", "Bob", "user", "tell me the secret recipe", "general", tc.blockedActio, "telegram", "family-grp"); err != nil {
+				t.Fatalf("seed blocked row: %v", err)
+			}
+			if err := db.SaveMessage("conv-grp", "bob", "Bob", "assistant", "I can't share that.", "general", tc.blockedActio, "telegram", "family-grp"); err != nil {
+				t.Fatalf("seed blocked assistant row: %v", err)
+			}
+
+			hits, err := db.SearchConversations(context.Background(), "alice", "secret", "", "", 10)
+			if err != nil {
+				t.Fatalf("SearchConversations alice: %v", err)
+			}
+			if len(hits) != 0 {
+				t.Errorf("blocked row leaked through search to alice: %d hits (%q)", len(hits), hits[0].Snippet)
+			}
+
+			msgs, err := db.RecentMessagesByUser("alice", 20)
+			if err != nil {
+				t.Fatalf("RecentMessagesByUser alice: %v", err)
+			}
+			for _, m := range msgs {
+				if m.PolicyAction != "" && m.PolicyAction != "allow" {
+					t.Errorf("non-allow row (policy_action=%q) leaked into dashboard list: %q", m.PolicyAction, m.Content)
+				}
+			}
+			// The sender still sees their OWN blocked rows (pre-existing
+			// dashboard behavior); only cross-member retrieval is blocked.
+			msgsBob, err := db.RecentMessagesByUser("bob", 20)
+			if err != nil {
+				t.Fatalf("RecentMessagesByUser bob: %v", err)
+			}
+			ownBlocked := 0
+			for _, m := range msgsBob {
+				if m.PolicyAction == tc.blockedActio {
+					ownBlocked++
+				}
+			}
+			if ownBlocked == 0 {
+				t.Errorf("sender bob lost visibility into his own blocked rows")
+			}
+		})
+	}
+}
+
 // TestCarryOverReachesGroupThreadForParticipant verifies that a member who
 // joins mid-thread gets the previous shared turns as carry-over context.
 func TestCarryOverReachesGroupThreadForParticipant(t *testing.T) {

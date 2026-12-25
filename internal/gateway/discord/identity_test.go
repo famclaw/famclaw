@@ -76,6 +76,63 @@ func TestEnsureIdentityLazyResolution(t *testing.T) {
 	}
 }
 
+// TestEnsureIdentityDoesNotHoldLockOverNetworkCall covers the review finding
+// that ensureIdentity held idMu across the blocking /users/@me call, so a
+// slow response serialized every other inbound handler that reached the
+// path. The lock now guards only the cached reads/writes: a second caller
+// must return (throttled) while the first call is still in flight.
+func TestEnsureIdentityDoesNotHoldLockOverNetworkCall(t *testing.T) {
+	release := make(chan struct{})
+	entered := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		entered <- struct{}{}
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"4242","username":"fambot"}`))
+	}))
+	defer srv.Close()
+
+	prev := discordgo.EndpointUsers
+	discordgo.EndpointUsers = srv.URL + "/users/"
+	t.Cleanup(func() { discordgo.EndpointUsers = prev })
+
+	sess, err := discordgo.New("Bot tok")
+	if err != nil {
+		t.Fatalf("discordgo.New: %v", err)
+	}
+	b := NewWithSandbox("tok", t.TempDir(), "conversation")
+
+	done := make(chan string, 1)
+	go func() { done <- b.ensureIdentity(context.Background(), sess) }()
+
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first identity call never reached the server")
+	}
+
+	// The first call is blocked mid-flight; a second caller must not wait
+	// on the mutex (throttled retry returns "" immediately).
+	second := make(chan string, 1)
+	go func() { second <- b.ensureIdentity(context.Background(), sess) }()
+	select {
+	case got := <-second:
+		if got != "" {
+			t.Fatalf("second caller got %q while first call in flight, want throttled empty", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("second caller blocked behind the in-flight network call (lock held over network)")
+	}
+
+	close(release)
+	if got := <-done; got != "4242" {
+		t.Fatalf("first caller got %q, want resolved id", got)
+	}
+	if got := b.ensureIdentity(context.Background(), sess); got != "4242" {
+		t.Fatalf("cached botID lost after release, got %q", got)
+	}
+}
+
 // TestEnsureIdentityLogsRejection covers the companion finding that a failed
 // lazy resolution logged a bare nil/empty error, hiding the reason group
 // mention gating was disabled.

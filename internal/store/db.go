@@ -1304,7 +1304,10 @@ func (d *DB) PreviousConversationTail(ctx context.Context, userName, gateway, ch
 
 // RecentMessagesByUser returns the most recent messages for a specific user across all conversations.
 // Scope follows conversationAccessPredicate: the user's own conversations plus
-// shared group threads they participated in.
+// shared group threads they participated in. Rows recorded under a
+// non-allow policy_action (block / pending / request_approval / error) are
+// excluded, so a participant never retrieves another member's blocked turn
+// through the dashboard view.
 func (d *DB) RecentMessagesByUser(userName string, limit int) ([]*Message, error) {
 	rows, err := d.sql.Query(`
 		SELECT m.id, m.conversation_id, m.role, m.content, m.gateway,
@@ -1312,7 +1315,8 @@ func (d *DB) RecentMessagesByUser(userName string, limit int) ([]*Message, error
 		FROM messages m
 		JOIN conversations c ON c.id = m.conversation_id
 		WHERE `+conversationAccessPredicate+`
-		ORDER BY m.created_at DESC LIMIT ?`, userName, userName, limit)
+		  AND (m.user_name = ? OR COALESCE(m.policy_action,'') IN ('', 'allow'))
+		ORDER BY m.created_at DESC LIMIT ?`, userName, userName, userName, limit)
 	if err != nil {
 		return nil, err
 	}
