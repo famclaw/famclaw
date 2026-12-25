@@ -103,7 +103,10 @@ func (b *Bot) resolveIdentity(ctx context.Context) {
 	u := fmt.Sprintf("%s/bot%s/getMe", b.endpoint, b.token)
 	req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
 	if err != nil {
-		log.Printf("[telegram] getMe request: %v — group mention detection disabled", err)
+		// A malformed endpoint makes NewRequestWithContext return a
+		// *url.Error whose message embeds the full URL — including the bot
+		// token — so redact it exactly like the Do branch below.
+		log.Printf("[telegram] getMe request: %v — group mention detection disabled", notify.RedactWebhookURLInError(err))
 		return
 	}
 	resp, err := b.client.Do(req)
@@ -284,12 +287,12 @@ func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg
 				// Download the photo file
 				fileInfo, err := b.getFile(ctx, photoSize.FileID)
 				if err != nil {
-					log.Printf("[telegram] failed to get file info: %v", err)
+					log.Printf("[telegram] failed to get file info: %v", notify.RedactWebhookURLInError(err))
 				} else if fileInfo != nil {
 					// Download the actual file data
 					origData, err := b.downloadFile(ctx, fileInfo.FilePath, 0)
 					if err != nil {
-						log.Printf("[telegram] failed to download file: %v", err)
+						log.Printf("[telegram] failed to download file: %v", notify.RedactWebhookURLInError(err))
 					} else {
 						// Downscale before sending so large photos fit the
 						// LLM's vision limits and the byte cap (same flow as
@@ -334,11 +337,11 @@ func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg
 			if u.Message.Voice != nil {
 				fileInfo, err := b.getFile(ctx, u.Message.Voice.FileID)
 				if err != nil {
-					log.Printf("[telegram] failed to get voice file info: %v", err)
+					log.Printf("[telegram] failed to get voice file info: %v", notify.RedactWebhookURLInError(err))
 				} else if fileInfo != nil {
 					voiceData, err := b.downloadFile(ctx, fileInfo.FilePath, 0)
 					if err != nil {
-						log.Printf("[telegram] failed to download voice: %v", err)
+						log.Printf("[telegram] failed to download voice: %v", notify.RedactWebhookURLInError(err))
 					} else {
 						audioData = voiceData
 						audioMimeType = "audio/ogg"
@@ -351,11 +354,11 @@ func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg
 			if audioData == nil && u.Message.Audio != nil {
 				fileInfo, err := b.getFile(ctx, u.Message.Audio.FileID)
 				if err != nil {
-					log.Printf("[telegram] failed to get audio file info: %v", err)
+					log.Printf("[telegram] failed to get audio file info: %v", notify.RedactWebhookURLInError(err))
 				} else if fileInfo != nil {
 					audioData, err = b.downloadFile(ctx, fileInfo.FilePath, 0)
 					if err != nil {
-						log.Printf("[telegram] failed to download audio: %v", err)
+						log.Printf("[telegram] failed to download audio: %v", notify.RedactWebhookURLInError(err))
 					} else {
 						audioMimeType = "audio/mpeg"
 						if u.Message.Audio.MimeType != "" {
@@ -614,7 +617,7 @@ func (b *Bot) ingestDocument(ctx context.Context, msgCtx gateway.MsgContext, doc
 	}
 	fileInfo, err := b.getFile(ctx, doc.FileID)
 	if err != nil {
-		log.Printf("[telegram] failed to get document file info for %q: %v", name, err)
+		log.Printf("[telegram] failed to get document file info for %q: %v", name, notify.RedactWebhookURLInError(err))
 		return "Received a document, but it could not be fetched from Telegram."
 	}
 	if fileInfo == nil {

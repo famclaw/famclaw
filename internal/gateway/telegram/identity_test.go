@@ -86,3 +86,31 @@ func TestResolveIdentityLogsAPIRejection(t *testing.T) {
 		t.Errorf("log does not carry the API's rejection reason: %q", out)
 	}
 }
+
+// TestResolveIdentityRedactsTokenOnMalformedEndpoint covers the review
+// finding that the http.NewRequestWithContext error branch logged a
+// *url.Error verbatim — its message embeds the full request URL, so a
+// mis-configured endpoint (e.g. containing a space) wrote the live bot
+// token to stderr.
+func TestResolveIdentityRedactsTokenOnMalformedEndpoint(t *testing.T) {
+	const token = "123456:AAH-secret-token-value"
+
+	b := NewWithEndpoint(token, "https://exa mple.invalid")
+
+	var buf strings.Builder
+	prevOut := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(prevOut) })
+
+	b.resolveIdentity(context.Background())
+	if b.botUsername != "" || b.botID != 0 {
+		t.Fatalf("identity resolved despite malformed endpoint: username=%q id=%d", b.botUsername, b.botID)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "getMe request") {
+		t.Fatalf("expected the request-build failure to be logged, got: %q", out)
+	}
+	if strings.Contains(out, token) {
+		t.Errorf("bot token leaked to log via malformed-endpoint error: %q", out)
+	}
+}
