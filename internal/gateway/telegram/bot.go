@@ -57,9 +57,12 @@ type Bot struct {
 	// botID/botUsername identify the bot itself (from getMe at startup) so
 	// group messages can be checked for @mentions / replies to the bot
 	// (issue #560). Empty username means mention detection is unavailable
-	// and group messages stay passive.
-	botID       int64
-	botUsername string
+	// and group messages stay passive. lastGetMeRetry throttles the lazy
+	// re-resolution retry so a transient startup failure does not silence
+	// groups for the whole process lifetime.
+	botID          int64
+	botUsername    string
+	lastGetMeRetry time.Time
 }
 
 // defaultEndpoint is the public Telegram Bot API host.
@@ -123,18 +126,41 @@ func (b *Bot) resolveIdentity(ctx context.Context) {
 	log.Printf("[telegram] connected as @%s", b.botUsername)
 }
 
+// identityRetryInterval throttles lazy getMe retries: a startup failure
+// must not silence group mention detection for the whole process
+// lifetime, but a persistently failing endpoint must not be hit on
+// every inbound message either.
+const identityRetryInterval = 5 * time.Minute
+
+// ensureIdentity retries a failed startup getMe (throttled) so a transient
+// error — DNS blip, rate limit, momentary rejection — does not leave the
+// bot unable to detect mentions in group chats until restart.
+func (b *Bot) ensureIdentity(ctx context.Context) {
+	if b.botUsername != "" || b.botID != 0 {
+		return
+	}
+	if time.Since(b.lastGetMeRetry) < identityRetryInterval {
+		return
+	}
+	b.lastGetMeRetry = time.Now()
+	b.resolveIdentity(ctx)
+}
+
 // mentionsBot reports whether a Telegram message addresses the bot: a
 // "mention" entity matching @botUsername (case-insensitive), a
 // "text_mention" entity for the bot's user, or a plain-text @botUsername
-// token (covers clients that deliver no entities).
-func mentionsBot(m *tgMessage, username string, botID int64) bool {
+// token (covers clients that deliver no entities). text is the message's
+// resolved content (Text or Caption for media) — entity offsets and the
+// plain-text fallback are evaluated against the same string that gets
+// stripped and sent, so a mention in a photo caption counts too.
+func mentionsBot(m *tgMessage, text, username string, botID int64) bool {
 	for _, e := range m.Entities {
 		switch e.Type {
 		case "mention":
-			if username == "" || e.Offset < 0 || e.Length <= 0 || e.Offset+e.Length > len(m.Text) {
+			if username == "" || e.Offset < 0 || e.Length <= 0 || e.Offset+e.Length > len(text) {
 				continue
 			}
-			if strings.EqualFold(m.Text[e.Offset:e.Offset+e.Length], "@"+username) {
+			if strings.EqualFold(text[e.Offset:e.Offset+e.Length], "@"+username) {
 				return true
 			}
 		case "text_mention":
@@ -143,7 +169,7 @@ func mentionsBot(m *tgMessage, username string, botID int64) bool {
 			}
 		}
 	}
-	return plainTextMentionsBot(m.Text, username)
+	return plainTextMentionsBot(text, username)
 }
 
 // plainTextMentionsBot reports whether text contains an @username token
@@ -376,8 +402,14 @@ func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg
 			}
 			// Mention/reply gating input (issue #560): detect whether the
 			// message addresses the bot and strip the @mention token so
-			// the prompt doesn't carry "@bot" noise.
-			mentioned := mentionsBot(u.Message, b.botUsername, b.botID)
+			// the prompt doesn't carry "@bot" noise. Detection runs
+			// against the resolved content so mentions in media captions
+			// count. If startup getMe failed, retry lazily (throttled) so
+			// a transient error doesn't silence groups until restart.
+			if isGroup {
+				b.ensureIdentity(ctx)
+			}
+			mentioned := mentionsBot(u.Message, content, b.botUsername, b.botID)
 			if mentioned {
 				content = stripBotMentions(content, b.botUsername)
 			}

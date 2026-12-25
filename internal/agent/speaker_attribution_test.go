@@ -69,3 +69,19 @@ func TestBuildMessagesSpeakerAttribution(t *testing.T) {
 		t.Errorf("group rendering = %q", got)
 	}
 }
+
+// TestCarryoverBlockKeepsSpeakerAttribution covers the review finding that
+// carried-over rows lost speaker attribution after a conversation rollover.
+func TestCarryoverBlockKeepsSpeakerAttribution(t *testing.T) {
+	carryover := []*store.Message{
+		{Role: "user", Sender: "Emma", Content: "what links did you find last night"},
+		{Role: "assistant", Content: "I found three links"},
+	}
+	blk := renderCarryoverContext(carryover)
+	if !strings.Contains(blk, "user: Emma: what links did you find last night") {
+		t.Errorf("carryover block lost speaker attribution:\n%s", blk)
+	}
+	if !strings.Contains(blk, "assistant: I found three links") {
+		t.Errorf("assistant carryover row changed:\n%s", blk)
+	}
+}

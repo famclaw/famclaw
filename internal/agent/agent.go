@@ -2665,7 +2665,7 @@ func renderCarryoverContext(carryover []*store.Message) string {
 		for _, tag := range carryoverNeutralizedTags {
 			content = strings.ReplaceAll(content, tag, "[carried-over tag removed]")
 		}
-		fmt.Fprintf(&b, "%s: %s\n", m.Role, content)
+		fmt.Fprintf(&b, "%s: %s\n", m.Role, withSpeakerPrefix(m.Sender, content))
 	}
 	b.WriteString("</earlier_conversation>")
 	return b.String()

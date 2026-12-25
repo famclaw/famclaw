@@ -29,6 +29,7 @@ func TestMentionsBotEntities(t *testing.T) {
 	tests := []struct {
 		name     string
 		msg      tgMessage
+		text     string // resolved content passed to mentionsBot; defaults to msg.Text
 		username string
 		botID    int64
 		want     bool
@@ -69,10 +70,21 @@ func TestMentionsBotEntities(t *testing.T) {
 			username: "fambot",
 			want:     true,
 		},
+		{
+			name:     "mention in media caption counts",
+			msg:      tgMessage{Caption: "@fambot what is this?"},
+			text:     "@fambot what is this?",
+			username: "fambot",
+			want:     true,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := mentionsBot(&tc.msg, tc.username, tc.botID); got != tc.want {
+			text := tc.text
+			if text == "" {
+				text = tc.msg.Text
+			}
+			if got := mentionsBot(&tc.msg, text, tc.username, tc.botID); got != tc.want {
 				t.Errorf("mentionsBot = %v, want %v", got, tc.want)
 			}
 		})

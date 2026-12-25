@@ -390,18 +390,52 @@ func (b *Bot) handleMessage(ctx context.Context, e *events.Message, handleMsg fu
 }
 
 // mentionsByTriggerName reports whether text contains the configured
-// trigger name (case-insensitive). An empty triggerName never matches —
-// only replies to the bot trigger in that case.
+// trigger name as a standalone token (case-insensitive, word boundaries
+// required — trigger "fam" must not match "family"). An empty triggerName
+// never matches; only replies to the bot trigger in that case.
 func mentionsByTriggerName(text, triggerName string) bool {
 	if triggerName == "" {
 		return false
 	}
-	return strings.Contains(strings.ToLower(text), strings.ToLower(triggerName))
+	return containsWordFold(text, triggerName)
 }
 
-// stripTriggerName removes case-insensitive occurrences of triggerName
-// from text and tidies the whitespace left behind, so the prompt carries
-// the question text only (issue #560).
+// containsWordFold reports whether needle occurs in haystack as a
+// standalone token (case-insensitive), so "famclaw" does not match
+// "famclawson" or "the famclaw docs".
+func containsWordFold(haystack, needle string) bool {
+	tok := strings.ToLower(needle)
+	lowered := strings.ToLower(haystack)
+	start := 0
+	for {
+		rel := strings.Index(lowered[start:], tok)
+		if rel < 0 {
+			return false
+		}
+		i := start + rel
+		end := i + len(tok)
+		leftOK := i == 0 || !isTriggerWordChar(haystack[i-1])
+		rightOK := end == len(haystack) || !isTriggerWordChar(haystack[end])
+		if leftOK && rightOK {
+			return true
+		}
+		start = end
+	}
+}
+
+// isTriggerWordChar reports whether c continues a word, used as the
+// boundary guard for trigger matching.
+func isTriggerWordChar(c byte) bool {
+	return c == '_' ||
+		(c >= '0' && c <= '9') ||
+		(c >= 'a' && c <= 'z') ||
+		(c >= 'A' && c <= 'Z')
+}
+
+// stripTriggerName removes standalone case-insensitive occurrences of
+// triggerName from text and tidies the whitespace left behind, so the
+// prompt carries the question text only (issue #560). Tokens embedded
+// in longer words ("famclawson") are kept verbatim.
 func stripTriggerName(text, triggerName string) string {
 	if triggerName == "" {
 		return text
@@ -413,9 +447,15 @@ func stripTriggerName(text, triggerName string) string {
 	i := 0
 	for i < len(text) {
 		if rel := strings.Index(lowered[i:], tok); rel >= 0 {
-			b.WriteString(text[i : i+rel])
-			i += rel + len(tok)
-			continue
+			start := i + rel
+			end := start + len(tok)
+			leftOK := start == 0 || !isTriggerWordChar(text[start-1])
+			rightOK := end == len(text) || !isTriggerWordChar(text[end])
+			if leftOK && rightOK {
+				b.WriteString(text[i:start])
+				i = end
+				continue
+			}
 		}
 		b.WriteByte(text[i])
 		i++
