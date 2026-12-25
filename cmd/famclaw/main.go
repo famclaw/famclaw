@@ -992,6 +992,7 @@ func main() {
 			Endpoint:         cfg.Tools.Browser.Endpoint,
 			IdleTimeout:      time.Duration(cfg.Tools.Browser.IdleSec) * time.Second,
 			SnapshotMaxChars: cfg.Tools.Browser.SnapshotMaxChars,
+			StateDir:         cfg.Tools.Browser.StateDir,
 		})
 		if err != nil {
 			log.Fatalf("Browser pool: %v", err)

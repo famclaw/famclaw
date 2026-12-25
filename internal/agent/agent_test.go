@@ -425,6 +425,38 @@ func (m *mockSender) Send(ctx context.Context, chatID string, text string) error
 
 // TestHandleSpawnAgent_TimeoutCap verifies the explicit timeout_seconds arg is
 // capped at subagentMaxTimeoutSec (1800s) and lower bounds default to 300s.
+// TestHandleSpawnAgent_NonStringPresetRejected verifies that a non-string
+// preset argument (easy for an LLM to produce, e.g. an array) is surfaced as
+// an error instead of being silently dropped and falling back to the
+// default ["web_fetch"] allowlist.
+func TestHandleSpawnAgent_NonStringPresetRejected(t *testing.T) {
+	a := &Agent{
+		user: &config.UserConfig{Name: "testuser", Role: "parent"},
+		cfg: &config.Config{
+			Users: []config.UserConfig{{Name: "testuser", Role: "parent"}},
+		},
+		scheduler: subagent.NewScheduler(2),
+	}
+
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+	}{
+		{"array preset", map[string]any{"prompt": "do the thing", "preset": []any{"research"}}},
+		{"numeric preset", map[string]any{"prompt": "do the thing", "preset": float64(2)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := a.handleSpawnAgent(context.Background(), tc.args)
+			if err == nil {
+				t.Fatal("expected error for non-string preset, got nil")
+			}
+			if !strings.Contains(err.Error(), "preset") {
+				t.Errorf("error should mention the preset argument, got: %v", err)
+			}
+		})
+	}
+}
+
 func TestHandleSpawnAgent_TimeoutCap(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -494,7 +526,7 @@ func TestBuildMessages_DefaultUsesPromptBuilder(t *testing.T) {
 		},
 	}
 	a := &Agent{cfg: cfg, user: &cfg.Users[0]}
-	msgs := a.buildMessages(context.Background(), nil, nil, "hi", nil)
+	msgs := a.buildMessages(context.Background(), nil, nil, "hi", nil, nil)
 	if len(msgs) < 1 || msgs[0].Role != "system" {
 		t.Fatalf("first message must be system, got %+v", msgs)
 	}
@@ -517,7 +549,7 @@ func TestBuildMessages_OperatorOverrideKept(t *testing.T) {
 		},
 	}
 	a := &Agent{cfg: cfg, user: &cfg.Users[0]}
-	msgs := a.buildMessages(context.Background(), nil, nil, "hi", nil)
+	msgs := a.buildMessages(context.Background(), nil, nil, "hi", nil, nil)
 	sys := msgs[0].Content
 	if !strings.HasPrefix(sys, "You are a pirate.") {
 		t.Errorf("operator override should be verbatim at start, got: %q", sys)
@@ -540,7 +572,7 @@ func TestBuildMessages_OperatorOverrideIncludesCapabilities(t *testing.T) {
 			{Name: "builtin__spawn_agent", Source: "builtin"},
 		},
 	}
-	msgs := a.buildMessages(context.Background(), nil, nil, "hi", nil)
+	msgs := a.buildMessages(context.Background(), nil, nil, "hi", nil, nil)
 	sys := msgs[0].Content
 
 	// The custom operator prompt must still take effect verbatim.
@@ -2088,7 +2120,7 @@ func TestBuildMessagesContextWindow(t *testing.T) {
 	currentMessage := "Current user message"
 
 	// Call buildMessages.
-	msgs := agent.buildMessages(context.Background(), history, nil, currentMessage, nil)
+	msgs := agent.buildMessages(context.Background(), history, nil, currentMessage, nil, nil)
 
 	// Verify that the system prompt is present (first message).
 	if len(msgs) == 0 {
@@ -2283,7 +2315,7 @@ func TestBuildMessagesMultimodal(t *testing.T) {
 			},
 		},
 	}
-	msgs := a.buildMessages(context.Background(), nil, nil, "what is in this picture", nil)
+	msgs := a.buildMessages(context.Background(), nil, nil, "what is in this picture", nil, nil)
 
 	if len(msgs) < 2 {
 		t.Fatalf("expected system + user messages, got %d", len(msgs))
@@ -2338,7 +2370,7 @@ func TestBuildMessagesTextOnlyUnchanged(t *testing.T) {
 		},
 	}
 	a := &Agent{cfg: cfg, user: &cfg.Users[0]} // msgContext has nil Attachments
-	msgs := a.buildMessages(context.Background(), nil, nil, "hello world", nil)
+	msgs := a.buildMessages(context.Background(), nil, nil, "hello world", nil, nil)
 
 	userMsg := msgs[len(msgs)-1]
 	if userMsg.Role != "user" {
@@ -2403,7 +2435,7 @@ func TestNewAgentPropagatesMsgContext(t *testing.T) {
 	}
 
 	// End-to-end: buildMessages must consume the propagated attachments.
-	msgs := a.buildMessages(context.Background(), nil, nil, "what is this", nil)
+	msgs := a.buildMessages(context.Background(), nil, nil, "what is this", nil, nil)
 	userMsg := msgs[len(msgs)-1]
 	if len(userMsg.ContentParts) != 2 {
 		t.Fatalf("expected 2 content parts (text+image), got %d", len(userMsg.ContentParts))
@@ -2460,7 +2492,7 @@ func TestBuildMessages_InjectsFamilyStateAndUserMemory(t *testing.T) {
 
 	// Default path (SystemPrompt empty → prompt.Build).
 	t.Run("default_path", func(t *testing.T) {
-		msgs := a.buildMessages(ctx, nil, nil, "hi", nil)
+		msgs := a.buildMessages(ctx, nil, nil, "hi", nil, nil)
 		sys := msgs[0].Content
 		for _, want := range wantContains {
 			if !strings.Contains(sys, want) {
@@ -2479,7 +2511,7 @@ func TestBuildMessages_InjectsFamilyStateAndUserMemory(t *testing.T) {
 			},
 		}
 		a2 := &Agent{cfg: overrideCfg, familyState: fs, userMemory: um, user: &overrideCfg.Users[0]}
-		msgs := a2.buildMessages(ctx, nil, nil, "hi", nil)
+		msgs := a2.buildMessages(ctx, nil, nil, "hi", nil, nil)
 		sys := msgs[0].Content
 		if !strings.HasPrefix(sys, "custom override") {
 			t.Errorf("override path should start with custom prompt, got: %q", sys)
@@ -2488,6 +2520,88 @@ func TestBuildMessages_InjectsFamilyStateAndUserMemory(t *testing.T) {
 			if !strings.Contains(sys, want) {
 				t.Errorf("override-path system prompt missing %q:\n%s", want, sys)
 			}
+		}
+	})
+}
+
+func TestBuildMessages_InjectsFamilyContextWithoutToolCall(t *testing.T) {
+	// Issue #553: stored on-demand family facts (pets, important_dates, …)
+	// ride in every turn's system prompt as a compact <family_context>
+	// block, so the model does not need to call get_family_state for basic
+	// family awareness. Verified on both prompt paths.
+	db, fs, _ := seedStores(t)
+	defer db.Close()
+
+	ctx := context.Background()
+	for _, f := range []familystate.Fact{
+		{Category: "pets", Subject: "family", Label: "Stella", Value: "cat", CreatedBy: "dep"},
+		{Category: "important_dates", Subject: "leo", Label: "birthday", Value: "March 3", CreatedBy: "dep"},
+		// Orphan subject: filtered by knownSubjects (existing visibility rule).
+		{Category: "pets", Subject: "ghost", Label: "Rex", Value: "dog", CreatedBy: "dep"},
+	} {
+		if err := fs.UpsertFact(ctx, &f); err != nil {
+			t.Fatalf("seed fact: %v", err)
+		}
+	}
+
+	cfg := &config.Config{
+		Users: []config.UserConfig{
+			{Name: "dep", DisplayName: "Dep", Role: "parent"},
+			{Name: "leo", DisplayName: "Leo", Role: "child", AgeGroup: "age_13_17"},
+		},
+	}
+	a := &Agent{cfg: cfg, familyState: fs, user: &cfg.Users[0]}
+
+	wantContains := []string{"<family_context>", "Stella", "cat", "March 3"}
+	notWant := []string{"Rex"} // orphan subject must not leak into any prompt
+
+	t.Run("default_path", func(t *testing.T) {
+		msgs := a.buildMessages(ctx, nil, nil, "hi", nil, nil)
+		sys := msgs[0].Content
+		for _, want := range wantContains {
+			if !strings.Contains(sys, want) {
+				t.Errorf("default-path system prompt missing %q:\n%s", want, sys)
+			}
+		}
+		for _, nw := range notWant {
+			if strings.Contains(sys, nw) {
+				t.Errorf("default-path system prompt must not contain %q:\n%s", nw, sys)
+			}
+		}
+	})
+
+	t.Run("override_path", func(t *testing.T) {
+		overrideCfg := &config.Config{
+			LLM: config.LLMConfig{SystemPrompt: "custom override"},
+			Users: []config.UserConfig{
+				{Name: "dep", DisplayName: "Dep", Role: "parent"},
+				{Name: "leo", DisplayName: "Leo", Role: "child", AgeGroup: "age_13_17"},
+			},
+		}
+		a2 := &Agent{cfg: overrideCfg, familyState: fs, user: &overrideCfg.Users[0]}
+		msgs := a2.buildMessages(ctx, nil, nil, "hi", nil, nil)
+		sys := msgs[0].Content
+		for _, want := range wantContains {
+			if !strings.Contains(sys, want) {
+				t.Errorf("override-path system prompt missing %q:\n%s", want, sys)
+			}
+		}
+		for _, nw := range notWant {
+			if strings.Contains(sys, nw) {
+				t.Errorf("override-path system prompt must not contain %q:\n%s", nw, sys)
+			}
+		}
+	})
+
+	t.Run("child_sees_same_household_facts", func(t *testing.T) {
+		// Household facts are shared family scope (same visibility as the
+		// get_family_state tool, which is open to every role); only orphan
+		// subjects are filtered.
+		child := &Agent{cfg: cfg, familyState: fs, user: &cfg.Users[1]}
+		msgs := child.buildMessages(ctx, nil, nil, "hi", nil, nil)
+		sys := msgs[0].Content
+		if !strings.Contains(sys, "<family_context>") || !strings.Contains(sys, "Stella") {
+			t.Errorf("child prompt missing household facts:\n%s", sys)
 		}
 	})
 }
@@ -2501,12 +2615,15 @@ func TestBuildMessages_NilStoresOmitsInjection(t *testing.T) {
 		},
 	}
 	a := &Agent{cfg: cfg, user: &cfg.Users[0]}
-	msgs := a.buildMessages(context.Background(), nil, nil, "hi", nil)
+	msgs := a.buildMessages(context.Background(), nil, nil, "hi", nil, nil)
 	sys := msgs[0].Content
 	for _, tag := range []string{"<family_safety>", "<user_memory>", "Allergies:", "Preferences:"} {
 		if strings.Contains(sys, tag) {
 			t.Errorf("nil stores: system prompt should not contain %q:\n%s", tag, sys)
 		}
+	}
+	if strings.Contains(sys, "<family_context>") {
+		t.Errorf("nil stores: system prompt should not contain %q:\n%s", "<family_context>", sys)
 	}
 }
 
@@ -2522,9 +2639,9 @@ func TestBuildMessages_EmptySnapshotsOmitted(t *testing.T) {
 		},
 	}
 	a := &Agent{cfg: cfg, familyState: fs, userMemory: um, user: &cfg.Users[0]}
-	msgs := a.buildMessages(context.Background(), nil, nil, "hi", nil)
+	msgs := a.buildMessages(context.Background(), nil, nil, "hi", nil, nil)
 	sys := msgs[0].Content
-	for _, tag := range []string{"<family_safety>", "<user_memory>", "Allergies:", "Preferences:"} {
+	for _, tag := range []string{"<family_safety>", "<user_memory>", "Allergies:", "Preferences:", "<family_context>"} {
 		if strings.Contains(sys, tag) {
 			t.Errorf("empty snapshots: system prompt should not contain %q:\n%s", tag, sys)
 		}
@@ -2555,7 +2672,7 @@ func TestBuildMessages_StoreErrorOmitsSection(t *testing.T) {
 		},
 	}
 	a := &Agent{cfg: cfg, familyState: fs, userMemory: um, user: &cfg.Users[0]}
-	msgs := a.buildMessages(context.Background(), nil, nil, "hi", nil)
+	msgs := a.buildMessages(context.Background(), nil, nil, "hi", nil, nil)
 	sys := msgs[0].Content
 	for _, tag := range []string{"<family_safety>", "<user_memory>", "peanuts", "blue"} {
 		if strings.Contains(sys, tag) {
@@ -2589,7 +2706,7 @@ func TestBuildMessages_UserMemoryScoped(t *testing.T) {
 
 	// dep's prompt must contain dep's memory (blue) and NOT teo's (green).
 	aDep := &Agent{cfg: cfg, userMemory: um, user: &cfg.Users[0]}
-	sysDep := aDep.buildMessages(ctx, nil, nil, "hi", nil)[0].Content
+	sysDep := aDep.buildMessages(ctx, nil, nil, "hi", nil, nil)[0].Content
 	if !strings.Contains(sysDep, "blue") {
 		t.Errorf("dep's prompt should contain dep's memory (blue):\n%s", sysDep)
 	}
@@ -2599,7 +2716,7 @@ func TestBuildMessages_UserMemoryScoped(t *testing.T) {
 
 	// teo's prompt must contain teo's memory (green) and NOT dep's (blue).
 	aTeo := &Agent{cfg: cfg, userMemory: um, user: &cfg.Users[1]}
-	sysTeo := aTeo.buildMessages(ctx, nil, nil, "hi", nil)[0].Content
+	sysTeo := aTeo.buildMessages(ctx, nil, nil, "hi", nil, nil)[0].Content
 	if !strings.Contains(sysTeo, "green") {
 		t.Errorf("teo's prompt should contain teo's memory (green):\n%s", sysTeo)
 	}

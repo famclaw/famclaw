@@ -25,9 +25,10 @@ func SpawnAgentTool() agentcore.Tool {
 			"for it — do it yourself this turn or pass the specific tool. " +
 			"Example call: " +
 			"spawn_agent({prompt: \"find three top-rated beaches near St " +
-			"Petersburg FL using current visitor reviews\", tools: [\"web_fetch\"]}). " +
-			"Leave tools empty to default to [web_fetch]. Subagents cannot spawn " +
-			"further subagents.",
+			"Petersburg FL using current visitor reviews\", preset: \"research\"}). " +
+			"Use preset: \"research\" for web research or preset: \"browser_task\" " +
+			"for browser automation (checkout safety enforced). Leave tools empty " +
+			"to default to [web_fetch]. Subagents cannot spawn further subagents.",
 		Source: "builtin",
 		Roles:  []string{"parent"},
 		InputSchema: map[string]any{
@@ -52,7 +53,12 @@ func SpawnAgentTool() agentcore.Tool {
 				"tools": map[string]any{
 					"type":        "array",
 					"items":       map[string]any{"type": "string"},
-					"description": "Allowlist of tool names (MCP or builtin, e.g. \"web_fetch\") the subagent may call. Empty or missing defaults to [\"web_fetch\"]. Use deny_tools to remove tools from the effective allowlist.",
+					"description": "Allowlist of tool names (MCP or builtin, e.g. \"web_fetch\") the subagent may call. Empty or missing defaults to [\"web_fetch\"] unless a preset is given. Use deny_tools to remove tools from the effective allowlist.",
+				},
+				"preset": map[string]any{
+					"type":        "string",
+					"enum":        []string{PresetResearch, PresetBrowserTask},
+					"description": "Curated tool preset: 'research' = web_search, web_fetch, browser read tools, file_write, send_file; 'browser_task' = READ-ONLY browser tools (navigate, snapshot, extract, wait_for, screenshot) plus web_search, file_write, send_file — it cannot fill forms or click, so pass those tools explicitly in 'tools' for any interaction step. Ignored when 'tools' is given explicitly, but an unknown preset name is rejected either way.",
 				},
 				"deny_tools": map[string]any{
 					"type":        "array",

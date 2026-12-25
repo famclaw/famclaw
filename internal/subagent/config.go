@@ -8,6 +8,7 @@ package subagent
 type Config struct {
 	Prompt     string   // task description for the subagent
 	LLMProfile string   // explicit LLM profile to use (parent decides)
+	Preset     string   // named tool preset ("research", "browser_task"); used only when Tools is empty
 	Tools      []string // tool allowlist (empty = inherit parent's)
 	DenyTools  []string // blocklist applied after allowlist
 	MaxTurns   int      // tool loop iteration limit (default 10)

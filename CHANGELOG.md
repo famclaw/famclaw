@@ -7,6 +7,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 ### Added
 - **Auto-delivery of tool-produced files (#552).** When a tool call succeeds and its JSON output reports a `path` inside the conversation sandbox or a configured `filesend.extra_read_dirs` root — and the file exists, is regular, and passes the 25 MiB cap — the turn now delivers it automatically through the gateway's file sender if the model never called `builtin__send_file` for that exact path. Auto-delivery passes the same OPA `tool_policy` role gate as `send_file` (fail-closed), runs after the output policy gate (a blocked turn delivers nothing), is deduplicated per turn (an explicit `send_file` is never sent twice, and bounded pipeline retries cannot re-deliver), is capped at 10 files per turn as a runaway safety valve (an explicit `send_file` is never capped), reuses the same containment/size/audit path, and is logged. Extraction is narrow: only JSON-object outputs with a `path` field qualify (error and list/array payloads excluded). Disable with `filesend.auto_deliver: false`. Unrenderable local markdown image links (`![caption](/local/path)`) pointing inside those roots are stripped from the final text only when the file is in the turn's delivery plan (actually delivered, or already delivered this turn), so gateways never show a raw local path; the send runs after the output gate, so a rare transient gateway failure can leave the caption without its attachment (logged) — still better than leaking the raw path.
 
+## v0.20.0 — 2026-12-24
+
+### Added
+- **Always-on compact `<family_context>` prompt summary (#555, closes #553).** Injects a bounded, role-filtered, delimiter-neutralized summary of stored `family_facts` and configured family members into the system prompt on every turn so household context is available immediately without requiring an extra tool call.
+- **Subagent task presets for `spawn_agent` (#562, closes #547).** Adds curated `preset` support (`research`, `browser_task`) to `spawn_agent` so delegated tasks automatically receive the right read-only/browser tool allowlists instead of falling back to `web_fetch`-only.
+- **Persistent per-user browser `storageState` (#563, closes #548).** Optional per-user Playwright storage-state persistence saves cookies and localStorage across idle timeouts and restarts using sanitized per-user paths, avoiding repeated re-logins in multi-step web workflows.
+
+### Fixed
+- **Deferred MCP tool pre-activation & stale skip-banner suppression (#551, closes #550).** Keyword-triggered skills now pre-activate matching role-allowed deferred MCP tool groups, calling an unactivated deferred tool returns actionable `builtin__activate_tools` guidance instead of a dead-end `unknown tool` error, and recovering from an initial skip in the same turn no longer emits a stale `"Some requested actions couldn't be run."` banner.
+
 ## v0.19.0 — 2026-12-24
 
 ### Added

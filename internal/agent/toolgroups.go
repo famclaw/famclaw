@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/famclaw/famclaw/internal/agentcore"
+	"github.com/famclaw/famclaw/internal/skillbridge"
 )
 
 // Progressive tool disclosure (issue #540).
@@ -290,6 +291,78 @@ func (a *Agent) activateDeferredByName(turn *agentcore.Turn, deferred []agentcor
 		}
 	}
 	return "", false
+}
+
+// preactivateGroupsForSkills is the issue #550 fix: when a skill is
+// injected into the turn's prompt and its name matches a deferred group
+// (skill "records" ↔ group "mcp:records", or an exact group-name match;
+// matching is case- and whitespace-insensitive), that group's tools are
+// appended to the live turn immediately. The
+// model can then call the skill's tools in the same turn instead of
+// hitting an unknown-tool skip and having to discover activate_tools
+// first. Only groups already present in the role-filtered deferred set
+// are activated, so this can never widen what a role may call; OPA
+// per-call policy gating is untouched. Returns the names of groups that
+// actually changed the turn's tool set (stable, sorted order).
+func preactivateGroupsForSkills(turn *agentcore.Turn, deferred []agentcore.Tool, skills []*skillbridge.Skill) []string {
+	if turn == nil || len(deferred) == 0 || len(skills) == 0 {
+		return nil
+	}
+	available := groupDeferred(deferred)
+	if len(available) == 0 {
+		return nil
+	}
+
+	// Match is case- and whitespace-insensitive on both sides so a skill
+	// named "Records" or " records " still fires against group "mcp:records".
+	normalized := make(map[string]string, len(available))
+	for g := range available {
+		normalized[strings.ToLower(strings.TrimSpace(g))] = g
+	}
+
+	seen := make(map[string]bool, len(skills))
+	var candidates []string
+	for _, sk := range skills {
+		if sk == nil {
+			continue
+		}
+		name := strings.ToLower(strings.TrimSpace(sk.Name))
+		if name == "" {
+			continue
+		}
+		for _, g := range []string{name, mcpGroupPrefix + name} {
+			if !seen[g] {
+				seen[g] = true
+				candidates = append(candidates, g)
+			}
+		}
+	}
+	sort.Strings(candidates)
+
+	already := make(map[string]bool, len(turn.Tools))
+	for _, t := range turn.Tools {
+		already[t.Name] = true
+	}
+	var activated []string
+	for _, cand := range candidates {
+		g, ok := normalized[cand]
+		if !ok {
+			continue
+		}
+		tools := available[g]
+		changed := false
+		for _, t := range tools {
+			if !already[t.Name] {
+				already[t.Name] = true
+				turn.Tools = append(turn.Tools, t)
+				changed = true
+			}
+		}
+		if changed {
+			activated = append(activated, g)
+		}
+	}
+	return activated
 }
 
 // sortedGroupNames returns the group names of a grouping in stable order.
