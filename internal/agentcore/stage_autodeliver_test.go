@@ -85,6 +85,10 @@ func TestStageAutoDeliverFiles(t *testing.T) {
 	if err := os.WriteFile(imgPath, []byte("png-bytes"), 0o600); err != nil {
 		t.Fatalf("write fixture: %v", err)
 	}
+	spacePath := filepath.Join(outbox, "my image.png")
+	if err := os.WriteFile(spacePath, []byte("png-bytes"), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
 
 	tests := []struct {
 		name          string
@@ -149,6 +153,20 @@ func TestStageAutoDeliverFiles(t *testing.T) {
 			output:        "Here is your image: ![a cute cat](" + imgPath + ") let me know!",
 			wantDelivered: []string{imgPath},
 			wantOutput:    "Here is your image: a cute cat let me know!",
+		},
+		{
+			name:          "titled markdown image link to a delivered file is stripped",
+			toolCalls:     []ToolResult{successToolResult(`{"path":"` + imgPath + `"}`)},
+			output:        "Here is your image: ![a cute cat](" + imgPath + ` "a title")!`,
+			wantDelivered: []string{imgPath},
+			wantOutput:    "Here is your image: a cute cat!",
+		},
+		{
+			name:          "image link with a space in the path is stripped",
+			toolCalls:     []ToolResult{successToolResult(`{"path":"` + spacePath + `"}`)},
+			output:        "Here is your image: ![cat](" + spacePath + ")!",
+			wantDelivered: []string{spacePath},
+			wantOutput:    "Here is your image: cat!",
 		},
 		{
 			name:       "markdown image link outside allowed roots is preserved",
@@ -216,6 +234,7 @@ func TestStageAutoDeliverFiles(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFakeAutoDeliver()
 			f.resolveOK[imgPath] = true
+			f.resolveOK[spacePath] = true
 			if tc.denyPolicy {
 				f.policyEval.allow = false
 			}

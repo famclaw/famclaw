@@ -50,12 +50,32 @@ type autoDeliverPlanCache struct {
 // operators.
 const maxAutoDeliveriesPerTurn = 10
 
-// reLocalImageLink matches a markdown image link whose target is an absolute
-// local filesystem path. Chat gateways (Discord, Telegram, WhatsApp) cannot
-// render such links — the user would see the raw local path — so the stage
-// replaces them with their alt text when the target is a deliverable local
-// path (issue #552).
-var reLocalImageLink = regexp.MustCompile(`!\[([^\]]*)\]\((/[^)\s]+)\)`)
+// reLocalImageLink matches the shape of a markdown image link whose content
+// between the parentheses may be an absolute local filesystem path, with or
+// without an optional markdown title suffix. The absolute-path guard and the
+// normalization live in markdownLinkTarget, not in this regex: sandbox
+// containment sanitizes the gateway/identity segments, not file names, so a
+// legitimate target may contain spaces (issue #554 review: "Incomplete Link
+// Stripping"), and the model may append a markdown title.
+var reLocalImageLink = regexp.MustCompile(`!\[([^\]]*)\]\(([^)]*)\)`)
+
+// markdownLinkTarget normalizes the text between a markdown image link's
+// parentheses: it trims surrounding whitespace and, when the link carries an
+// optional title suffix — a fully quoted "title" or 'title' separated from
+// the destination by whitespace, e.g. ![cat](/abs/path/img.png "a title") —
+// drops it so the bare destination reaches Resolve. Without a title the raw
+// remainder is returned unchanged, preserving spaces inside the path.
+func markdownLinkTarget(content string) string {
+	t := strings.TrimSpace(content)
+	for _, q := range []string{`"`, "'"} {
+		if len(t) > 1 && strings.HasSuffix(t, q) {
+			if i := strings.LastIndex(t, " "+q); i >= 0 {
+				return strings.TrimSpace(t[:i])
+			}
+		}
+	}
+	return t
+}
 
 // AutoDeliverDeps carries the delivery capabilities of the auto-delivery
 // stage. Every function is injected by the caller (internal/agent), which
@@ -341,11 +361,15 @@ func stripLocalImageLinks(ctx context.Context, turn *Turn, deps AutoDeliverDeps)
 	}
 	turn.Output = reLocalImageLink.ReplaceAllStringFunc(turn.Output, func(match string) string {
 		sub := reLocalImageLink.FindStringSubmatch(match)
-		absPath, ok := deps.Resolve(sub[2])
+		target := markdownLinkTarget(sub[2])
+		if !strings.HasPrefix(target, "/") {
+			return match
+		}
+		absPath, ok := deps.Resolve(target)
 		if !ok {
 			return match
 		}
-		if _, willDeliver := strippable[absPath]; willDeliver {
+		if _, willStrip := strippable[absPath]; willStrip {
 			return sub[1]
 		}
 		return match
