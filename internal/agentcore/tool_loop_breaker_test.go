@@ -370,9 +370,9 @@ func TestReplanHint(t *testing.T) {
 		{
 			name:    "secrets in the error never reach the hint",
 			tool:    "builtin__web_fetch",
-			err:     errors.New("unauthorized: invalid api key sk-supersecret123456789 for Bearer token abcdef"),
+			err:     errors.New("unauthorized: invalid api key sk-test-1111111111111111 for Bearer token abcdef"),
 			wantHas: []string{"rejected the credentials or permission"},
-			wantNot: []string{"sk-supersecret123456789", "abcdef"},
+			wantNot: []string{"sk-test-1111111111111111", "abcdef"},
 		},
 	}
 	for _, tc := range cases {
