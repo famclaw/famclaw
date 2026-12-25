@@ -20,10 +20,10 @@ func TestHandleSearchConversations_ScopeFromAgentUser(t *testing.T) {
 	t.Cleanup(func() { _ = db.Close() })
 	ctx := context.Background()
 
-	if err := db.SaveMessage("conv-alice", "alice", "user", "planning lunch with the team", "", "", "web"); err != nil {
+	if err := db.SaveMessage("conv-alice", "alice", "", "user", "planning lunch with the team", "", "", "web"); err != nil {
 		t.Fatalf("seed alice: %v", err)
 	}
-	if err := db.SaveMessage("conv-bob", "bob", "user", "bob's secret sushi spot for lunch", "", "", "web"); err != nil {
+	if err := db.SaveMessage("conv-bob", "bob", "", "user", "bob's secret sushi spot for lunch", "", "", "web"); err != nil {
 		t.Fatalf("seed bob: %v", err)
 	}
 

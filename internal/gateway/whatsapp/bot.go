@@ -22,6 +22,7 @@ import (
 	"github.com/mdp/qrterminal/v3"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -74,6 +75,16 @@ type Bot struct {
 	// busy group chat could allocate hundreds of MB on RPi-class targets.
 	turnSem chan struct{}
 
+	// device is the paired-device store handle: its ID (set by pairing)
+	// identifies the bot's own JID so replies to the bot's messages can be
+	// detected in groups (issue #560). Nil in tests that inject a fake
+	// session. Read at event time — pairing updates it in place.
+	device *store.Device
+	// triggerName is the optional configured plain-text group trigger
+	// (e.g. "famclaw"): a group message containing it (case-insensitive)
+	// counts as a mention. Empty disables name triggering.
+	triggerName string
+
 	handlerID  uint32
 	registered bool
 }
@@ -120,7 +131,7 @@ func sessionDSN(storePath string) string {
 // New opens (creating if needed) the whatsmeow session store at storePath and
 // builds a client for it. The store holds the paired-device credentials; keep
 // it on durable storage or the family must re-scan the QR code.
-func New(storePath string) (*Bot, error) {
+func New(storePath string, triggerName string) (*Bot, error) {
 	container, err := sqlstore.New(context.Background(), "sqlite", sessionDSN(storePath), stderrLogger{})
 	if err != nil {
 		return nil, fmt.Errorf("opening WhatsApp session store: %w", err)
@@ -133,7 +144,7 @@ func New(storePath string) (*Bot, error) {
 		return nil, fmt.Errorf("getting WhatsApp device: %w", err)
 	}
 	client := whatsmeow.NewClient(device, stderrLogger{})
-	return &Bot{client: client, container: container, turnSem: make(chan struct{}, maxConcurrentTurns)}, nil
+	return &Bot{client: client, container: container, device: device, triggerName: triggerName, turnSem: make(chan struct{}, maxConcurrentTurns)}, nil
 }
 
 // Close releases the session-store SQLite handle. Called on graceful shutdown
@@ -343,12 +354,21 @@ func (b *Bot) handleMessage(ctx context.Context, e *events.Message, handleMsg fu
 		return
 	}
 	attachments := b.buildAttachments(ctx, e.Message)
+	// Mention/reply gating input (issue #560): the configured trigger name
+	// counts as a mention and is stripped from the prompt text; a reply to
+	// one of the bot's messages also triggers.
+	mentioned := mentionsByTriggerName(text, b.triggerName)
+	if mentioned {
+		text = stripTriggerName(text, b.triggerName)
+	}
 	msg := gateway.Message{
-		Gateway:     "whatsapp",
-		ExternalID:  e.Info.Sender.String(),
-		Text:        text,
-		DisplayName: e.Info.PushName,
-		Attachments: attachments,
+		Gateway:      "whatsapp",
+		ExternalID:   e.Info.Sender.String(),
+		Text:         text,
+		DisplayName:  e.Info.PushName,
+		Attachments:  attachments,
+		MentionsBot:  mentioned,
+		RepliesToBot: b.isReplyToBot(e.Message),
 	}
 	if e.Info.IsGroup {
 		msg.IsGroup = true
@@ -367,6 +387,75 @@ func (b *Bot) handleMessage(ctx context.Context, e *events.Message, handleMsg fu
 			break
 		}
 	}
+}
+
+// mentionsByTriggerName reports whether text contains the configured
+// trigger name (case-insensitive). An empty triggerName never matches —
+// only replies to the bot trigger in that case.
+func mentionsByTriggerName(text, triggerName string) bool {
+	if triggerName == "" {
+		return false
+	}
+	return strings.Contains(strings.ToLower(text), strings.ToLower(triggerName))
+}
+
+// stripTriggerName removes case-insensitive occurrences of triggerName
+// from text and tidies the whitespace left behind, so the prompt carries
+// the question text only (issue #560).
+func stripTriggerName(text, triggerName string) string {
+	if triggerName == "" {
+		return text
+	}
+	lowered := strings.ToLower(text)
+	tok := strings.ToLower(triggerName)
+	var b strings.Builder
+	b.Grow(len(text))
+	i := 0
+	for i < len(text) {
+		if rel := strings.Index(lowered[i:], tok); rel >= 0 {
+			b.WriteString(text[i : i+rel])
+			i += rel + len(tok)
+			continue
+		}
+		b.WriteByte(text[i])
+		i++
+	}
+	stripped := strings.TrimSpace(b.String())
+	for strings.Contains(stripped, "  ") {
+		stripped = strings.ReplaceAll(stripped, "  ", " ")
+	}
+	return stripped
+}
+
+// isReplyToBot reports whether the message is a reply to one of the bot's
+// own messages: WhatsApp delivers replies as extendedTextMessage with a
+// contextInfo whose participant is the quoted message's author. Comparing
+// that JID against the paired device's JID (user+server, device suffix
+// ignored) detects the reply. Without a paired device (test fakes) it is
+// false, so group messages stay passive rather than falsely triggering.
+func (b *Bot) isReplyToBot(m *waE2E.Message) bool {
+	ci := m.GetExtendedTextMessage().GetContextInfo()
+	if ci == nil || b.device == nil || b.device.ID.User == "" {
+		return false
+	}
+	return sameUserJID(ci.GetParticipant(), b.device.ID.String())
+}
+
+// sameUserJID compares two JID strings by user and server, ignoring the
+// device suffix ("1555:someDevice@s.whatsapp.net" == "1555@s.whatsapp.net").
+func sameUserJID(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	ja, err := types.ParseJID(a)
+	if err != nil {
+		return false
+	}
+	jb, err := types.ParseJID(b)
+	if err != nil {
+		return false
+	}
+	return ja.User == jb.User && ja.Server == jb.Server
 }
 
 // buildAttachments downloads supported media into base64 attachments: images

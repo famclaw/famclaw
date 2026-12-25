@@ -652,7 +652,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	// that crosses the idle boundary starts a new conversation instead of
 	// appending to a stale one.
 	conversationIDFor := func(name, fallback string) string {
-		lastConvID, lastMsg, hasLast, err := s.db.LastMessage(r.Context(), name)
+		lastConvID, lastMsg, hasLast, err := s.db.LastMessage(r.Context(), name, "web")
 		if err != nil {
 			log.Printf("[ws] %s: LastMessage error: %v — keeping fallback conversation ID", name, err)
 			return fallback

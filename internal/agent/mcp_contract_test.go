@@ -233,7 +233,7 @@ func TestMCPOnlyRetryIntentPrelude(t *testing.T) {
 	}
 	// Seed the prior failure claim in conversation history so the
 	// trailingHistoryHasFailureClaim prelude gate sees it.
-	if err := db.SaveMessage(a.convID, "parent", "assistant", "I cannot access that.", "general", "allow", a.gatewayForSave()); err != nil {
+	if err := db.SaveMessage(a.convID, "parent", "", "assistant", "I cannot access that.", "general", "allow", a.gatewayForSave()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := a.Chat(context.Background(), "Try again.", nil); err != nil {
@@ -445,10 +445,10 @@ func TestAgentChatCompressionAcrossToolRounds(t *testing.T) {
 	const convID = "compress-e2e"
 
 	// Minimal prior history so buildMessages has something to work with.
-	if err := db.SaveMessage(convID, "parent", "user", "Collect three resources.", "", "", ""); err != nil {
+	if err := db.SaveMessage(convID, "parent", "", "user", "Collect three resources.", "", "", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.SaveMessage(convID, "parent", "assistant", "I will collect them now.", "", "allow", ""); err != nil {
+	if err := db.SaveMessage(convID, "parent", "", "assistant", "I will collect them now.", "", "allow", ""); err != nil {
 		t.Fatal(err)
 	}
 
@@ -615,10 +615,10 @@ func TestAgentChatCompressionRenamedToolWithPolicies(t *testing.T) {
 
 	// Seed enough history to force compression with the tight window.
 	for i := 0; i < 6; i++ {
-		if err := db.SaveMessage(convID, "parent", "user", fmt.Sprintf("prior question %d", i), "", "", ""); err != nil {
+		if err := db.SaveMessage(convID, "parent", "", "user", fmt.Sprintf("prior question %d", i), "", "", ""); err != nil {
 			t.Fatal(err)
 		}
-		if err := db.SaveMessage(convID, "parent", "assistant", fmt.Sprintf("prior answer %d — %s", i, strings.Repeat("f", 200)), "", "allow", ""); err != nil {
+		if err := db.SaveMessage(convID, "parent", "", "assistant", fmt.Sprintf("prior answer %d — %s", i, strings.Repeat("f", 200)), "", "allow", ""); err != nil {
 			t.Fatal(err)
 		}
 	}

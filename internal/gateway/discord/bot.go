@@ -123,6 +123,47 @@ func NewWithSandbox(token string, sandboxRoot string, sandboxScope string) *Bot 
 
 func (b *Bot) Name() string { return "discord" }
 
+// botMentionTokens returns the Discord mention tokens that address the
+// user with the given ID: <@ID> and the legacy nickname form <@!ID>.
+func botMentionTokens(userID string) []string {
+	return []string{"<@!" + userID + ">", "<@" + userID + ">"}
+}
+
+// mentionsBot reports whether content contains a mention of the bot.
+func mentionsBot(content, botID string) bool {
+	if botID == "" {
+		return false
+	}
+	for _, tok := range botMentionTokens(botID) {
+		if strings.Contains(content, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+// stripBotMentions removes every bot mention token from content and
+// tidies the whitespace left behind, so the prompt carries the question
+// text only (issue #560).
+func stripBotMentions(content, botID string) string {
+	if botID == "" {
+		return content
+	}
+	// NewReplacer takes old/new PAIRS — each token must map to "" to be
+	// deleted (passing tokens alone would replace one token with another).
+	tokens := botMentionTokens(botID)
+	pairs := make([]string, 0, len(tokens)*2)
+	for _, tok := range tokens {
+		pairs = append(pairs, tok, "")
+	}
+	stripped := strings.NewReplacer(pairs...).Replace(content)
+	stripped = strings.TrimSpace(stripped)
+	for strings.Contains(stripped, "  ") {
+		stripped = strings.ReplaceAll(stripped, "  ", " ")
+	}
+	return stripped
+}
+
 // Start connects to Discord and listens for messages. Blocks until ctx is cancelled.
 func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg gateway.Message) gateway.Reply) error {
 	session, err := discordgo.New("Bot " + b.token)
@@ -150,6 +191,19 @@ func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg
 			groupID = m.ChannelID
 		}
 
+		// Mention/reply gating input (issue #560): detect whether the
+		// message addresses the bot, and strip the mention tokens so the
+		// prompt doesn't carry "@bot" noise.
+		botID := s.State.User.ID
+		mentioned := mentionsBot(m.Content, botID)
+		content := m.Content
+		if mentioned {
+			content = stripBotMentions(content, botID)
+		}
+		repliesToBot := m.ReferencedMessage != nil &&
+			m.ReferencedMessage.Author != nil &&
+			m.ReferencedMessage.Author.ID == botID
+
 		// Process attachments. msgCtx carries the conversation identity so
 		// file attachments land in the same per-conversation sandbox
 		// partition the agent's file_* tools are confined to.
@@ -164,8 +218,8 @@ func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg
 		// Construct the message text with file attachment notes
 		var parts []string
 		var messageText string
-		if m.Content != "" {
-			parts = append(parts, m.Content)
+		if content != "" {
+			parts = append(parts, content)
 		}
 		if len(fileAttachmentNotes) > 0 {
 			parts = append(parts, strings.Join(fileAttachmentNotes, "\n"))
@@ -173,13 +227,15 @@ func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg
 		messageText = strings.Join(parts, "\n\n")
 
 		msg := gateway.Message{
-			Gateway:     "discord",
-			ExternalID:  m.Author.ID,
-			Text:        messageText,
-			DisplayName: displayName,
-			GroupID:     groupID,
-			IsGroup:     isGroup,
-			Attachments: attachments,
+			Gateway:      "discord",
+			ExternalID:   m.Author.ID,
+			Text:         messageText,
+			DisplayName:  displayName,
+			GroupID:      groupID,
+			IsGroup:      isGroup,
+			Attachments:  attachments,
+			MentionsBot:  mentioned,
+			RepliesToBot: repliesToBot,
 		}
 
 		// Typing indicator. Discord's typing state expires after ~10s, so

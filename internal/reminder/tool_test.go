@@ -28,7 +28,7 @@ func newTestDB(t *testing.T) (*store.DB, func()) {
 func linkUser(t *testing.T, db *store.DB, userName, gateway, externalID string) {
 	t.Helper()
 	convID := "conv-" + userName
-	if err := db.SaveMessage(convID, userName, "user", "hi", "", "", gateway); err != nil {
+	if err := db.SaveMessage(convID, userName, "", "user", "hi", "", "", gateway); err != nil {
 		t.Fatalf("SaveMessage for %s: %v", userName, err)
 	}
 	if err := db.LinkGatewayAccount(userName, gateway, externalID); err != nil {

@@ -59,7 +59,7 @@ func Tool() agentcore.Tool {
 type DB interface {
 	GatewayAccountsByUserWithLastMsg(ctx context.Context, userName string) ([]store.GatewayAccount, error)
 	LogAudit(ctx context.Context, actorName, gateway, toolName string, args []byte) error
-	SaveMessage(convID, userName, role, content, category, policyAction, gateway string, channelKey ...string) error
+	SaveMessage(convID, userName, sender, role, content, category, policyAction, gateway string, channelKey ...string) error
 }
 
 // Handle resolves the target family member's most recent gateway and
@@ -128,7 +128,7 @@ func Handle(ctx context.Context, db DB, cfg *config.Config, senderRegistry map[s
 	// Save to the target user's conversation history so the web
 	// dashboard shows what the assistant sent.
 	convID := store.ConversationID(to, time.Time{}, false, "", time.Now())
-	_ = db.SaveMessage(convID, to, "assistant", message, "send_message", "allow", gatewayName)
+	_ = db.SaveMessage(convID, to, "", "assistant", message, "send_message", "allow", gatewayName)
 
 	return fmt.Sprintf("Message sent to %s via %s", to, gatewayName), nil
 }

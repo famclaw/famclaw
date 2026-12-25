@@ -326,12 +326,12 @@ func TestUngroundedClaimGuardEndToEnd(t *testing.T) {
 				t.Fatal(err)
 			}
 			if tc.seedUser != "" {
-				if err := db.SaveMessage("ungrounded-conv", "parent", "user", tc.seedUser, "", "", ""); err != nil {
+				if err := db.SaveMessage("ungrounded-conv", "parent", "", "user", tc.seedUser, "", "", ""); err != nil {
 					t.Fatal(err)
 				}
 			}
 			if tc.seedAsst != "" {
-				if err := db.SaveMessage("ungrounded-conv", "parent", "assistant", tc.seedAsst, "", "allow", ""); err != nil {
+				if err := db.SaveMessage("ungrounded-conv", "parent", "", "assistant", tc.seedAsst, "", "allow", ""); err != nil {
 					t.Fatal(err)
 				}
 			}

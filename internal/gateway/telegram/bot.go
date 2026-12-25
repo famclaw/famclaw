@@ -54,6 +54,12 @@ type Bot struct {
 	// "global" writes into sandboxRoot directly, "" and "conversation"
 	// write into the per-conversation partition (see internal/sandboxpath).
 	sandboxScope string
+	// botID/botUsername identify the bot itself (from getMe at startup) so
+	// group messages can be checked for @mentions / replies to the bot
+	// (issue #560). Empty username means mention detection is unavailable
+	// and group messages stay passive.
+	botID       int64
+	botUsername string
 }
 
 // defaultEndpoint is the public Telegram Bot API host.
@@ -85,8 +91,128 @@ func NewWithSandbox(token string, sandboxRoot string, sandboxScope string) *Bot 
 
 func (b *Bot) Name() string { return "telegram" }
 
+// resolveIdentity fetches the bot's own user info (id + username) once at
+// startup so group messages can be checked for @mentions / replies to the
+// bot (issue #560). Best-effort: on failure the username stays empty,
+// mention detection is off, and group messages are captured passively
+// instead of triggering turns.
+func (b *Bot) resolveIdentity(ctx context.Context) {
+	u := fmt.Sprintf("%s/bot%s/getMe", b.endpoint, b.token)
+	req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
+	if err != nil {
+		log.Printf("[telegram] getMe request: %v — group mention detection disabled", err)
+		return
+	}
+	resp, err := b.client.Do(req)
+	if err != nil {
+		log.Printf("[telegram] getMe: %v — group mention detection disabled", notify.RedactWebhookURLInError(err))
+		return
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	var result struct {
+		OK     bool   `json:"ok"`
+		Result tgUser `json:"result"`
+	}
+	if err := json.Unmarshal(body, &result); err != nil || !result.OK {
+		log.Printf("[telegram] getMe: %v — group mention detection disabled", err)
+		return
+	}
+	b.botID = result.Result.ID
+	b.botUsername = result.Result.Username
+	log.Printf("[telegram] connected as @%s", b.botUsername)
+}
+
+// mentionsBot reports whether a Telegram message addresses the bot: a
+// "mention" entity matching @botUsername (case-insensitive), a
+// "text_mention" entity for the bot's user, or a plain-text @botUsername
+// token (covers clients that deliver no entities).
+func mentionsBot(m *tgMessage, username string, botID int64) bool {
+	for _, e := range m.Entities {
+		switch e.Type {
+		case "mention":
+			if username == "" || e.Offset < 0 || e.Length <= 0 || e.Offset+e.Length > len(m.Text) {
+				continue
+			}
+			if strings.EqualFold(m.Text[e.Offset:e.Offset+e.Length], "@"+username) {
+				return true
+			}
+		case "text_mention":
+			if botID != 0 && e.User != nil && e.User.ID == botID {
+				return true
+			}
+		}
+	}
+	return plainTextMentionsBot(m.Text, username)
+}
+
+// plainTextMentionsBot reports whether text contains an @username token
+// (case-insensitive, with a username-character boundary so "@botnameX"
+// does not count as a mention of "@botname").
+func plainTextMentionsBot(text, username string) bool {
+	if username == "" {
+		return false
+	}
+	tok := strings.ToLower("@" + username)
+	lowered := strings.ToLower(text)
+	start := 0
+	for {
+		rel := strings.Index(lowered[start:], tok)
+		if rel < 0 {
+			return false
+		}
+		i := start + rel
+		end := i + len(tok)
+		if end == len(text) || !isTelegramUsernameChar(text[end]) {
+			return true
+		}
+		start = end
+	}
+}
+
+// isTelegramUsernameChar reports whether c continues a Telegram username
+// (usernames are [A-Za-z0-9_]).
+func isTelegramUsernameChar(c byte) bool {
+	return c == '_' ||
+		(c >= '0' && c <= '9') ||
+		(c >= 'a' && c <= 'z') ||
+		(c >= 'A' && c <= 'Z')
+}
+
+// stripBotMentions removes every @botUsername token from text and tidies
+// the whitespace left behind, so the prompt carries the question text
+// only (issue #560). Tokens embedded in longer usernames are kept.
+func stripBotMentions(text, username string) string {
+	if username == "" {
+		return text
+	}
+	tok := strings.ToLower("@" + username)
+	lowered := strings.ToLower(text)
+	var b strings.Builder
+	b.Grow(len(text))
+	i := 0
+	for i < len(text) {
+		if rel := strings.Index(lowered[i:], tok); rel >= 0 {
+			end := i + rel + len(tok)
+			if end == len(text) || !isTelegramUsernameChar(text[end]) {
+				b.WriteString(text[i : i+rel])
+				i = end
+				continue
+			}
+		}
+		b.WriteByte(text[i])
+		i++
+	}
+	stripped := strings.TrimSpace(b.String())
+	for strings.Contains(stripped, "  ") {
+		stripped = strings.ReplaceAll(stripped, "  ", " ")
+	}
+	return stripped
+}
+
 // Start begins long-polling for updates. Blocks until ctx is cancelled.
 func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg gateway.Message) gateway.Reply) error {
+	b.resolveIdentity(ctx)
 	offset := 0
 	for {
 		select {
@@ -248,6 +374,15 @@ func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg
 			if content == "" {
 				content = u.Message.Caption
 			}
+			// Mention/reply gating input (issue #560): detect whether the
+			// message addresses the bot and strip the @mention token so
+			// the prompt doesn't carry "@bot" noise.
+			mentioned := mentionsBot(u.Message, b.botUsername, b.botID)
+			if mentioned {
+				content = stripBotMentions(content, b.botUsername)
+			}
+			repliesToBot := u.Message.ReplyToMessage != nil &&
+				u.Message.ReplyToMessage.From.ID == b.botID
 			if content != "" {
 				parts = append(parts, content)
 			}
@@ -256,13 +391,15 @@ func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg
 			}
 
 			msg := gateway.Message{
-				Gateway:     "telegram",
-				ExternalID:  msgCtx.ExternalID,
-				Text:        strings.Join(parts, "\n\n"),
-				DisplayName: displayName,
-				GroupID:     groupID,
-				IsGroup:     isGroup,
-				Attachments: attachments,
+				Gateway:      "telegram",
+				ExternalID:   msgCtx.ExternalID,
+				Text:         strings.Join(parts, "\n\n"),
+				DisplayName:  displayName,
+				GroupID:      groupID,
+				IsGroup:      isGroup,
+				Attachments:  attachments,
+				MentionsBot:  mentioned,
+				RepliesToBot: repliesToBot,
 			}
 
 			// Typing indicator. Telegram's chat action expires after ~5s,
@@ -341,14 +478,25 @@ type tgUpdate struct {
 }
 
 type tgMessage struct {
-	Chat     tgChat      `json:"chat"`
-	From     tgUser      `json:"from"`
-	Text     string      `json:"text"`
-	Caption  string      `json:"caption,omitempty"`
-	Photo    []tgPhoto   `json:"photo,omitempty"`
-	Voice    *tgVoice    `json:"voice,omitempty"`
-	Audio    *tgAudio    `json:"audio,omitempty"`
-	Document *tgDocument `json:"document,omitempty"`
+	Chat           tgChat      `json:"chat"`
+	From           tgUser      `json:"from"`
+	Text           string      `json:"text"`
+	Caption        string      `json:"caption,omitempty"`
+	Photo          []tgPhoto   `json:"photo,omitempty"`
+	Voice          *tgVoice    `json:"voice,omitempty"`
+	Audio          *tgAudio    `json:"audio,omitempty"`
+	Document       *tgDocument `json:"document,omitempty"`
+	Entities       []tgEntity  `json:"entities,omitempty"`
+	ReplyToMessage *tgMessage  `json:"reply_to_message,omitempty"`
+}
+
+// tgEntity is a Telegram message entity. Only the fields needed for
+// mention detection are decoded (issue #560).
+type tgEntity struct {
+	Type   string  `json:"type"`
+	Offset int     `json:"offset"`
+	Length int     `json:"length"`
+	User   *tgUser `json:"user,omitempty"`
 }
 
 // tgDocument represents a generic file attached to a Telegram message

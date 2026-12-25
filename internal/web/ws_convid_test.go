@@ -131,7 +131,7 @@ func waitForUserMessage(t *testing.T, deps *joinSecurityDeps, userName, content 
 	ctx := context.Background()
 	var lastErr error
 	for i := 0; i < 100; i++ {
-		convID, _, hasLast, err := deps.db.LastMessage(ctx, userName)
+		convID, _, hasLast, err := deps.db.LastMessage(ctx, userName, "web")
 		if err == nil && hasLast {
 			msgs, histErr := deps.db.GetConversationHistory(convID, 50)
 			if histErr == nil {

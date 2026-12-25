@@ -236,9 +236,131 @@ func (r *Router) Handle(ctx context.Context, msg Message) Reply {
 		return Reply{Text: identity.UnknownAccountMessage(), PolicyAction: "onboarding"}
 	}
 
+	// ── Group mention gate ────────────────────────────────────────────────
+	// In group chats the bot answers only when @mentioned or replied to
+	// (default; gateways.group_require_mention=false restores answer-all).
+	// Non-triggering group messages are still captured silently into the
+	// group's SHARED history with speaker attribution, so a triggered turn
+	// can see what the family discussed — but they never reach the LLM.
+	if r.isPassiveGroupMessage(msg) {
+		r.captureGroupMessage(ctx, msg, userCfg)
+		return Reply{}
+	}
+
 	// ── Step 2: Dispatch to per-user session (heavy work serialized per user),
 	// coalescing rapid consecutive messages into a single agent turn.
 	return r.dispatchTurn(ctx, user.Name, msg)
+}
+
+// isPassiveGroupMessage reports whether a group message should be captured
+// silently instead of triggering an agent turn: a group message that neither
+// @mentions nor replies to the bot, while the mention gate is active
+// (default). DMs are never passive.
+func (r *Router) isPassiveGroupMessage(msg Message) bool {
+	if !msg.IsGroup || msg.GroupID == "" {
+		return false
+	}
+	if !r.currentConfig().Gateways.RequireMentionInGroups() {
+		return false
+	}
+	return !msg.MentionsBot && !msg.RepliesToBot
+}
+
+// captureGroupMessage records a non-triggering group message into the
+// group's shared conversation history — no LLM call, no reply. Only known
+// users with policy-allowed content are persisted (blocked or pending turns
+// never enter shared context), mirroring the policy gate of a full turn.
+func (r *Router) captureGroupMessage(ctx context.Context, msg Message, userCfg *config.UserConfig) {
+	text := strings.TrimSpace(msg.Text)
+	if text == "" && hasAudioAttachment(msg.Attachments) && r.transcriber != nil {
+		transcript, err := r.transcribeAttachments(ctx, msg.Attachments, "")
+		if err != nil {
+			log.Printf("[router] %s: group voice capture transcription failed: %v", userCfg.Name, err)
+		} else {
+			text = strings.TrimSpace(transcript)
+		}
+	}
+	if text == "" {
+		return
+	}
+	convID := r.conversationIDFor(ctx, msg, userCfg.Name)
+	cat := r.clf.Classify(text)
+	adjustedUser := r.adjustedUserFor(ctx, userCfg)
+	approvals, _ := r.db.AllApprovalsForOPA()
+	decision, err := r.evaluator.Evaluate(ctx, policy.Input{
+		User: policy.UserInput{
+			Role:     adjustedUser.Role,
+			AgeGroup: adjustedUser.AgeGroup,
+			Name:     adjustedUser.Name,
+		},
+		Query:     policy.QueryInput{Category: string(cat), Text: text},
+		RequestID: approvalID(userCfg.Name, string(cat)),
+		Approvals: approvals,
+	})
+	if err != nil {
+		log.Printf("[router] %s: passive capture policy error: %v — not captured", userCfg.Name, err)
+		return
+	}
+	if decision.Action != "allow" {
+		// Blocked / approval-pending content must not leak into the
+		// shared group context; the sender gets no reply either.
+		log.Printf("[router] %s: group message not captured (policy %s)", userCfg.Name, decision.Action)
+		return
+	}
+	if err := r.db.SaveMessage(convID, userCfg.Name, senderForSave(msg, userCfg), "user", text, string(cat), "", msg.Gateway, msg.GroupID); err != nil {
+		log.Printf("[router] %s: capture group message: %v", userCfg.Name, err)
+	}
+}
+
+// adjustedUserFor returns the user config with any DB-persisted role/age
+// override applied. A DB error falls back to the config row.
+func (r *Router) adjustedUserFor(ctx context.Context, userCfg *config.UserConfig) *config.UserConfig {
+	effectiveRole, effectiveAgeGroup, err := r.db.GetEffectiveRoleAge(ctx, userCfg.Name, userCfg.Role, userCfg.AgeGroup)
+	if err != nil {
+		log.Printf("[router] %s: GetEffectiveRoleAge error: %v — falling back to config", userCfg.Name, err)
+		return userCfg
+	}
+	if effectiveRole != userCfg.Role || effectiveAgeGroup != userCfg.AgeGroup {
+		copied := *userCfg
+		copied.Role = effectiveRole
+		copied.AgeGroup = effectiveAgeGroup
+		return &copied
+	}
+	return userCfg
+}
+
+// conversationIDFor computes the stable conversation ID for an inbound
+// message using the idle-gap rule. Group messages anchor to the group's
+// SHARED conversation (looked up without a user filter, so every member
+// continues the same conversation); DMs anchor per user, scoped to the
+// message's gateway so a Telegram DM never continues a Discord or group
+// conversation (issue #560). A DB error is logged and treated as a cold
+// start rather than blocking the user.
+func (r *Router) conversationIDFor(ctx context.Context, msg Message, userName string) string {
+	now := time.Now().UTC()
+	var lastConvID string
+	var lastMsg time.Time
+	var hasLast bool
+	var convErr error
+	seed := userName
+	if msg.IsGroup && msg.GroupID != "" {
+		seed = msg.Gateway + ":group:" + msg.GroupID
+		lastConvID, lastMsg, hasLast, convErr = r.db.LastMessageInChannel(ctx, msg.Gateway, msg.GroupID)
+	} else {
+		lastConvID, lastMsg, hasLast, convErr = r.db.LastMessage(ctx, userName, msg.Gateway)
+	}
+	if convErr != nil {
+		log.Printf("[router] %s: last-message lookup error: %v — treating as cold start", userName, convErr)
+	}
+	return store.ConversationID(seed, lastMsg, hasLast, lastConvID, now)
+}
+
+// senderForSave returns the speaker attribution to store with a user-role
+// message: the display name for shared group turns (history rendering
+// prefixes it so the model can attribute speakers), empty for DMs and
+// assistant rows.
+func senderForSave(msg Message, userCfg *config.UserConfig) string {
+	return userCfg.SpeakerName(msg.IsGroup && msg.GroupID != "")
 }
 
 // currentConfig snapshots the config pointer under cfgMu. UpdateConfig
@@ -445,19 +567,7 @@ func (r *Router) process(ctx context.Context, msg Message) Reply {
 	// continues as long as the gap since the user's last message is under
 	// ConversationIdleTimeout (6h). This replaces the old day-bucketing
 	// that silently reset every conversation at midnight.
-	now := time.Now().UTC()
-	lastConvID, lastMsg, hasLast, convErr := r.db.LastMessage(ctx, user.Name)
-	if convErr != nil {
-		// A DB error here means we can't determine the conversation
-		// boundary. We do NOT return an error to the caller because a
-		// transient DB issue should not block the user from interacting.
-		// Instead, treat as a cold start (hasLast=false → mint fresh).
-		// The error is logged for observability. If the DB recovers on
-		// the next message, LastMessage will succeed and the
-		// conversation will re-anchor from that point.
-		log.Printf("[router] %s: LastMessage error: %v — treating as cold start", user.Name, convErr)
-	}
-	convID := store.ConversationID(user.Name, lastMsg, hasLast, lastConvID, now)
+	convID := r.conversationIDFor(ctx, msg, user.Name)
 
 	// ── Transcribe audio attachments BEFORE classify/policy ──────────────
 	// Transcription MUST happen before the classifier and policy evaluation
@@ -473,10 +583,10 @@ func (r *Router) process(ctx context.Context, msg Message) Reply {
 			// error reply, then return. The original msg.Text (likely
 			// empty for a pure voice note) is saved as the user turn.
 			log.Printf("[router] %s: voice transcription failed: %v", user.Name, err)
-			if err := r.db.SaveMessage(convID, user.Name, "user", msg.Text, "", "error", msg.Gateway, msg.GroupID); err != nil {
+			if err := r.db.SaveMessage(convID, user.Name, senderForSave(msg, userCfg), "user", msg.Text, "", "error", msg.Gateway, msg.GroupID); err != nil {
 				log.Printf("[gateway][%s] save voice-fail user message: %v", user.Name, err)
 			}
-			if err := r.db.SaveMessage(convID, user.Name, "assistant", VoiceUnavailableMsg, "", "error", msg.Gateway, msg.GroupID); err != nil {
+			if err := r.db.SaveMessage(convID, user.Name, "", "assistant", VoiceUnavailableMsg, "", "error", msg.Gateway, msg.GroupID); err != nil {
 				log.Printf("[gateway][%s] save voice-fail assistant response: %v", user.Name, err)
 			}
 			return Reply{Text: VoiceUnavailableMsg, PolicyAction: "error"}
@@ -498,20 +608,11 @@ func (r *Router) process(ctx context.Context, msg Message) Reply {
 	requestID := approvalID(user.Name, string(cat))
 	approvals, _ := r.db.AllApprovalsForOPA()
 
-	// Check for a DB-persisted role/age override that supersedes the config row.
-	// Build an adjustedUser copy so the override is applied to both policy
-	// evaluation and the downstream agent (which re-runs policy internally
-	// for output-gate, tool-call gate, and parent-auto-apply privilege).
-	adjustedUser := userCfg
-	effectiveRole, effectiveAgeGroup, err := r.db.GetEffectiveRoleAge(ctx, user.Name, userCfg.Role, userCfg.AgeGroup)
-	if err != nil {
-		log.Printf("[router] %s: GetEffectiveRoleAge error: %v — falling back to config", user.Name, err)
-	} else if effectiveRole != userCfg.Role || effectiveAgeGroup != userCfg.AgeGroup {
-		copied := *userCfg
-		copied.Role = effectiveRole
-		copied.AgeGroup = effectiveAgeGroup
-		adjustedUser = &copied
-	}
+	// Check for a DB-persisted role/age override that supersedes the config
+	// row, so the override applies to policy evaluation here and to the
+	// downstream agent (which re-runs policy internally for output-gate,
+	// tool-call gate, and parent-auto-apply privilege).
+	adjustedUser := r.adjustedUserFor(ctx, userCfg)
 
 	decision, err := r.evaluator.Evaluate(ctx, policy.Input{
 		User: policy.UserInput{
@@ -532,10 +633,10 @@ func (r *Router) process(ctx context.Context, msg Message) Reply {
 	switch decision.Action {
 	case "block":
 		text := fmt.Sprintf("I'm sorry, I can't help with that topic. %s", decision.Reason)
-		if err := r.db.SaveMessage(convID, user.Name, "user", msg.Text, string(cat), "block", msg.Gateway, msg.GroupID); err != nil {
+		if err := r.db.SaveMessage(convID, user.Name, senderForSave(msg, adjustedUser), "user", msg.Text, string(cat), "block", msg.Gateway, msg.GroupID); err != nil {
 			log.Printf("[gateway][%s] save blocked user message: %v", user.Name, err)
 		}
-		if err := r.db.SaveMessage(convID, user.Name, "assistant", text, string(cat), "block", msg.Gateway, msg.GroupID); err != nil {
+		if err := r.db.SaveMessage(convID, user.Name, "", "assistant", text, string(cat), "block", msg.Gateway, msg.GroupID); err != nil {
 			log.Printf("[gateway][%s] save blocked assistant response: %v", user.Name, err)
 		}
 		return Reply{Text: text, PolicyAction: "block"}
@@ -546,20 +647,20 @@ func (r *Router) process(ctx context.Context, msg Message) Reply {
 			return Reply{Text: "I was unable to submit your request for approval. Please try again.", PolicyAction: "error"}
 		}
 		text := "I've asked a parent to approve this topic for you. They'll get a notification — once they approve, just ask me again!"
-		if err := r.db.SaveMessage(convID, user.Name, "user", msg.Text, string(cat), "request_approval", msg.Gateway, msg.GroupID); err != nil {
+		if err := r.db.SaveMessage(convID, user.Name, senderForSave(msg, adjustedUser), "user", msg.Text, string(cat), "request_approval", msg.Gateway, msg.GroupID); err != nil {
 			log.Printf("[gateway][%s] save approval-pending user message: %v", user.Name, err)
 		}
-		if err := r.db.SaveMessage(convID, user.Name, "assistant", text, string(cat), "request_approval", msg.Gateway, msg.GroupID); err != nil {
+		if err := r.db.SaveMessage(convID, user.Name, "", "assistant", text, string(cat), "request_approval", msg.Gateway, msg.GroupID); err != nil {
 			log.Printf("[gateway][%s] save approval-pending assistant response: %v", user.Name, err)
 		}
 		return Reply{Text: text, PolicyAction: "request_approval"}
 
 	case "pending":
 		text := "A parent has already been notified about this request. Once they approve, you can ask me!"
-		if err := r.db.SaveMessage(convID, user.Name, "user", msg.Text, string(cat), "pending", msg.Gateway, msg.GroupID); err != nil {
+		if err := r.db.SaveMessage(convID, user.Name, senderForSave(msg, adjustedUser), "user", msg.Text, string(cat), "pending", msg.Gateway, msg.GroupID); err != nil {
 			log.Printf("[gateway][%s] save pending user message: %v", user.Name, err)
 		}
-		if err := r.db.SaveMessage(convID, user.Name, "assistant", text, string(cat), "pending", msg.Gateway, msg.GroupID); err != nil {
+		if err := r.db.SaveMessage(convID, user.Name, "", "assistant", text, string(cat), "pending", msg.Gateway, msg.GroupID); err != nil {
 			log.Printf("[gateway][%s] save pending assistant response: %v", user.Name, err)
 		}
 		return Reply{Text: text, PolicyAction: "pending"}

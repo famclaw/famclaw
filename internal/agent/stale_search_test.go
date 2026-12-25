@@ -346,10 +346,10 @@ func TestStaleSearchFailRecoverRetryEndToEnd(t *testing.T) {
 
 	// Seed the PRIOR failed turn into the same conversation so the retry turn
 	// sees a trailing search failure-claim (Fix 1 precondition).
-	if err := db.SaveMessage("test-conv-1", "parent", "user", "What's the weather?", "", "", ""); err != nil {
+	if err := db.SaveMessage("test-conv-1", "parent", "", "user", "What's the weather?", "", "", ""); err != nil {
 		t.Fatalf("seed user msg: %v", err)
 	}
-	if err := db.SaveMessage("test-conv-1", "parent", "assistant", "I couldn't check the weather; the search is still broken.", "", "allow", ""); err != nil {
+	if err := db.SaveMessage("test-conv-1", "parent", "", "assistant", "I couldn't check the weather; the search is still broken.", "", "allow", ""); err != nil {
 		t.Fatalf("seed assistant msg: %v", err)
 	}
 
@@ -518,10 +518,10 @@ func TestStaleSearchRetryPreservesSeededHistory(t *testing.T) {
 	// Seed the PRIOR failed turn exactly as it would have been recorded.
 	seedUser := "What's the weather?"
 	seedRefusal := "I couldn't check the weather; the search is still broken."
-	if err := db.SaveMessage(convID, "parent", "user", seedUser, "", "", ""); err != nil {
+	if err := db.SaveMessage(convID, "parent", "", "user", seedUser, "", "", ""); err != nil {
 		t.Fatalf("seed user msg: %v", err)
 	}
-	if err := db.SaveMessage(convID, "parent", "assistant", seedRefusal, "", "allow", ""); err != nil {
+	if err := db.SaveMessage(convID, "parent", "", "assistant", seedRefusal, "", "allow", ""); err != nil {
 		t.Fatalf("seed assistant msg: %v", err)
 	}
 
@@ -680,10 +680,10 @@ func TestStaleSearchFreshFailureHonestDelivery(t *testing.T) {
 	// Seed the PRIOR failed turn with the #417 production wording.
 	seedUser := "What's the latest pricing?"
 	seedRefusal := "I'm unable to continue this task without being able to search the web for the latest pricing."
-	if err := db.SaveMessage(convID, "parent", "user", seedUser, "", "", ""); err != nil {
+	if err := db.SaveMessage(convID, "parent", "", "user", seedUser, "", "", ""); err != nil {
 		t.Fatalf("seed user msg: %v", err)
 	}
-	if err := db.SaveMessage(convID, "parent", "assistant", seedRefusal, "", "allow", ""); err != nil {
+	if err := db.SaveMessage(convID, "parent", "", "assistant", seedRefusal, "", "allow", ""); err != nil {
 		t.Fatalf("seed assistant msg: %v", err)
 	}
 
@@ -812,10 +812,10 @@ func TestStaleSearchDirectiveAppendedOnce(t *testing.T) {
 
 	// Seed the PRIOR failed turn so Fix 1's trailing-failure-claim precondition
 	// holds (user says "search again" over a recent refusal).
-	if err := db.SaveMessage(convID, "parent", "user", "What's the weather?", "", "", ""); err != nil {
+	if err := db.SaveMessage(convID, "parent", "", "user", "What's the weather?", "", "", ""); err != nil {
 		t.Fatalf("seed user msg: %v", err)
 	}
-	if err := db.SaveMessage(convID, "parent", "assistant", "I couldn't check the weather; the search is still broken.", "", "allow", ""); err != nil {
+	if err := db.SaveMessage(convID, "parent", "", "assistant", "I couldn't check the weather; the search is still broken.", "", "allow", ""); err != nil {
 		t.Fatalf("seed assistant msg: %v", err)
 	}
 

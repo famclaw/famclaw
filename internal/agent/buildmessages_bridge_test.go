@@ -44,26 +44,26 @@ func TestBuildMessagesReusesSharedOpaqueBridge(t *testing.T) {
 	// small fillers, then the current user message. The OLD message is the
 	// oldest prunable message and must fall outside the "last 3 protected"
 	// window so the shared bridge evicts it under the tight budget.
-	if err := db.SaveMessage(convID, "parent", "user", strings.Repeat("OLD", 3000), "", "", ""); err != nil {
+	if err := db.SaveMessage(convID, "parent", "", "user", strings.Repeat("OLD", 3000), "", "", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.SaveMessage(convID, "parent", "assistant", "acknowledged the older request", "", "allow", ""); err != nil {
+	if err := db.SaveMessage(convID, "parent", "", "assistant", "acknowledged the older request", "", "allow", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.SaveMessage(convID, "parent", "user", "filler question one", "", "", ""); err != nil {
+	if err := db.SaveMessage(convID, "parent", "", "user", "filler question one", "", "", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.SaveMessage(convID, "parent", "assistant", "filler answer one", "", "allow", ""); err != nil {
+	if err := db.SaveMessage(convID, "parent", "", "assistant", "filler answer one", "", "allow", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.SaveMessage(convID, "parent", "user", "filler question two", "", "", ""); err != nil {
+	if err := db.SaveMessage(convID, "parent", "", "user", "filler question two", "", "", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.SaveMessage(convID, "parent", "assistant", "filler answer two", "", "allow", ""); err != nil {
+	if err := db.SaveMessage(convID, "parent", "", "assistant", "filler answer two", "", "allow", ""); err != nil {
 		t.Fatal(err)
 	}
 	currentUser := "current question"
-	if err := db.SaveMessage(convID, "parent", "user", currentUser, "", "", ""); err != nil {
+	if err := db.SaveMessage(convID, "parent", "", "user", currentUser, "", "", ""); err != nil {
 		t.Fatal(err)
 	}
 
