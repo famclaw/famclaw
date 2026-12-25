@@ -2,8 +2,10 @@ package telegram
 
 import (
 	"context"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -51,5 +53,36 @@ func TestEnsureIdentityRetriesAfterStartupFailure(t *testing.T) {
 	b.ensureIdentity(ctx)
 	if got := atomic.LoadInt32(&calls); got != 2 {
 		t.Fatalf("resolved identity retried getMe, calls=%d", got)
+	}
+}
+
+// TestResolveIdentityLogsAPIRejection covers the review finding that the
+// HTTP-200-ok=false branch of getMe logged a nil error ("%!v(<nil>)"),
+// hiding the real reason (e.g. a revoked token) for the one branch that
+// silently disables group mention gating.
+func TestResolveIdentityLogsAPIRejection(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":false,"error_code":401,"description":"Bot was revoked"}`))
+	}))
+	defer srv.Close()
+
+	b := NewWithEndpoint("tok", srv.URL)
+
+	var buf strings.Builder
+	prevOut := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(prevOut) })
+
+	b.resolveIdentity(context.Background())
+	if b.botUsername != "" || b.botID != 0 {
+		t.Fatalf("identity resolved despite ok=false: username=%q id=%d", b.botUsername, b.botID)
+	}
+	out := buf.String()
+	if strings.Contains(out, "<nil>") {
+		t.Errorf("log carries a nil placeholder instead of the reason: %q", out)
+	}
+	if !strings.Contains(out, "Bot was revoked") {
+		t.Errorf("log does not carry the API's rejection reason: %q", out)
 	}
 }

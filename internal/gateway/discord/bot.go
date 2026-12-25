@@ -111,6 +111,45 @@ type Bot struct {
 	// for the bot's lifetime; a stale entry (bot removed from the user's DMs)
 	// is detected on send failure and invalidated with one retry (see Send).
 	dmCache sync.Map
+	// idMu guards the lazily resolved bot identity fields below; see
+	// ensureIdentity.
+	idMu        sync.Mutex
+	resolvedID  string
+	lastIDRetry time.Time
+}
+
+// identityRetryInterval throttles lazy identity retries: a failed
+// resolution must not silence group mention detection for the whole
+// process lifetime, but a persistently failing endpoint must not be hit
+// on every inbound group message either. Mirrors the Telegram gateway.
+const identityRetryInterval = 5 * time.Minute
+
+// ensureIdentity returns the bot's own user ID, preferring the session's
+// READY state. When state is not populated (ready handler not yet run,
+// session resume, state disabled) it falls back to a throttled lazy
+// /users/@me lookup, so group mention gating is not silently dead until
+// restart. Returns "" while unresolved; mention gating then stays off.
+func (b *Bot) ensureIdentity(ctx context.Context, s *discordgo.Session) string {
+	if s.State != nil && s.State.User != nil && s.State.User.ID != "" {
+		return s.State.User.ID
+	}
+	b.idMu.Lock()
+	defer b.idMu.Unlock()
+	if b.resolvedID != "" {
+		return b.resolvedID
+	}
+	if time.Since(b.lastIDRetry) < identityRetryInterval {
+		return ""
+	}
+	b.lastIDRetry = time.Now()
+	u, err := s.User("@me", discordgo.WithContext(ctx))
+	if err != nil || u == nil {
+		log.Printf("[discord] getMe: %v — group mention detection disabled", err)
+		return ""
+	}
+	b.resolvedID = u.ID
+	log.Printf("[discord] resolved identity lazily: id=%s", u.ID)
+	return b.resolvedID
 }
 
 // NewWithSandbox creates a Discord bot with the given token, sandbox base
@@ -174,8 +213,12 @@ func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg
 	b.session = session
 
 	session.AddHandler(func(s *discordgo.Session, m *discordgo.MessageCreate) {
+		// Resolve the bot's own ID once; lazy REST fallback covers the
+		// window where READY state is not populated (issue #560 review).
+		botID := b.ensureIdentity(ctx, s)
+
 		// Ignore own messages
-		if m.Author.ID == s.State.User.ID {
+		if botID != "" && m.Author.ID == botID {
 			return
 		}
 
@@ -193,7 +236,6 @@ func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg
 		// Mention/reply gating input (issue #560): detect whether the
 		// message addresses the bot, and strip the mention tokens so the
 		// prompt doesn't carry "@bot" noise.
-		botID := s.State.User.ID
 		mentioned := mentionsBot(m.Content, botID)
 		content := m.Content
 		if mentioned {

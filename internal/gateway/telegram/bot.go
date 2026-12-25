@@ -117,8 +117,20 @@ func (b *Bot) resolveIdentity(ctx context.Context) {
 		OK     bool   `json:"ok"`
 		Result tgUser `json:"result"`
 	}
-	if err := json.Unmarshal(body, &result); err != nil || !result.OK {
-		log.Printf("[telegram] getMe: %v — group mention detection disabled", err)
+	if err := json.Unmarshal(body, &result); err != nil {
+		log.Printf("[telegram] getMe: malformed response: %v — group mention detection disabled", err)
+		return
+	}
+	if !result.OK {
+		// HTTP 200 with ok=false (e.g. revoked or malformed token): err is
+		// nil on this path, so log the API's own description instead of a
+		// nil placeholder — this is the branch that silently disables group
+		// mention gating, and the reason must be visible.
+		reason := strings.TrimSpace(string(body))
+		if len(reason) > 200 {
+			reason = reason[:200] + "…"
+		}
+		log.Printf("[telegram] getMe: API rejected request (ok=false): %s — group mention detection disabled", reason)
 		return
 	}
 	b.botID = result.Result.ID
