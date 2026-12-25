@@ -92,8 +92,11 @@ func TestStageAutoDeliverFiles(t *testing.T) {
 		denyPolicy    bool // tool_policy denies send_file for this role
 		noEvaluator   bool // PolicyEval not wired at all
 		blockedOutput bool // output policy already blocked this turn
-		wantDelivered []string
-		wantOutput    string
+		// redactedOutput reports the output gate allowed this turn with
+		// redactions applied (OutputRedactedMetaKey set).
+		redactedOutput bool
+		wantDelivered  []string
+		wantOutput     string
 	}{
 		{
 			name:          "tool-produced path is auto-delivered once",
@@ -178,6 +181,19 @@ func TestStageAutoDeliverFiles(t *testing.T) {
 			wantDelivered: nil,
 		},
 		{
+			name:           "redacted turn delivers nothing",
+			toolCalls:      []ToolResult{successToolResult(`{"path":"` + imgPath + `"}`)},
+			redactedOutput: true,
+			wantDelivered:  nil,
+		},
+		{
+			name:           "local image link is preserved on a redacted turn",
+			toolCalls:      []ToolResult{successToolResult(`{"path":"` + imgPath + `"}`)},
+			redactedOutput: true,
+			output:         "Here is your image: ![a cute cat](" + imgPath + ")!",
+			wantOutput:     "Here is your image: ![a cute cat](" + imgPath + ")!",
+		},
+		{
 			name:          "missing tool_policy evaluator fails closed",
 			toolCalls:     []ToolResult{successToolResult(`{"path":"` + imgPath + `"}`)},
 			noEvaluator:   true,
@@ -216,6 +232,9 @@ func TestStageAutoDeliverFiles(t *testing.T) {
 			turn := &Turn{User: &config.UserConfig{Name: "tester", Role: "parent"}, ToolCalls: tc.toolCalls, Output: tc.output}
 			if tc.blockedOutput {
 				turn.SetMeta(OutputBlockedMetaKey, true)
+			}
+			if tc.redactedOutput {
+				turn.SetMeta(OutputRedactedMetaKey, true)
 			}
 			for _, p := range tc.preDelivered {
 				MarkFileDelivered(turn, p)

@@ -17,6 +17,15 @@ const outputGateBlockedMessage = "I'm unable to send this response right now. Pl
 // instead of duplicated string literals.
 const OutputBlockedMetaKey = "output_blocked"
 
+// OutputRedactedMetaKey is the turn-metadata key set when the output gate
+// allowed the turn but replaced policy-flagged strings with "[redacted]".
+// Auto-delivery reads it and ships nothing: redaction only ever saw the
+// reply text, so file bytes the gate never inspected must not be
+// auto-attached on a redacted turn (an explicit send_file remains a model
+// choice). Scoped per attempt like OutputBlockedMetaKey — a clean allow on
+// a retry clears a stale flag.
+const OutputRedactedMetaKey = "output_redacted"
+
 // NewStagePolicyOutput returns a stage that evaluates LLM output against the
 // OPA output policy. Fail-closed: on evaluation error or denial the turn
 // output is replaced with a user-friendly safe message and the underlying
@@ -66,6 +75,9 @@ func NewStagePolicyOutput(eval *policy.Evaluator) Stage {
 				out = strings.ReplaceAll(out, s, "[redacted]")
 			}
 			turn.Output = out
+			turn.SetMeta(OutputRedactedMetaKey, true)
+		} else {
+			turn.DeleteMeta(OutputRedactedMetaKey)
 		}
 		return nil
 	}

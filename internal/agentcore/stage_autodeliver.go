@@ -138,7 +138,12 @@ func markDelivered(turn *Turn, absPath string) map[string]struct{} {
 //
 // The strip stage uses the plan to decide which local image links to remove
 // (only links whose target is in the plan — or already delivered — are
-// stripped); the delivery stage delivers exactly the plan. Both derive their
+// stripped); the delivery stage delivers exactly the plan. A turn the output
+// gate allowed WITH redactions yields an empty plan: redaction only ever saw
+// the reply text, so file bytes the gate never inspected are not
+// auto-attached (an explicit send_file is a model choice and is unaffected;
+// links to files an explicit send_file already delivered still strip). Both
+// derive their
 // decisions from this one function over the same Turn state, so they agree
 // except when the filesystem changes between the two stages (strip runs
 // before the output gate, delivery after it). Stripping cannot be conditioned
@@ -151,6 +156,9 @@ func markDelivered(turn *Turn, absPath string) map[string]struct{} {
 // plan.
 func deliveryPlan(ctx context.Context, turn *Turn, deps AutoDeliverDeps) []string {
 	if deps.Resolve == nil || deps.PolicyEval == nil || turn.User == nil {
+		return nil
+	}
+	if v, _ := turn.GetMeta(OutputRedactedMetaKey); v == true {
 		return nil
 	}
 	delivered := deliveredSet(turn)
