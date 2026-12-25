@@ -4,6 +4,16 @@ All notable changes to FamClaw are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/).
 ## Unreleased
 
+## v0.20.0 — 2026-12-24
+
+### Added
+- **Always-on compact `<family_context>` prompt summary (#555, closes #553).** Injects a bounded, role-filtered, delimiter-neutralized summary of stored `family_facts` and configured family members into the system prompt on every turn so household context is available immediately without requiring an extra tool call.
+- **Subagent task presets for `spawn_agent` (#562, closes #547).** Adds curated `preset` support (`research`, `browser_task`) to `spawn_agent` so delegated tasks automatically receive the right read-only/browser tool allowlists instead of falling back to `web_fetch`-only.
+- **Persistent per-user browser `storageState` (#563, closes #548).** Optional per-user Playwright storage-state persistence saves cookies and localStorage across idle timeouts and restarts using sanitized per-user paths, avoiding repeated re-logins in multi-step web workflows.
+
+### Fixed
+- **Deferred MCP tool pre-activation & stale skip-banner suppression (#551, closes #550).** Keyword-triggered skills now pre-activate matching role-allowed deferred MCP tool groups, calling an unactivated deferred tool returns actionable `builtin__activate_tools` guidance instead of a dead-end `unknown tool` error, and recovering from an initial skip in the same turn no longer emits a stale `"Some requested actions couldn't be run."` banner.
+
 ## v0.19.0 — 2026-12-24
 
 ### Added
