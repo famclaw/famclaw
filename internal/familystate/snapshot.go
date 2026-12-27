@@ -56,6 +56,7 @@ const unavailableNotice = "<family_safety>\nsafety context temporarily unavailab
 // its labeled block or forge another block.
 var StructuralTags = []string{
 	"<earlier_conversation>", "</earlier_conversation>",
+	"<conversation_summary>", "</conversation_summary>",
 	"<user_memory>", "</user_memory>",
 	"<family_safety>", "</family_safety>",
 	"<family_context>", "</family_context>",

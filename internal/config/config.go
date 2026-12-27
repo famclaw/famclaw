@@ -32,6 +32,7 @@ type Config struct {
 	SecCheck  SecCheckConfig  `yaml:"seccheck"` // deprecated — use honeybadger instead
 	Tools     ToolsConfig     `yaml:"tools,omitempty"`
 	FileSend  FileSendConfig  `yaml:"filesend,omitempty"`
+	Summary   SummaryConfig   `yaml:"summary,omitempty"`
 
 	// webFetchPolicyOwner is the one shared WebFetchPolicyOwner for this
 	// Config instance (#423 plan §B ownership model: one owner per config,
@@ -84,6 +85,7 @@ type configYAML struct {
 	SecCheck  SecCheckConfig  `yaml:"seccheck"`
 	Tools     ToolsConfig     `yaml:"tools,omitempty"`
 	FileSend  FileSendConfig  `yaml:"filesend,omitempty"`
+	Summary   SummaryConfig   `yaml:"summary,omitempty"`
 }
 
 // MarshalYAML avoids reflecting over Config's synchronization state. Callers
@@ -93,9 +95,26 @@ func (c *Config) MarshalYAML() (any, error) {
 		Server: c.Server, LLM: c.LLM, Inference: c.Inference, Users: c.Users,
 		Gateways: c.Gateways, Policies: c.Policies, Approval: c.Approval,
 		Skills: c.Skills, Storage: c.Storage, SecCheck: c.SecCheck, Tools: c.Tools,
-		FileSend: c.FileSend,
+		FileSend: c.FileSend, Summary: c.Summary,
 	}, nil
 }
+
+// SummaryConfig controls the incremental conversation summary (issue #549):
+// a compact running digest of the messages that fall out of the recent
+// verbatim window, folded in with one bounded LLM call per refresh.
+type SummaryConfig struct {
+	// Enabled is nil = unset (defaults to true); explicit false disables
+	// BOTH the refresh and the prompt injection, restoring the pre-#549
+	// behavior (verbatim window only, older messages dropped). Useful for
+	// latency- or token-sensitive deployments (e.g. a local inference
+	// sidecar) that do not want an extra summarizer round trip per turn.
+	Enabled *bool `yaml:"enabled,omitempty"`
+}
+
+// IsEnabled reports whether the conversation summary is on. Unset (nil)
+// defaults to true (feature-on, matching the shipped behavior of #549);
+// an explicit false is honored.
+func (s SummaryConfig) IsEnabled() bool { return s.Enabled == nil || *s.Enabled }
 
 // WebFetchPolicyOwner returns the one shared WebFetchPolicyOwner for this
 // Config instance. Every caller that holds this *Config — Agents, admin

@@ -600,6 +600,40 @@ func (d *DB) migrate() error {
 		}
 	}
 
+	// Guard for existing deployments that predate the conversation summary
+	// columns (issue #549). summary holds a compact running digest of the
+	// messages that fell out of the recent verbatim window (key decisions,
+	// dates, prices, confirmations, open checklist items); summary_upto is
+	// the count of leading conversation messages the summary already covers,
+	// so refreshes are incremental. Legacy rows keep '' / 0, which means
+	// "no summary yet" — the no-op path.
+	if _, err := d.sql.ExecContext(context.Background(), `ALTER TABLE conversations ADD COLUMN summary TEXT NOT NULL DEFAULT ''`); err != nil {
+		if !strings.Contains(err.Error(), "duplicate column name") {
+			return fmt.Errorf("migrate add conversations summary: %w", err)
+		}
+	}
+	if _, err := d.sql.ExecContext(context.Background(), `ALTER TABLE conversations ADD COLUMN summary_upto INTEGER NOT NULL DEFAULT 0`); err != nil {
+		if !strings.Contains(err.Error(), "duplicate column name") {
+			return fmt.Errorf("migrate add conversations summary_upto: %w", err)
+		}
+	}
+	// Guard for existing deployments that predate the summarizer failure
+	// backoff columns (PR #561 review). A persistently broken summarizer
+	// (endpoint down, bad key, missing model) must not make every chat turn
+	// pay a full failed round trip: summary_failures counts consecutive
+	// refresh failures and summary_next_attempt is the unix time before
+	// which the refresh is skipped. Legacy rows keep 0 / 0 (no backoff).
+	if _, err := d.sql.ExecContext(context.Background(), `ALTER TABLE conversations ADD COLUMN summary_failures INTEGER NOT NULL DEFAULT 0`); err != nil {
+		if !strings.Contains(err.Error(), "duplicate column name") {
+			return fmt.Errorf("migrate add conversations summary_failures: %w", err)
+		}
+	}
+	if _, err := d.sql.ExecContext(context.Background(), `ALTER TABLE conversations ADD COLUMN summary_next_attempt INTEGER NOT NULL DEFAULT 0`); err != nil {
+		if !strings.Contains(err.Error(), "duplicate column name") {
+			return fmt.Errorf("migrate add conversations summary_next_attempt: %w", err)
+		}
+	}
+
 	// Same guard for the messages-level channel_key. Carry-over isolation is
 	// enforced per MESSAGE (not per conversation anchor): a conversation_id
 	// is per-user and can legitimately span DM and group messages within one
@@ -1198,6 +1232,144 @@ const conversationAccessPredicate = `(c.user_name = ? OR EXISTS (
 
 func (d *DB) GetConversationHistory(convID string, limit int) ([]*Message, error) {
 	return d.getConversationMessages(convID, nil, limit)
+}
+
+// ConversationSummary returns the stored compact summary for convID and the
+// number of leading messages it already covers (summary_upto). Returns
+// ("", 0, nil) when no summary exists yet — the caller's no-op path.
+func (d *DB) ConversationSummary(convID string) (string, int, error) {
+	var summary string
+	var upto int
+	err := d.sql.QueryRow(`SELECT summary, summary_upto FROM conversations WHERE id = ?`, convID).
+		Scan(&summary, &upto)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", 0, nil
+		}
+		return "", 0, fmt.Errorf("querying conversation summary for %q: %w", convID, err)
+	}
+	return summary, upto, nil
+}
+
+// SetConversationSummary persists the compact running summary for convID and
+// records how many leading messages it covers, so the next refresh only
+// summarizes the messages that fell out of the window since then. A
+// successful save also clears the failure backoff: the next failed refresh
+// starts the exponential sequence over from the first step.
+func (d *DB) SetConversationSummary(convID, summary string, upto int) error {
+	_, err := d.sql.Exec(`UPDATE conversations SET summary = ?, summary_upto = ?, summary_failures = 0, summary_next_attempt = 0 WHERE id = ?`,
+		summary, upto, convID)
+	if err != nil {
+		return fmt.Errorf("saving conversation summary for %q: %w", convID, err)
+	}
+	return nil
+}
+
+// summaryBackoffBase and summaryBackoffCap bound the exponential backoff
+// applied after consecutive summarizer refresh failures: the Nth consecutive
+// failure schedules the next attempt N*base later, capped at cap, so a
+// persistently broken summarizer degrades to one bounded attempt per 30
+// minutes instead of one per chat turn.
+const (
+	summaryBackoffBase = 2 * time.Minute
+	summaryBackoffCap  = 30 * time.Minute
+)
+
+// SummaryRefreshSuppressed reports whether convID's summarizer is inside a
+// failure backoff window (the last refresh failed and the next attempt is
+// not yet due). An unknown conversation is never suppressed.
+func (d *DB) SummaryRefreshSuppressed(convID string, now time.Time) (bool, error) {
+	var next int64
+	err := d.sql.QueryRow(`SELECT summary_next_attempt FROM conversations WHERE id = ?`, convID).
+		Scan(&next)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, fmt.Errorf("querying summary backoff for %q: %w", convID, err)
+	}
+	return now.Unix() < next, nil
+}
+
+// RecordSummaryFailure counts one consecutive failed summarizer refresh for
+// convID and schedules the next attempt with exponential backoff. Coverage
+// (summary_upto) is NOT advanced, so the bounded batch is retried once the
+// window elapses.
+func (d *DB) RecordSummaryFailure(convID string, now time.Time) error {
+	var failures int
+	err := d.sql.QueryRow(`SELECT summary_failures FROM conversations WHERE id = ?`, convID).Scan(&failures)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return fmt.Errorf("reading summary failure count for %q: %w", convID, err)
+	}
+	failures++
+	delay := time.Duration(failures) * summaryBackoffBase
+	if delay > summaryBackoffCap {
+		delay = summaryBackoffCap
+	}
+	if _, err := d.sql.Exec(`UPDATE conversations SET summary_failures = ?, summary_next_attempt = ? WHERE id = ?`,
+		failures, now.Add(delay).Unix(), convID); err != nil {
+		return fmt.Errorf("recording summary failure for %q: %w", convID, err)
+	}
+	return nil
+}
+
+// ConversationMessageCount returns the total number of messages recorded for
+// convID (all roles, all policy actions).
+func (d *DB) ConversationMessageCount(convID string) (int, error) {
+	var n int
+	err := d.sql.QueryRow(`SELECT COUNT(*) FROM messages WHERE conversation_id = ?`, convID).Scan(&n)
+	if err != nil {
+		return 0, fmt.Errorf("counting messages for %q: %w", convID, err)
+	}
+	return n, nil
+}
+
+// ConversationMessagesRange returns up to limit messages of convID in
+// chronological order, starting at the 0-based RAW message offset — the
+// slice of history that has fallen out of the recent verbatim window and is
+// due for summary ingestion. The offset indexes the raw chronological
+// sequence (so summary_upto stays stable regardless of policy actions);
+// messages under a non-allow policy_action (block / pending /
+// request_approval / error) are filtered out of the result: a policy
+// decision stays in force and must not re-enter the prompt as background
+// context (same rule as the carry-over tail).
+func (d *DB) ConversationMessagesRange(convID string, offset, limit int) ([]*Message, error) {
+	if offset < 0 {
+		offset = 0
+	}
+	if limit <= 0 {
+		return nil, nil
+	}
+	rows, err := d.sql.Query(`
+		SELECT id, conversation_id, role, content, gateway, COALESCE(category,''), COALESCE(policy_action,''), created_at
+		FROM messages
+		WHERE conversation_id = ?
+		ORDER BY created_at ASC, id ASC
+		LIMIT ? OFFSET ?`, convID, limit, offset)
+	if err != nil {
+		return nil, fmt.Errorf("querying message range for %q: %w", convID, err)
+	}
+	defer rows.Close()
+
+	var msgs []*Message
+	for rows.Next() {
+		m := &Message{}
+		if err := rows.Scan(&m.ID, &m.ConversationID, &m.Role, &m.Content,
+			&m.Gateway, &m.Category, &m.PolicyAction, &m.CreatedAt); err != nil {
+			return nil, fmt.Errorf("scanning message row for %q: %w", convID, err)
+		}
+		if m.PolicyAction != "" && m.PolicyAction != "allow" {
+			continue
+		}
+		msgs = append(msgs, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterating message range for %q: %w", convID, err)
+	}
+	return msgs, nil
 }
 
 // getConversationMessages returns up to limit messages of convID in
