@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/playwright-community/playwright-go"
+	"github.com/mxschmitt/playwright-go"
 )
 
 // connectTestPage connects to a Playwright server using FAMCLAW_PLAYWRIGHT_WS

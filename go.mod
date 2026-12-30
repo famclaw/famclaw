@@ -11,8 +11,8 @@ require (
 	github.com/ledongthuc/pdf v0.0.0-20260907135840-6c8c28e0e8a0
 	github.com/mark3labs/mcp-go v1.10.0
 	github.com/mdp/qrterminal/v3 v3.2.1
+	github.com/mxschmitt/playwright-go v0.6401.0
 	github.com/open-policy-agent/opa v1.23.3
-	github.com/playwright-community/playwright-go v0.5700.1
 	github.com/stretchr/testify v1.12.1
 	go.mau.fi/whatsmeow v0.0.0-20261221172530-a05cc9d48b9a
 	golang.org/x/crypto v0.62.0
@@ -34,7 +34,6 @@ require (
 	github.com/decred/dcrd/dcrec/secp256k1/v4 v4.4.1 // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect
 	github.com/elliotchance/orderedmap/v3 v3.1.0 // indirect
-	github.com/go-jose/go-jose/v3 v3.0.5 // indirect
 	github.com/go-stack/stack v1.8.1 // indirect
 	github.com/gobwas/glob v1.1.0 // indirect
 	github.com/goccy/go-json v0.11.2 // indirect

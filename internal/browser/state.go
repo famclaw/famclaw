@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/famclaw/famclaw/internal/sandboxpath"
-	"github.com/playwright-community/playwright-go"
+	"github.com/mxschmitt/playwright-go"
 )
 
 // statePath resolves the per-user storage-state file <dir>/<sanitized-user>.json.
