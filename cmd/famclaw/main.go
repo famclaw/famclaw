@@ -1212,6 +1212,36 @@ func main() {
 	reminderScheduler.ReschedulePending(gwCtx)
 	log.Printf("Reminder scheduler: started (poll interval 30s)")
 
+	// Memory consolidation ("sleep-time" pass, issue #556). Opt-in via
+	// memory.consolidation.enabled. Rooted at gwCtx like the reminder
+	// scheduler so it outlives chat turns and stops on shutdown.
+	var memConsolidator *usermemory.Consolidator
+	if cfg.Memory.Consolidation.Enabled {
+		interval := time.Duration(cfg.Memory.Consolidation.IntervalMinutes) * time.Minute
+		if interval <= 0 {
+			interval = config.DefaultConsolidationInterval
+		}
+		memConsolidator = usermemory.NewConsolidator(db, interval,
+			usermemory.WithChatterFor(func(userName string) (llm.Chatter, error) {
+				switch cfg.LLM.Provider {
+				case "claude_cli":
+					return claudecli.New(), nil
+				default:
+					u := cfg.GetUser(userName)
+					if u == nil {
+						return nil, fmt.Errorf("unknown user %q", userName)
+					}
+					ep := cfg.LLMEndpointFor(u)
+					if ep.BaseURL == "" || ep.Model == "" {
+						return nil, fmt.Errorf("no LLM endpoint configured")
+					}
+					return llm.NewClient(ep.BaseURL, ep.Model, ep.APIKey).WithTimeout(ep.Timeout), nil
+				}
+			}))
+		memConsolidator.Start(gwCtx)
+		log.Printf("Memory consolidation: started (interval %s)", interval)
+	}
+
 	// Session store + credential vault for the web admin auth flow.
 	// SessionStore needs the raw *sql.DB underlying store.DB. The vault is
 	// keyed off /etc/machine-id (or the platform-specific equivalent); a
@@ -1538,6 +1568,9 @@ func main() {
 	router.Shutdown()        // cancel in-flight session processing
 	sessionCleanupCancel()   // stop session-cleanup goroutine
 	reminderScheduler.Stop() // stop reminder scheduler goroutine
+	if memConsolidator != nil {
+		memConsolidator.Stop() // stop memory consolidation goroutine
+	}
 
 	ctx, cancel2 := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel2()

@@ -73,7 +73,7 @@ func parentCfg() *config.Config {
 	return &config.Config{
 		Users: []config.UserConfig{
 			{Name: "mom", Role: "parent", AgeGroup: ""},
-			{Name: "julia", Role: "child", AgeGroup: "age_13_17"},
+			{Name: "mia", Role: "child", AgeGroup: "age_13_17"},
 		},
 	}
 }
@@ -105,23 +105,23 @@ func TestHandle(t *testing.T) {
 	}{
 		{
 			name:    "deliver to telegram user",
-			to:      "julia",
+			to:      "mia",
 			message: "hi from mom",
-			setupDB: func(t *testing.T, db *store.DB) { linkUser(t, db, "julia", "telegram", "julia-chat") },
+			setupDB: func(t *testing.T, db *store.DB) { linkUser(t, db, "mia", "telegram", "mia-chat") },
 			wantErr: false,
 		},
 		{
 			name:    "deliver to discord user",
-			to:      "julia",
+			to:      "mia",
 			message: "hello via discord",
-			setupDB: func(t *testing.T, db *store.DB) { linkUser(t, db, "julia", "discord", "julia-disc") },
+			setupDB: func(t *testing.T, db *store.DB) { linkUser(t, db, "mia", "discord", "mia-disc") },
 			wantErr: false,
 		},
 		{
 			name:    "deliver with display-name case variant",
-			to:      "Julia",
+			to:      "Mia",
 			message: "hi by display name",
-			setupDB: func(t *testing.T, db *store.DB) { linkUser(t, db, "julia", "telegram", "julia-chat") },
+			setupDB: func(t *testing.T, db *store.DB) { linkUser(t, db, "mia", "telegram", "mia-chat") },
 			wantErr: false,
 		},
 		{
@@ -134,7 +134,7 @@ func TestHandle(t *testing.T) {
 		},
 		{
 			name:       "target with no gateway",
-			to:         "julia",
+			to:         "mia",
 			message:    "hi",
 			setupDB:    func(t *testing.T, db *store.DB) {},
 			wantErr:    true,
@@ -150,25 +150,25 @@ func TestHandle(t *testing.T) {
 		},
 		{
 			name:       "empty message",
-			to:         "julia",
+			to:         "mia",
 			message:    "",
-			setupDB:    func(t *testing.T, db *store.DB) { linkUser(t, db, "julia", "telegram", "julia-chat") },
+			setupDB:    func(t *testing.T, db *store.DB) { linkUser(t, db, "mia", "telegram", "mia-chat") },
 			wantErr:    true,
 			wantErrSub: "requires both",
 		},
 		{
 			name:       "gateway has no sender",
-			to:         "julia",
+			to:         "mia",
 			message:    "hi",
-			setupDB:    func(t *testing.T, db *store.DB) { linkUser(t, db, "julia", "telegram", "julia-chat") },
+			setupDB:    func(t *testing.T, db *store.DB) { linkUser(t, db, "mia", "telegram", "mia-chat") },
 			wantErr:    true,
 			wantErrSub: "no sender available for gateway",
 		},
 		{
 			name:       "sender fails",
-			to:         "julia",
+			to:         "mia",
 			message:    "hi",
-			setupDB:    func(t *testing.T, db *store.DB) { linkUser(t, db, "julia", "telegram", "julia-chat") },
+			setupDB:    func(t *testing.T, db *store.DB) { linkUser(t, db, "mia", "telegram", "mia-chat") },
 			wantErr:    true,
 			wantErrSub: "mock send failure",
 		},
@@ -227,56 +227,56 @@ func TestHandle(t *testing.T) {
 }
 
 // TestHandleDisplayNameTarget verifies that a target passed as a display
-// name / case variant ("Julia") is normalized to the canonical configured
-// name ("julia") before the gateway_accounts lookup and conversation save.
+// name / case variant ("Mia") is normalized to the canonical configured
+// name ("mia") before the gateway_accounts lookup and conversation save.
 // Regression test: before the fix the case-sensitive lookup found no linked
-// account and failed with "Julia has no linked gateway account" even though
-// list_users showed julia linked on both platforms.
+// account and failed with "Mia has no linked gateway account" even though
+// list_users showed mia linked on both platforms.
 func TestHandleDisplayNameTarget(t *testing.T) {
 	db, cleanup := newTestDB(t)
 	defer cleanup()
 	ctx := context.Background()
 
-	linkUser(t, db, "julia", "telegram", "julia-chat")
+	linkUser(t, db, "mia", "telegram", "mia-chat")
 
 	senders := map[string]gateway.Sender{
 		"telegram": &mockSender{},
 		"discord":  &mockSender{},
 	}
 
-	out, err := Handle(ctx, db, parentCfg(), senders, "mom", "telegram", "Julia", "hello julia")
+	out, err := Handle(ctx, db, parentCfg(), senders, "mom", "telegram", "Mia", "hello mia")
 	if err != nil {
-		t.Fatalf("Handle(to=Julia): %v", err)
+		t.Fatalf("Handle(to=Mia): %v", err)
 	}
-	if !strings.Contains(out, "julia") {
-		t.Errorf("result = %q, want canonical name julia", out)
+	if !strings.Contains(out, "mia") {
+		t.Errorf("result = %q, want canonical name mia", out)
 	}
 
-	// Delivery must have reached julia's linked chat.
+	// Delivery must have reached mia's linked chat.
 	var found bool
 	for _, sent := range senders["telegram"].(*mockSender).getSent() {
-		if sent.chatID == "julia-chat" && sent.text == "hello julia" {
+		if sent.chatID == "mia-chat" && sent.text == "hello mia" {
 			found = true
 		}
 	}
 	if !found {
-		t.Errorf("message not delivered to julia-chat: %+v", senders["telegram"].(*mockSender).getSent())
+		t.Errorf("message not delivered to mia-chat: %+v", senders["telegram"].(*mockSender).getSent())
 	}
 
 	// Conversation history must be recorded under the canonical user name so
-	// the web dashboard does not fork a separate "Julia" conversation.
-	msgs, err := db.RecentMessagesByUser("julia", 10)
+	// the web dashboard does not fork a separate "Mia" conversation.
+	msgs, err := db.RecentMessagesByUser(context.Background(), "mia", 10)
 	if err != nil {
-		t.Fatalf("RecentMessagesByUser(julia): %v", err)
+		t.Fatalf("RecentMessagesByUser(mia): %v", err)
 	}
 	var saved bool
 	for _, m := range msgs {
-		if m.Role == "assistant" && m.Content == "hello julia" {
+		if m.Role == "assistant" && m.Content == "hello mia" {
 			saved = true
 		}
 	}
 	if !saved {
-		t.Error("outbound message not saved under canonical user julia")
+		t.Error("outbound message not saved under canonical user mia")
 	}
 }
 
@@ -287,7 +287,7 @@ func TestHandleResolvesTargetGateway(t *testing.T) {
 	defer cleanup()
 	ctx := context.Background()
 
-	linkUser(t, db, "julia", "discord", "julia-disc")
+	linkUser(t, db, "mia", "discord", "mia-disc")
 
 	telegramSender := &mockSender{}
 	discordSender := &mockSender{}
@@ -296,7 +296,7 @@ func TestHandleResolvesTargetGateway(t *testing.T) {
 		"discord":  discordSender,
 	}
 
-	result, err := Handle(ctx, db, parentCfg(), senders, "mom", "telegram", "julia", "message to julia")
+	result, err := Handle(ctx, db, parentCfg(), senders, "mom", "telegram", "mia", "message to mia")
 	if err != nil {
 		t.Fatalf("Handle: %v", err)
 	}
@@ -305,11 +305,11 @@ func TestHandleResolvesTargetGateway(t *testing.T) {
 	if len(sent) != 1 {
 		t.Fatalf("expected 1 message to discord sender, got %d", len(sent))
 	}
-	if sent[0].chatID != "julia-disc" {
-		t.Errorf("chatID = %q, want %q (julia's external_id)", sent[0].chatID, "julia-disc")
+	if sent[0].chatID != "mia-disc" {
+		t.Errorf("chatID = %q, want %q (mia's external_id)", sent[0].chatID, "mia-disc")
 	}
-	if sent[0].text != "message to julia" {
-		t.Errorf("text = %q, want %q", sent[0].text, "message to julia")
+	if sent[0].text != "message to mia" {
+		t.Errorf("text = %q, want %q", sent[0].text, "message to mia")
 	}
 	if len(telegramSender.getSent()) != 0 {
 		t.Error("telegram sender should not have been called")
@@ -325,9 +325,9 @@ func TestHandleNoBroadcast(t *testing.T) {
 	defer cleanup()
 	ctx := context.Background()
 
-	linkUser(t, db, "julia", "discord", "j-disc")
+	linkUser(t, db, "mia", "discord", "j-disc")
 	time.Sleep(1100 * time.Millisecond)
-	linkUser(t, db, "julia", "telegram", "j-tg")
+	linkUser(t, db, "mia", "telegram", "j-tg")
 
 	telegramSender := &mockSender{}
 	discordSender := &mockSender{}
@@ -336,7 +336,7 @@ func TestHandleNoBroadcast(t *testing.T) {
 		"discord":  discordSender,
 	}
 
-	_, err := Handle(ctx, db, parentCfg(), senders, "mom", "telegram", "julia", "single message")
+	_, err := Handle(ctx, db, parentCfg(), senders, "mom", "telegram", "mia", "single message")
 	if err != nil {
 		t.Fatalf("Handle: %v", err)
 	}
@@ -355,14 +355,14 @@ func TestHandleAuditRecord(t *testing.T) {
 	defer cleanup()
 	ctx := context.Background()
 
-	linkUser(t, db, "julia", "telegram", "julia-chat")
+	linkUser(t, db, "mia", "telegram", "mia-chat")
 
 	senders := map[string]gateway.Sender{
 		"telegram": &mockSender{},
 	}
 
 	msg := "remember to lock the door"
-	result, err := Handle(ctx, db, parentCfg(), senders, "mom", "telegram", "julia", msg)
+	result, err := Handle(ctx, db, parentCfg(), senders, "mom", "telegram", "mia", msg)
 	if err != nil {
 		t.Fatalf("Handle: %v", err)
 	}
@@ -397,8 +397,8 @@ func TestHandleAuditRecord(t *testing.T) {
 	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
 		t.Fatalf("unmarshal audit args: %v", err)
 	}
-	if args["to"] != "julia" {
-		t.Errorf("audit args.to = %q, want %q", args["to"], "julia")
+	if args["to"] != "mia" {
+		t.Errorf("audit args.to = %q, want %q", args["to"], "mia")
 	}
 	if args["message"] != msg {
 		t.Errorf("audit args.message = %q, want %q", args["message"], msg)
@@ -412,14 +412,14 @@ func TestHandleSavesConversationHistory(t *testing.T) {
 	defer cleanup()
 	ctx := context.Background()
 
-	linkUser(t, db, "julia", "telegram", "julia-chat")
+	linkUser(t, db, "mia", "telegram", "mia-chat")
 
 	senders := map[string]gateway.Sender{
 		"telegram": &mockSender{},
 	}
 
 	msg := "proactive check-in"
-	_, err := Handle(ctx, db, parentCfg(), senders, "mom", "telegram", "julia", msg)
+	_, err := Handle(ctx, db, parentCfg(), senders, "mom", "telegram", "mia", msg)
 	if err != nil {
 		t.Fatalf("Handle: %v", err)
 	}
@@ -469,11 +469,11 @@ func TestResolveDestination(t *testing.T) {
 			name: "discord-only initiable: telegram linked but never messaged",
 			setup: func(t *testing.T, db *store.DB) {
 				// Link telegram WITHOUT saving a message → not initiable.
-				if err := db.LinkGatewayAccount("julia", "telegram", "j-tg"); err != nil {
+				if err := db.LinkGatewayAccount("mia", "telegram", "j-tg"); err != nil {
 					t.Fatalf("LinkGatewayAccount: %v", err)
 				}
 				// Link discord → always initiable.
-				if err := db.LinkGatewayAccount("julia", "discord", "j-disc"); err != nil {
+				if err := db.LinkGatewayAccount("mia", "discord", "j-disc"); err != nil {
 					t.Fatalf("LinkGatewayAccount: %v", err)
 				}
 			},
@@ -484,7 +484,7 @@ func TestResolveDestination(t *testing.T) {
 			name: "telegram initiable after a prior message",
 			setup: func(t *testing.T, db *store.DB) {
 				// linkUser saves a user message first → telegram becomes initiable.
-				linkUser(t, db, "julia", "telegram", "j-tg")
+				linkUser(t, db, "mia", "telegram", "j-tg")
 			},
 			wantGw:  "telegram",
 			wantExt: "j-tg",
@@ -493,14 +493,14 @@ func TestResolveDestination(t *testing.T) {
 			name: "nothing initiable produces explanatory error",
 			setup: func(t *testing.T, db *store.DB) {
 				// Link telegram without a message and no discord → nothing initiable.
-				if err := db.LinkGatewayAccount("julia", "telegram", "j-tg"); err != nil {
+				if err := db.LinkGatewayAccount("mia", "telegram", "j-tg"); err != nil {
 					t.Fatalf("LinkGatewayAccount: %v", err)
 				}
 			},
 			wantErr: true,
 			// Error must name the person, name the linked gateway, explain why,
 			// and state what unblocks it.
-			errSubs: []string{"julia", "telegram", "send one message", "Discord"},
+			errSubs: []string{"mia", "telegram", "send one message", "Discord"},
 		},
 	}
 
@@ -512,7 +512,7 @@ func TestResolveDestination(t *testing.T) {
 
 			tc.setup(t, db)
 
-			gw, ext, err := ResolveDestination(ctx, db, "julia")
+			gw, ext, err := ResolveDestination(ctx, db, "mia")
 			if tc.wantErr {
 				if err == nil {
 					t.Fatalf("ResolveDestination: expected error, got nil")
@@ -546,11 +546,11 @@ func TestResolveDestinationPrefersMostRecentInitiable(t *testing.T) {
 	defer cleanup()
 	ctx := context.Background()
 
-	linkUser(t, db, "julia", "discord", "j-disc")
+	linkUser(t, db, "mia", "discord", "j-disc")
 	time.Sleep(1100 * time.Millisecond)
-	linkUser(t, db, "julia", "telegram", "j-tg")
+	linkUser(t, db, "mia", "telegram", "j-tg")
 
-	gw, ext, err := ResolveDestination(ctx, db, "julia")
+	gw, ext, err := ResolveDestination(ctx, db, "mia")
 	if err != nil {
 		t.Fatalf("ResolveDestination: %v", err)
 	}
@@ -566,7 +566,7 @@ func TestResolveDestinationNoLinkedGateway(t *testing.T) {
 	defer cleanup()
 	ctx := context.Background()
 
-	_, _, err := ResolveDestination(ctx, db, "julia")
+	_, _, err := ResolveDestination(ctx, db, "mia")
 	if err == nil {
 		t.Fatal("expected error for user with no linked gateway, got nil")
 	}
@@ -595,7 +595,7 @@ func TestResolveDestinations(t *testing.T) {
 		{
 			name: "telegram never messaged is not initiable",
 			seed: func(t *testing.T, db *store.DB) {
-				if err := db.LinkGatewayAccount("julia", "telegram", "tg-1"); err != nil {
+				if err := db.LinkGatewayAccount("mia", "telegram", "tg-1"); err != nil {
 					t.Fatalf("LinkGatewayAccount: %v", err)
 				}
 			},
@@ -604,7 +604,7 @@ func TestResolveDestinations(t *testing.T) {
 		{
 			name: "discord only is initiable without prior message",
 			seed: func(t *testing.T, db *store.DB) {
-				if err := db.LinkGatewayAccount("julia", "discord", "dc-9"); err != nil {
+				if err := db.LinkGatewayAccount("mia", "discord", "dc-9"); err != nil {
 					t.Fatalf("LinkGatewayAccount: %v", err)
 				}
 			},
@@ -613,12 +613,12 @@ func TestResolveDestinations(t *testing.T) {
 		{
 			name: "both gateways, discord most recent first",
 			seed: func(t *testing.T, db *store.DB) {
-				linkUser(t, db, "julia", "telegram", "tg-1")
-				linkUser(t, db, "julia", "discord", "dc-1")
+				linkUser(t, db, "mia", "telegram", "tg-1")
+				linkUser(t, db, "mia", "discord", "dc-1")
 				// Backdate only the Telegram row (created_at is
 				// second-granular, so an explicit value is the only
 				// deterministic way to make Discord the most recently used).
-				if _, err := db.SQL().Exec(`UPDATE messages SET created_at = '2026-01-01 00:00:00' WHERE conversation_id = 'conv-julia' AND gateway = 'telegram'`); err != nil {
+				if _, err := db.SQL().Exec(`UPDATE messages SET created_at = '2026-01-01 00:00:00' WHERE conversation_id = 'conv-mia' AND gateway = 'telegram'`); err != nil {
 					t.Fatalf("backdating telegram message: %v", err)
 				}
 			},
@@ -630,14 +630,14 @@ func TestResolveDestinations(t *testing.T) {
 		{
 			name: "failed-gateway skip: telegram dead, discord reachable",
 			seed: func(t *testing.T, db *store.DB) {
-				linkUser(t, db, "julia", "telegram", "tg-1")
-				linkUser(t, db, "julia", "discord", "dc-1")
+				linkUser(t, db, "mia", "telegram", "tg-1")
+				linkUser(t, db, "mia", "discord", "dc-1")
 				// Make Telegram the most recently used — a caller that just
 				// failed on telegram/tg-1 must take discord/dc-1 next. Both
 				// linkUser calls share one conversation id, so the row is
 				// distinguished by gateway (created_at is second-granular, so
 				// an explicit value is the only deterministic way to order).
-				if _, err := db.SQL().Exec(`UPDATE messages SET created_at = '2026-01-01 00:00:00' WHERE conversation_id = 'conv-julia' AND gateway = 'discord'`); err != nil {
+				if _, err := db.SQL().Exec(`UPDATE messages SET created_at = '2026-01-01 00:00:00' WHERE conversation_id = 'conv-mia' AND gateway = 'discord'`); err != nil {
 					t.Fatalf("backdating discord message: %v", err)
 				}
 			},
@@ -653,12 +653,12 @@ func TestResolveDestinations(t *testing.T) {
 			defer cleanup()
 			tc.seed(t, db)
 
-			cands, err := ResolveDestinations(ctx, db, "julia")
+			cands, err := ResolveDestinations(ctx, db, "mia")
 			if tc.wantErr {
 				if err == nil {
 					t.Fatalf("expected an error, got %v", cands)
 				}
-				if !strings.Contains(err.Error(), "julia") {
+				if !strings.Contains(err.Error(), "mia") {
 					t.Errorf("error should name the user, got: %v", err)
 				}
 				return

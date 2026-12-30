@@ -35,6 +35,7 @@ type userMemoryDTO struct {
 	Label     string `json:"label"`
 	Value     string `json:"value"`
 	Scope     string `json:"scope"`
+	Pinned    bool   `json:"pinned"`
 	CreatedAt int64  `json:"created_at"`
 	UpdatedAt int64  `json:"updated_at"`
 }
@@ -116,6 +117,7 @@ func (s *Server) handleUserMemories(w http.ResponseWriter, r *http.Request) {
 			Label:     m.Label,
 			Value:     m.Value,
 			Scope:     "personal",
+			Pinned:    m.Pinned,
 			CreatedAt: m.CreatedAt.Unix(),
 			UpdatedAt: m.UpdatedAt.Unix(),
 		})
@@ -207,28 +209,50 @@ func (s *Server) handleUserMemoryItem(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) userMemoryUpdateValue(w http.ResponseWriter, r *http.Request, user string, id int64) {
 	var req struct {
-		Value string `json:"value"`
+		Value  *string `json:"value,omitempty"`
+		Pinned *bool   `json:"pinned,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "bad json", http.StatusBadRequest)
 		return
 	}
-	if !usermemory.ValidMemoryValue(req.Value) {
+	// A PUT may carry the value, the pinned flag, or both; a field absent
+	// from the body is left untouched. An explicit empty value is rejected.
+	if req.Value == nil && req.Pinned == nil {
 		http.Error(w, "value must be non-empty, ≤ 2048 chars, and free of control characters", http.StatusBadRequest)
 		return
 	}
-	updated, err := s.userMemory.UpdateMemoryValue(r.Context(), user, id, req.Value)
-	if err != nil {
-		jsonErr(w, err, http.StatusInternalServerError)
-		return
+	if req.Pinned != nil {
+		updated, err := s.userMemory.SetMemoryPinned(r.Context(), user, id, *req.Pinned)
+		if err != nil {
+			jsonErr(w, err, http.StatusInternalServerError)
+			return
+		}
+		if !updated {
+			http.Error(w, "memory not found", http.StatusNotFound)
+			return
+		}
+		s.auditFamilyState(r.Context(), user, "user_memory_web_pin",
+			map[string]any{"id": id, "pinned": *req.Pinned})
 	}
-	if !updated {
-		// Missing or owned by another user — indistinguishable on purpose.
-		http.Error(w, "memory not found", http.StatusNotFound)
-		return
+	if req.Value != nil {
+		if !usermemory.ValidMemoryValue(*req.Value) {
+			http.Error(w, "value must be non-empty, ≤ 2048 chars, and free of control characters", http.StatusBadRequest)
+			return
+		}
+		updated, err := s.userMemory.UpdateMemoryValue(r.Context(), user, id, *req.Value)
+		if err != nil {
+			jsonErr(w, err, http.StatusInternalServerError)
+			return
+		}
+		if !updated {
+			// Missing or owned by another user — indistinguishable on purpose.
+			http.Error(w, "memory not found", http.StatusNotFound)
+			return
+		}
+		s.auditFamilyState(r.Context(), user, "user_memory_web_update",
+			map[string]any{"id": id})
 	}
-	s.auditFamilyState(r.Context(), user, "user_memory_web_update",
-		map[string]any{"id": id})
 	jsonOK(w, map[string]any{"ok": true})
 }
 

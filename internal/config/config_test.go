@@ -1234,3 +1234,69 @@ func TestIsBlockedMCPEnvKey_StillStrict(t *testing.T) {
 		})
 	}
 }
+
+// TestMemoryConfig_Load pins the tiered-memory config surface (issue #556):
+// memory.core_budget_chars and memory.consolidation.* parse from YAML and
+// survive a Save round trip.
+func TestMemoryConfig_Load(t *testing.T) {
+	tests := []struct {
+		name         string
+		yaml         string
+		wantBudget   int
+		wantConsEnt  bool
+		wantInterval int
+	}{
+		{name: "unset memory block", yaml: ``, wantBudget: 0, wantConsEnt: false, wantInterval: 0},
+		{
+			name: "full memory block",
+			yaml: `memory:
+  core_budget_chars: 3000
+  consolidation:
+    enabled: true
+    interval_minutes: 120`,
+			wantBudget: 3000, wantConsEnt: true, wantInterval: 120,
+		},
+		{
+			name: "negative budget means unlimited",
+			yaml: `memory:
+  core_budget_chars: -1`,
+			wantBudget: -1, wantConsEnt: false, wantInterval: 0,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			configPath := filepath.Join(tmpDir, "config.yaml")
+			if err := os.WriteFile(configPath, []byte(tt.yaml), 0o600); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+			cfg, err := Load(configPath)
+			if err != nil {
+				t.Fatalf("load: %v", err)
+			}
+			if cfg.Memory.CoreBudgetChars != tt.wantBudget {
+				t.Errorf("CoreBudgetChars = %d, want %d", cfg.Memory.CoreBudgetChars, tt.wantBudget)
+			}
+			if cfg.Memory.Consolidation.Enabled != tt.wantConsEnt {
+				t.Errorf("Consolidation.Enabled = %v, want %v", cfg.Memory.Consolidation.Enabled, tt.wantConsEnt)
+			}
+			if cfg.Memory.Consolidation.IntervalMinutes != tt.wantInterval {
+				t.Errorf("IntervalMinutes = %d, want %d", cfg.Memory.Consolidation.IntervalMinutes, tt.wantInterval)
+			}
+			// Round trip through Save/Load keeps the memory block.
+			outPath := filepath.Join(tmpDir, "out.yaml")
+			if err := cfg.Save(outPath); err != nil {
+				t.Fatalf("save: %v", err)
+			}
+			reloaded, err := Load(outPath)
+			if err != nil {
+				t.Fatalf("reload: %v", err)
+			}
+			if reloaded.Memory.CoreBudgetChars != tt.wantBudget ||
+				reloaded.Memory.Consolidation.Enabled != tt.wantConsEnt ||
+				reloaded.Memory.Consolidation.IntervalMinutes != tt.wantInterval {
+				t.Errorf("round trip changed memory config: %+v", reloaded.Memory)
+			}
+		})
+	}
+}

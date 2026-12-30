@@ -43,6 +43,111 @@ func (s *Snapshot) IsEmpty() bool {
 
 const unavailableNotice = "<user_memory>\nmemory context temporarily unavailable — operating without personal memory\n</user_memory>"
 
+// DefaultCoreBudgetChars is the character budget of the always-injected
+// core memory block when config memory.core_budget_chars is unset (<=0).
+// Memories beyond the budget stay reachable via builtin__recall_user_memory.
+const DefaultCoreBudgetChars = 2000
+
+const coreOverflowNote = "Additional memories are available via the builtin__recall_user_memory tool."
+
+// RenderCore produces the bounded system-prompt block (issue #556).
+// Pinned memories are always included; unpinned memories fill the remaining
+// char budget most-recently-updated first. Anything that does not fit is
+// omitted and surfaced through a recall-tool note. budget <= 0 selects
+// DefaultCoreBudgetChars; a negative budget opts out of capping entirely and
+// renders everything (legacy behavior). A nil/empty snapshot renders "".
+func (s *Snapshot) RenderCore(budget int) string {
+	if s == nil {
+		return ""
+	}
+	if s.unavailable {
+		return unavailableNotice
+	}
+	if s.IsEmpty() {
+		return ""
+	}
+	if budget == 0 {
+		budget = DefaultCoreBudgetChars
+	}
+	if budget < 0 {
+		return s.Render()
+	}
+
+	all := make([]Memory, 0, 64)
+	for _, rows := range s.MemoriesByCategory {
+		all = append(all, rows...)
+	}
+	// Priority order: pinned first, then most recently updated, then
+	// deterministic tie-breakers so repeated renders are stable.
+	sort.SliceStable(all, func(i, j int) bool {
+		if all[i].Pinned != all[j].Pinned {
+			return all[i].Pinned
+		}
+		if !all[i].UpdatedAt.Equal(all[j].UpdatedAt) {
+			return all[i].UpdatedAt.After(all[j].UpdatedAt)
+		}
+		if all[i].ID != all[j].ID {
+			return all[i].ID < all[j].ID
+		}
+		return all[i].Label < all[j].Label
+	})
+
+	const wrapperLen = len("<user_memory>\n</user_memory>") +
+		len("Older background memories — the current and recent conversation takes precedence over these.\n")
+	used := wrapperLen + len(coreOverflowNote) + 1
+	var selected []Memory
+	omitted := 0
+	for _, m := range all {
+		itemLen := len(renderMemoryItem(m)) + 2 // separator + newline
+		if m.Pinned || used+itemLen <= budget {
+			selected = append(selected, m)
+			used += itemLen
+			continue
+		}
+		omitted++
+	}
+
+	var b strings.Builder
+	b.WriteString("<user_memory>\n")
+	b.WriteString("Older background memories — the current and recent conversation takes precedence over these.\n")
+	cats := make([]string, 0, 8)
+	seen := make(map[string]bool, len(selected))
+	for _, m := range selected {
+		if !seen[m.Category] {
+			seen[m.Category] = true
+			cats = append(cats, m.Category)
+		}
+	}
+	sort.Strings(cats)
+	for _, c := range cats {
+		fmt.Fprintf(&b, "- %s:", categoryDisplayLabel(c))
+		first := true
+		for _, m := range selected {
+			if m.Category != c {
+				continue
+			}
+			sep := " "
+			if !first {
+				sep = ". "
+				first = false
+			}
+			fmt.Fprintf(&b, "%s%s", sep, renderMemoryItem(m))
+		}
+		b.WriteString(".\n")
+	}
+	if omitted > 0 {
+		b.WriteString(coreOverflowNote + "\n")
+	}
+	b.WriteString("</user_memory>")
+	return b.String()
+}
+
+// renderMemoryItem renders one memory as "label — value" without category
+// grouping or trailing punctuation, so both Render and RenderCore share it.
+func renderMemoryItem(m Memory) string {
+	return fmt.Sprintf("%s — %s", m.Label, m.Value)
+}
+
 // Render produces the system-prompt-ready block. Opening and closing
 // <user_memory> tags are always present when Render returns a non-empty string.
 // Ordering is deterministic: categories alpha, labels alpha within each.
@@ -81,7 +186,7 @@ func (s *Snapshot) Render() string {
 			if i > 0 {
 				sep = ". "
 			}
-			fmt.Fprintf(&b, "%s%s — %s", sep, m.Label, m.Value)
+			fmt.Fprintf(&b, "%s%s", sep, renderMemoryItem(m))
 		}
 		b.WriteString(".\n")
 	}
@@ -106,7 +211,7 @@ func categoryDisplayLabel(name string) string {
 // Orphan rows (unknown user) are excluded and logged via slog.Warn.
 func (s *Store) AlwaysInjectedSnapshot(ctx context.Context, userName string) (*Snapshot, error) {
 	rows, err := s.db.SQL().QueryContext(ctx, `
-		SELECT id, user_name, category, label, value, created_at, updated_at
+		SELECT id, user_name, category, label, value, pinned, created_at, updated_at
 		FROM user_memories WHERE user_name = ?
 		ORDER BY category, label`, userName)
 	if err != nil {

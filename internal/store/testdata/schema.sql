@@ -417,6 +417,7 @@ CREATE TABLE user_memories (
 		value      TEXT NOT NULL,
 				created_at INTEGER NOT NULL,
 				updated_at INTEGER NOT NULL,
+				pinned     INTEGER NOT NULL DEFAULT 0,
 				UNIQUE(user_name, category, label)
 			);
 

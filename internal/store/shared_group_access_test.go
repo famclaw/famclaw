@@ -89,7 +89,7 @@ func TestSharedGroupThreadReachableByParticipants(t *testing.T) {
 		{
 			name: "dashboard list includes participant's group messages",
 			check: func(t *testing.T, db *DB) {
-				msgs, err := db.RecentMessagesByUser("bob", 10)
+				msgs, err := db.RecentMessagesByUser(context.Background(), "bob", 10)
 				if err != nil {
 					t.Fatalf("RecentMessagesByUser bob: %v", err)
 				}
@@ -108,7 +108,7 @@ func TestSharedGroupThreadReachableByParticipants(t *testing.T) {
 		{
 			name: "dashboard list excludes non-participant",
 			check: func(t *testing.T, db *DB) {
-				msgs, err := db.RecentMessagesByUser("carol", 10)
+				msgs, err := db.RecentMessagesByUser(context.Background(), "carol", 10)
 				if err != nil {
 					t.Fatalf("RecentMessagesByUser carol: %v", err)
 				}
@@ -120,7 +120,7 @@ func TestSharedGroupThreadReachableByParticipants(t *testing.T) {
 		{
 			name: "dashboard list keeps owner's full-thread view",
 			check: func(t *testing.T, db *DB) {
-				msgs, err := db.RecentMessagesByUser("alice", 10)
+				msgs, err := db.RecentMessagesByUser(context.Background(), "alice", 10)
 				if err != nil {
 					t.Fatalf("RecentMessagesByUser alice: %v", err)
 				}
@@ -175,7 +175,7 @@ func TestBlockedRowsHiddenFromSharedQueries(t *testing.T) {
 				t.Errorf("blocked row leaked through search to alice: %d hits (%q)", len(hits), hits[0].Snippet)
 			}
 
-			msgs, err := db.RecentMessagesByUser("alice", 20)
+			msgs, err := db.RecentMessagesByUser(context.Background(), "alice", 20)
 			if err != nil {
 				t.Fatalf("RecentMessagesByUser alice: %v", err)
 			}
@@ -186,7 +186,7 @@ func TestBlockedRowsHiddenFromSharedQueries(t *testing.T) {
 			}
 			// The sender still sees their OWN blocked rows (pre-existing
 			// dashboard behavior); only cross-member retrieval is blocked.
-			msgsBob, err := db.RecentMessagesByUser("bob", 20)
+			msgsBob, err := db.RecentMessagesByUser(context.Background(), "bob", 20)
 			if err != nil {
 				t.Fatalf("RecentMessagesByUser bob: %v", err)
 			}

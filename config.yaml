@@ -303,3 +303,18 @@ seccheck:
 #                                        # exceed 10s; 30s avoids intermittent
 #                                        # "deadline exceeded" failures (see
 #                                        # fc-websearch-honest-failure)
+
+# ── Memory (tiered personal memory, issue #556) ───────────────────────────────
+# Optional. Uncomment to customize.
+# memory:
+#   # Character budget of the always-injected <user_memory> core block.
+#   # Pinned memories always fit; overflow stays reachable via the
+#   # builtin__recall_user_memory tool. Default: 2000. Negative = unlimited.
+#   core_budget_chars: 2000
+#   # Opt-in "sleep-time" consolidation: periodically deduplicate, prune to
+#   # the 100-per-user cap, and extract durable facts from the recent
+#   # conversation window (one bounded LLM call per user). Only touches the
+#   # user_memories table. Default: off.
+#   consolidation:
+#     enabled: false
+#     interval_minutes: 360   # default 6h

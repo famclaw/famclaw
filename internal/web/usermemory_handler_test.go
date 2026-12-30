@@ -201,6 +201,54 @@ func TestUserMemories_Put_UpdateValue(t *testing.T) {
 	}
 }
 
+func TestUserMemories_Put_PinToggle(t *testing.T) {
+	cases := []struct {
+		name       string
+		user       string
+		body       string
+		wantStatus int
+		wantPinned bool   // when wantStatus is 200, the expected pinned flag
+		wantValue  string // when set, the expected stored value
+	}{
+		{name: "pin own row", user: "alice", body: `{"pinned":true}`, wantStatus: http.StatusOK, wantPinned: true},
+		{name: "unpin own row", user: "alice", body: `{"pinned":false}`, wantStatus: http.StatusOK, wantPinned: false},
+		{name: "pin with value update", user: "alice", body: `{"pinned":true,"value":"black, no sugar"}`, wantStatus: http.StatusOK, wantPinned: true, wantValue: "black, no sugar"},
+		{name: "empty body rejected", user: "alice", body: `{}`, wantStatus: http.StatusBadRequest},
+		{name: "other user's row is 404", user: "bob", body: `{"pinned":true}`, wantStatus: http.StatusNotFound},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, cleanup := newFamilyStateTestServer(t)
+			defer cleanup()
+			id := seedMemory(t, srv, "alice", "preferences", "coffee", "black")
+
+			path := "/api/user-memories/" + itoa(id)
+			rec := doAs(t, srv, tc.user, http.MethodPut, path, []byte(tc.body), srv.handleUserMemoryItem)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d (body: %s)", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+			if rec.Code != http.StatusOK {
+				return
+			}
+			got, err := srv.userMemory.GetMemoryByID(context.Background(), "alice", id)
+			if err != nil {
+				t.Fatalf("get after pin: %v", err)
+			}
+			if got.Pinned != tc.wantPinned {
+				t.Errorf("pinned = %v, want %v", got.Pinned, tc.wantPinned)
+			}
+			wantVal := tc.wantValue
+			if wantVal == "" {
+				// A pin-only PUT must not have touched the value.
+				wantVal = "black"
+			}
+			if got.Value != wantVal {
+				t.Errorf("value = %q, want %q", got.Value, wantVal)
+			}
+		})
+	}
+}
+
 func TestUserMemories_Delete(t *testing.T) {
 	srv, cleanup := newFamilyStateTestServer(t)
 	defer cleanup()

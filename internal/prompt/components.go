@@ -323,7 +323,13 @@ func userMemoryComponent(c BuildContext) (string, bool) {
 	if c.UserMemory == nil || c.UserMemory.IsEmpty() {
 		return "", false
 	}
-	return c.UserMemory.Render(), true
+	// Tiered injection (issue #556): a bounded core block rides in every
+	// prompt; the overflow stays reachable via the recall tool.
+	budget := 0
+	if c.Cfg != nil {
+		budget = c.Cfg.Memory.CoreBudgetChars
+	}
+	return c.UserMemory.RenderCore(budget), true
 }
 
 // dateComponent injects the host's current date and timezone into the
