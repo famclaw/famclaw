@@ -311,7 +311,7 @@ func (t *artifactTracker) wrap(inner func(ctx context.Context, name string, args
 				t.written = append(t.written, abs)
 				t.mu.Unlock()
 			}
-		case "builtin__send_file", "file_send":
+		case "builtin__send_file", "send_file":
 			path, _ := args["path"].(string)
 			if path == "" {
 				return out, nil
@@ -374,12 +374,18 @@ func (a *Agent) deliverResearchArtifacts(ctx context.Context, agentID string, ms
 	return delivered
 }
 
-// marshalJSONOrNull serializes v to a JSON string, returning "" when v is nil
-// or marshaling fails (the empty string is the column default meaning
-// "not set"). Never surfaces a marshal error to the caller: checkpointing is
-// best-effort metadata, not a delivery path.
+// marshalJSONOrNull serializes v to a JSON string, returning "" when v is
+// unset or marshaling fails (the empty string is the column default meaning
+// "not set"). A nil or empty []string counts as unset: json.Marshal would
+// emit the literal "null", which is non-empty and would defeat the
+// COALESCE(NULLIF(...)) preservation guard on later upserts. Never surfaces a
+// marshal error to the caller: checkpointing is best-effort metadata, not a
+// delivery path.
 func marshalJSONOrNull(v any) string {
 	if v == nil {
+		return ""
+	}
+	if s, ok := v.([]string); ok && len(s) == 0 {
 		return ""
 	}
 	b, err := json.Marshal(v)

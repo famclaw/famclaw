@@ -659,6 +659,7 @@ func TestArtifactTracker(t *testing.T) {
 	}{
 		{name: "file_write is collected", toolName: "builtin__file_write", path: "notes.md", want: []string{root + "/notes.md"}},
 		{name: "send_file is not re-delivered", toolName: "builtin__send_file", path: "notes.md", want: nil},
+		{name: "bare send_file form is not re-delivered", toolName: "send_file", path: "notes.md", want: nil},
 		{name: "failed write is ignored", innerErr: fmt.Errorf("denied"), toolName: "builtin__file_write", path: "notes.md", want: nil},
 		{name: "escaping path is skipped", toolName: "builtin__file_write", path: "../../etc/passwd", want: nil},
 		{name: "duplicate writes dedupe", toolName: "builtin__file_write", path: "notes.md", want: []string{root + "/notes.md"}},
@@ -691,6 +692,64 @@ func TestArtifactTracker(t *testing.T) {
 				if got[i] != tc.want[i] {
 					t.Errorf("collected[%d] = %q, want %q", i, got[i], tc.want[i])
 				}
+			}
+		})
+	}
+}
+
+// TestArtifactTracker_SelfSentNotRedelivered is the dedupe regression: when
+// the subagent both writes a file and sends it itself, finalize must not
+// re-deliver it. Covers both tool-name forms the LLM may emit.
+func TestArtifactTracker_SelfSentNotRedelivered(t *testing.T) {
+	root := t.TempDir()
+	a := setupResearchAgent(t, &mockSender{calls: make(chan *senderCall, 1)})
+	a.effectiveSandboxRoot = root
+	if err := os.WriteFile(root+"/notes.md", []byte("x"), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+
+	for _, sendName := range []string{"builtin__send_file", "send_file"} {
+		t.Run(sendName, func(t *testing.T) {
+			tracker := newArtifactTracker(a)
+			inner := func(ctx context.Context, name string, args map[string]any) (string, error) {
+				return "ok", nil
+			}
+			wrapped := tracker.wrap(inner)
+			if _, err := wrapped(context.Background(), "builtin__file_write", map[string]any{"path": "notes.md"}); err != nil {
+				t.Fatalf("file_write: %v", err)
+			}
+			if _, err := wrapped(context.Background(), sendName, map[string]any{"path": "notes.md"}); err != nil {
+				t.Fatalf("%s: %v", sendName, err)
+			}
+			if got := tracker.collected(); len(got) != 0 {
+				t.Errorf("collected = %v, want empty (file was already sent by the subagent)", got)
+			}
+		})
+	}
+}
+
+// TestMarshalJSONOrNull pins the "not set" contract: nil and empty/nil
+// slices marshal to "" (never the literal "null", which would defeat the
+// COALESCE(NULLIF(...)) preservation guard on later upserts), while real
+// values round-trip as JSON.
+func TestMarshalJSONOrNull(t *testing.T) {
+	var nilSlice []string
+	emptySlice := []string{}
+	tests := []struct {
+		name string
+		in   any
+		want string
+	}{
+		{name: "nil interface", in: nil, want: ""},
+		{name: "nil slice", in: nilSlice, want: ""},
+		{name: "empty slice", in: emptySlice, want: ""},
+		{name: "populated slice", in: []string{"a"}, want: `["a"]`},
+		{name: "map", in: map[string]any{"k": "v"}, want: `{"k":"v"}`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := marshalJSONOrNull(tc.in); got != tc.want {
+				t.Errorf("marshalJSONOrNull(%v) = %q, want %q", tc.in, got, tc.want)
 			}
 		})
 	}
