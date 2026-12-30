@@ -55,6 +55,16 @@ const repeatToolSucceededStuckMessage = "A tool ran for me this turn, but it ret
 // resolving the block first (answer-reliability: never hide the real reason).
 const repeatToolBlockedStuckMessage = "The action I needed for this turn was blocked — denied, skipped, or awaiting approval — so I can't confirm the current state right now, and I won't repeat an earlier answer in place of verifying it. Ask me to re-check once the action is unblocked, or verify manually."
 
+// repeatStuckFollowUpMessage is the concise follow-up variant delivered when
+// the repeat guard would emit a stuck string the conversation's most recent
+// assistant message already carries: back-to-back turns must never spam the
+// exact same canned fallback (issue #570 — the Dec incident shape fired the
+// identical string 9 turns in a row). It is deliberately shorter than
+// minRepeatGuardDuplicateRunes so the follow-up can never itself anchor a
+// duplicate match, and it reads naturally as a reply to the prior stuck
+// message rather than repeating it verbatim.
+const repeatStuckFollowUpMessage = "I'm still unable to confirm the current state — ask me to re-check, or verify manually."
+
 // minRepeatGuardDuplicateRunes is the minimum normalized length (in runes) an
 // output must have to count as a stale re-emission. Short boilerplate replies
 // ("Yes, it's on your calendar.", "Sure — done.", "You're welcome.") can be
@@ -78,6 +88,12 @@ func normalizeForRepeatCompare(s string) string {
 // counts as a duplicate — the empty-response guard owns that case — and
 // output shorter than minRepeatGuardDuplicateRunes is treated as legitimate
 // short-answer repetition, never as the stale re-emission shape.
+//
+// The guard's own stuck messages are EXCLUDED from the comparison corpus
+// (issue #570): once a stuck message is persisted as an assistant message,
+// a prior fallback must never itself anchor a duplicate match on the next
+// turn — that self-reinforcement is what turned one guard firing into nine
+// identical emissions in a row.
 func outputDuplicatesAssistantHistory(history []*store.Message, output string) bool {
 	norm := normalizeForRepeatCompare(output)
 	if utf8.RuneCountInString(norm) < minRepeatGuardDuplicateRunes {
@@ -85,6 +101,9 @@ func outputDuplicatesAssistantHistory(history []*store.Message, output string) b
 	}
 	for _, m := range history {
 		if m == nil || m.Role != "assistant" {
+			continue
+		}
+		if IsRepeatGuardStuckMessage(m.Content) {
 			continue
 		}
 		if normalizeForRepeatCompare(m.Content) == norm {
@@ -157,8 +176,17 @@ func (a *Agent) shouldRepeatGuard(history []*store.Message, turn *agentcore.Turn
 // happened: a tool that ran without verifiable evidence gets a message
 // acknowledging that; a tool that never executed (denied, pending approval,
 // skipped) gets a message naming the block rather than implying the model
-// simply repeated itself; otherwise the plain stuck message.
-func repeatGuardStuckMessageFor(turn *agentcore.Turn) string {
+// simply repeated itself; otherwise the plain stuck message. The picked
+// message then goes through suppressRepeatStuckSpam so consecutive turns
+// never deliver the identical canned string.
+func repeatGuardStuckMessageFor(history []*store.Message, turn *agentcore.Turn) string {
+	return suppressRepeatStuckSpam(history, stuckMessageForTurn(turn))
+}
+
+// stuckMessageForTurn picks the accurate stuck message for a turn WITHOUT the
+// consecutive-emission dedup — the base selection every stuck variant derives
+// from.
+func stuckMessageForTurn(turn *agentcore.Turn) string {
 	if turnHasToolSuccess(turn) {
 		return repeatToolSucceededStuckMessage
 	}
@@ -166,6 +194,34 @@ func repeatGuardStuckMessageFor(turn *agentcore.Turn) string {
 		return repeatToolBlockedStuckMessage
 	}
 	return repeatStuckMessage
+}
+
+// lastAssistantContent returns the content of the most recent assistant
+// message in the conversation window, or "" when there is none.
+func lastAssistantContent(history []*store.Message) string {
+	for i := len(history) - 1; i >= 0; i-- {
+		if m := history[i]; m != nil && m.Role == "assistant" {
+			return m.Content
+		}
+	}
+	return ""
+}
+
+// suppressRepeatStuckSpam caps consecutive identical stuck-message emissions
+// (issue #570): when the conversation's most recent assistant message is
+// already the same stuck string about to be delivered — possibly behind the
+// outbound provenance note, which is stripped before comparing — the concise
+// follow-up variant is delivered instead, so the exact same canned fallback
+// never repeats across back-to-back turns.
+func suppressRepeatStuckSpam(history []*store.Message, msg string) string {
+	if msg == "" {
+		return msg
+	}
+	prev := lastAssistantContent(history)
+	if prev != "" && normalizeForRepeatCompare(stripProvenanceNote(prev)) == normalizeForRepeatCompare(msg) {
+		return repeatStuckFollowUpMessage
+	}
+	return msg
 }
 
 // turnHasBlockedToolCall reports whether any tool call this turn was blocked
@@ -227,5 +283,6 @@ func IsRepeatGuardStuckMessage(s string) bool {
 	body = strings.TrimSpace(strings.TrimPrefix(body, receipt.UnverifiedResultNote))
 	return body == repeatStuckMessage ||
 		body == repeatToolSucceededStuckMessage ||
-		body == repeatToolBlockedStuckMessage
+		body == repeatToolBlockedStuckMessage ||
+		body == repeatStuckFollowUpMessage
 }

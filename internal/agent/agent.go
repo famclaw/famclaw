@@ -767,7 +767,7 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 			// path), so replace the duplicate with the accurate stuck
 			// message instead of re-prompting.
 			log.Printf("[agent][%s] repeat guard: re-prompt budget already spent this turn (fresh-search retry ran) — delivering stuck message instead of a second re-prompt", a.user.Name)
-			turn.Output = repeatGuardStuckMessageFor(turn)
+			turn.Output = repeatGuardStuckMessageFor(history, turn)
 		} else if turnHasRecordedToolAttempt(turn) {
 			// Defense in depth: a tool interaction is already recorded this
 			// turn (failed, uncertain, denied, skipped, pending, or success
@@ -780,7 +780,7 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 			// turn: a tool that ran without verifiable evidence gets a
 			// message acknowledging it, not one implying no verification
 			// occurred.
-			turn.Output = repeatGuardStuckMessageFor(turn)
+			turn.Output = repeatGuardStuckMessageFor(history, turn)
 		} else {
 			n := len(turn.Messages)
 			if n == 0 || turn.Messages[n-1].Role != "system" || turn.Messages[n-1].Content != repeatGuardDirective {
@@ -794,7 +794,7 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 				// gate). Assign the stuck message explicitly so the delivered
 				// result matches the logged behavior.
 				log.Printf("[agent][%s] repeat guard retry pipeline error: %v (delivering stuck message)", a.user.Name, err2)
-				turn.Output = repeatStuckMessage
+				turn.Output = suppressRepeatStuckSpam(history, repeatStuckMessage)
 			} else if resp, done := a.gateOutput(ctx, turn); done {
 				return resp, nil
 			}
@@ -817,7 +817,7 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 				// this turn. bufferedTokens is nil, so the drain emits the
 				// replacement because turn.Output != raw ("" join).
 				log.Printf("[agent][%s] repeat guard: second ungrounded duplicate — delivering stuck message", a.user.Name)
-				turn.Output = repeatGuardStuckMessageFor(turn)
+				turn.Output = repeatGuardStuckMessageFor(history, turn)
 			}
 		}
 	}
