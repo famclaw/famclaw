@@ -1,0 +1,238 @@
+package store
+
+import (
+	"context"
+	"testing"
+	"time"
+)
+
+// TestResearchStatus_CheckpointFields verifies that the durable checkpoint
+// columns (issue #557) round-trip through Upsert/Get: preset, tools,
+// handoff_payload, artifact_refs, and the attempts counter.
+func TestResearchStatus_CheckpointFields(t *testing.T) {
+	db, cleanup := newTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name   string
+		record *ResearchStatus
+	}{
+		{
+			name: "running record with preset and tools",
+			record: &ResearchStatus{
+				UserName: "dep", AgentID: "agent-1", Prompt: "find odyssey",
+				Status: ResearchStatusRunning, Preset: "research",
+				Tools:   `["web_fetch","web_search"]`,
+				Gateway: "telegram", ChatID: "chat-1",
+				CreatedAt: now, StartedAt: now,
+			},
+		},
+		{
+			name: "terminal record with handoff payload and artifacts",
+			record: &ResearchStatus{
+				UserName: "dep", AgentID: "agent-2", Prompt: "deep research",
+				Status: ResearchStatusCompleted, Result: "the answer",
+				Deliverable: "🔬 Research complete:\nthe answer", Delivered: true,
+				Preset:         "browser_task",
+				Tools:          `["web_fetch"]`,
+				HandoffPayload: `{"agent_id":"agent-2","status":"completed"}`,
+				ArtifactRefs:   `["/sandbox/report.md"]`,
+				Gateway:        "discord", ChatID: "user-9",
+				CreatedAt: now, StartedAt: now, EndedAt: &now,
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := db.UpsertResearchStatus(tc.record); err != nil {
+				t.Fatalf("UpsertResearchStatus: %v", err)
+			}
+			got, err := db.GetResearchStatus(ctx, tc.record.UserName, tc.record.AgentID)
+			if err != nil || got == nil {
+				t.Fatalf("GetResearchStatus: err=%v got=%v", err, got)
+			}
+			if got.Attempts != 1 {
+				t.Errorf("Attempts = %d, want 1 on first insert", got.Attempts)
+			}
+			if got.Preset != tc.record.Preset {
+				t.Errorf("Preset = %q, want %q", got.Preset, tc.record.Preset)
+			}
+			if got.Tools != tc.record.Tools {
+				t.Errorf("Tools = %q, want %q", got.Tools, tc.record.Tools)
+			}
+			if got.HandoffPayload != tc.record.HandoffPayload {
+				t.Errorf("HandoffPayload = %q, want %q", got.HandoffPayload, tc.record.HandoffPayload)
+			}
+			if got.ArtifactRefs != tc.record.ArtifactRefs {
+				t.Errorf("ArtifactRefs = %q, want %q", got.ArtifactRefs, tc.record.ArtifactRefs)
+			}
+		})
+	}
+}
+
+// TestResearchStatus_AttemptsCountersRestarts verifies that re-starting the
+// same (user_name, agent_id) task after a terminal state increments the
+// attempts counter (the scheduler's ID counter resets on restart, so IDs get
+// reused), while terminal updates never inflate it.
+func TestResearchStatus_AttemptsCountersRestarts(t *testing.T) {
+	db, cleanup := newTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+
+	start := &ResearchStatus{
+		UserName: "dep", AgentID: "agent-1", Prompt: "p",
+		Status: ResearchStatusRunning, Gateway: "telegram", ChatID: "chat-1",
+		CreatedAt: now, StartedAt: now,
+	}
+	if err := db.UpsertResearchStatus(start); err != nil {
+		t.Fatalf("first start: %v", err)
+	}
+
+	terminal := *start
+	terminal.Status = ResearchStatusCompleted
+	terminal.Result = "done"
+	terminal.EndedAt = &now
+	if err := db.UpsertResearchStatus(&terminal); err != nil {
+		t.Fatalf("terminal: %v", err)
+	}
+
+	// Re-start after the terminal state (ID reuse after a restart).
+	restart := *start
+	restart.StartedAt = now.Add(time.Hour)
+	if err := db.UpsertResearchStatus(&restart); err != nil {
+		t.Fatalf("restart: %v", err)
+	}
+
+	got, err := db.GetResearchStatus(ctx, "dep", "agent-1")
+	if err != nil || got == nil {
+		t.Fatalf("GetResearchStatus: err=%v got=%v", err, got)
+	}
+	if got.Attempts != 2 {
+		t.Errorf("Attempts = %d, want 2 after a restart of the same task id", got.Attempts)
+	}
+	if got.Status != ResearchStatusRunning {
+		t.Errorf("Status = %q, want running", got.Status)
+	}
+
+	// A second terminal update must not inflate attempts again.
+	terminal2 := *got
+	terminal2.Status = ResearchStatusCompleted
+	if err := db.UpsertResearchStatus(&terminal2); err != nil {
+		t.Fatalf("second terminal: %v", err)
+	}
+	got2, _ := db.GetResearchStatus(ctx, "dep", "agent-1")
+	if got2.Attempts != 2 {
+		t.Errorf("Attempts = %d after terminal update, want it unchanged at 2", got2.Attempts)
+	}
+}
+
+// TestResearchStatus_TerminalUpdateKeepsCheckpointFields verifies that a
+// terminal upsert (which carries empty preset/tools/handoff on the struct)
+// never wipes checkpoint columns written by the running insert.
+func TestResearchStatus_TerminalUpdateKeepsCheckpointFields(t *testing.T) {
+	db, cleanup := newTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+
+	start := &ResearchStatus{
+		UserName: "dep", AgentID: "agent-1", Prompt: "p",
+		Status: ResearchStatusRunning, Preset: "research",
+		Tools:   `["web_fetch"]`,
+		Gateway: "telegram", ChatID: "chat-1",
+		CreatedAt: now, StartedAt: now,
+	}
+	if err := db.UpsertResearchStatus(start); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	terminal := &ResearchStatus{
+		UserName: "dep", AgentID: "agent-1", Prompt: "p",
+		Status: ResearchStatusCompleted, Result: "done",
+		Delivered: true,
+		Gateway:   "telegram", ChatID: "chat-1",
+		CreatedAt: now, StartedAt: now, EndedAt: &now,
+		// Preset/Tools intentionally empty.
+	}
+	if err := db.UpsertResearchStatus(terminal); err != nil {
+		t.Fatalf("terminal: %v", err)
+	}
+
+	got, err := db.GetResearchStatus(ctx, "dep", "agent-1")
+	if err != nil || got == nil {
+		t.Fatalf("GetResearchStatus: err=%v got=%v", err, got)
+	}
+	if got.Preset != "research" {
+		t.Errorf("Preset = %q, want it preserved as %q", got.Preset, "research")
+	}
+	if got.Tools != `["web_fetch"]` {
+		t.Errorf("Tools = %q, want it preserved", got.Tools)
+	}
+}
+
+// TestReconcileInterruptedResearch verifies the startup reconciliation: rows
+// left "running" by a dead previous process are marked interrupted with an
+// honest result, terminal rows are untouched, and the interrupted rows are
+// returned for best-effort notification.
+func TestReconcileInterruptedResearch(t *testing.T) {
+	db, cleanup := newTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+
+	running := &ResearchStatus{
+		UserName: "dep", AgentID: "agent-1", Prompt: "p",
+		Status: ResearchStatusRunning, Gateway: "telegram", ChatID: "chat-1",
+		CreatedAt: now, StartedAt: now,
+	}
+	if err := db.UpsertResearchStatus(running); err != nil {
+		t.Fatalf("seed running: %v", err)
+	}
+	completed := &ResearchStatus{
+		UserName: "dep", AgentID: "agent-2", Prompt: "p",
+		Status: ResearchStatusCompleted, Result: "done",
+		Gateway: "telegram", ChatID: "chat-1",
+		CreatedAt: now, StartedAt: now, EndedAt: &now,
+	}
+	if err := db.UpsertResearchStatus(completed); err != nil {
+		t.Fatalf("seed completed: %v", err)
+	}
+
+	got, err := db.ReconcileInterruptedResearch(ctx, now.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("ReconcileInterruptedResearch: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("returned %d rows, want exactly the 1 orphaned running task", len(got))
+	}
+	if got[0].AgentID != "agent-1" || got[0].Status != ResearchStatusInterrupted {
+		t.Errorf("got = %+v, want agent-1 interrupted", got[0])
+	}
+	if got[0].Result == "" || got[0].Deliverable == "" {
+		t.Errorf("interrupted row must carry an honest result/deliverable, got %+v", got[0])
+	}
+	if got[0].EndedAt == nil {
+		t.Error("interrupted row must have EndedAt set")
+	}
+
+	// The terminal row must be untouched.
+	second, err := db.GetResearchStatus(ctx, "dep", "agent-2")
+	if err != nil || second == nil {
+		t.Fatalf("GetResearchStatus agent-2: err=%v", err)
+	}
+	if second.Status != ResearchStatusCompleted {
+		t.Errorf("agent-2 status = %q, want completed (untouched)", second.Status)
+	}
+
+	// A second reconcile is a no-op (nothing is running anymore).
+	again, err := db.ReconcileInterruptedResearch(ctx, now.Add(2*time.Minute))
+	if err != nil {
+		t.Fatalf("second reconcile: %v", err)
+	}
+	if len(again) != 0 {
+		t.Errorf("second reconcile returned %d rows, want 0", len(again))
+	}
+}

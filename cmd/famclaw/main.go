@@ -1136,6 +1136,36 @@ func main() {
 		log.Printf("Gateways: %d started", len(gateways))
 	}
 
+	// Reconcile research tasks that were still "running" when the previous
+	// process died (issue #557). The in-memory subagent scheduler does not
+	// survive restarts, so a running row is orphaned: mark it interrupted
+	// with an honest result and best-effort notify the originating
+	// conversation, instead of letting the task vanish silently.
+	if interrupted, err := db.ReconcileInterruptedResearch(gwCtx, time.Now()); err != nil {
+		log.Printf("Research reconcile: %v", err)
+	} else if len(interrupted) > 0 {
+		log.Printf("Research reconcile: %d orphaned task(s) marked interrupted", len(interrupted))
+		for _, r := range interrupted {
+			var sendErr error
+			if sender, ok := senderRegistry[r.Gateway]; ok && r.ChatID != "" {
+				notifyCtx, cancel := context.WithTimeout(gwCtx, 30*time.Second)
+				sendErr = sender.Send(notifyCtx, r.ChatID, r.Deliverable)
+				cancel()
+			} else {
+				sendErr = fmt.Errorf("no sender registered for gateway %q", r.Gateway)
+			}
+			r.Delivered = sendErr == nil
+			r.DeliveryErr = ""
+			if sendErr != nil {
+				r.DeliveryErr = sendErr.Error()
+				log.Printf("Research reconcile: notify for %s failed: %v", r.AgentID, sendErr)
+			}
+			if err := db.UpsertResearchStatus(r); err != nil {
+				log.Printf("Research reconcile: record delivery for %s: %v", r.AgentID, err)
+			}
+		}
+	}
+
 	// Reminder scheduler — delivers due reminders proactively through the
 	// appropriate gateway. Shares the gateway senders registered above into
 	// senderRegistry, keyed by gateway name (the same keys the dispatcher

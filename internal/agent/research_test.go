@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -49,14 +50,15 @@ func TestBuildResearchDeliverable(t *testing.T) {
 		timeoutSec int
 		wantSubstr string
 	}{
-		{name: "completed", state: store.ResearchStatusCompleted, resultText: "odyssey not playing", timeoutSec: 300, wantSubstr: "🔬 Research task agent-1 completed:\nodyssey not playing"},
-		{name: "failed", state: store.ResearchStatusFailed, resultText: "HTTP 404", timeoutSec: 300, wantSubstr: "❌ Research task agent-1 failed: HTTP 404"},
+		{name: "completed", state: store.ResearchStatusCompleted, resultText: "odyssey not playing", timeoutSec: 300, wantSubstr: "🔬 Research complete:\nodyssey not playing"},
+		{name: "failed", state: store.ResearchStatusFailed, resultText: "HTTP 404", timeoutSec: 300, wantSubstr: "❌ Research task failed: HTTP 404"},
 		{name: "timed_out", state: store.ResearchStatusTimedOut, resultText: "context deadline", timeoutSec: 300, wantSubstr: "timed out after 300 seconds"},
-		{name: "unknown state falls back", state: "weird", resultText: "x", timeoutSec: 1, wantSubstr: "📋 Research task agent-1: x"},
+		{name: "interrupted", state: store.ResearchStatusInterrupted, resultText: "the server restarted", timeoutSec: 300, wantSubstr: "⚠️ the server restarted"},
+		{name: "unknown state falls back", state: "weird", resultText: "x", timeoutSec: 1, wantSubstr: "📋 Research update: x"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := buildResearchDeliverable("agent-1", tc.state, tc.resultText, tc.timeoutSec)
+			got := buildResearchDeliverable(tc.state, tc.resultText, tc.timeoutSec)
 			if !strings.Contains(got, tc.wantSubstr) {
 				t.Errorf("got %q, want substring %q", got, tc.wantSubstr)
 			}
@@ -104,8 +106,8 @@ func TestFinalizeResearch_DeliveryFailure(t *testing.T) {
 	clock := &fakeClock{t: time.Date(2026, 7, 23, 18, 18, 13, 0, time.UTC)}
 	a.nowFn = clock.now
 
-	const deliverableWant = "❌ Research task agent-1 failed: boom"
-	a.finalizeResearch(context.Background(), "agent-1", store.ResearchStatusFailed, "boom", 300, "find odyssey", a.msgContext)
+	const deliverableWant = "❌ Research task failed: boom"
+	a.finalizeResearch(context.Background(), "agent-1", store.ResearchStatusFailed, "boom", 300, "find odyssey", a.msgContext, nil)
 
 	s, err := a.db.GetResearchStatus(context.Background(), a.user.Name, "agent-1")
 	if err != nil {
@@ -157,7 +159,7 @@ func TestFinalizeResearch_DeliverySuccess(t *testing.T) {
 	a := setupResearchAgent(t, sink)
 	a.nowFn = func() time.Time { return time.Date(2026, 7, 23, 18, 30, 0, 0, time.UTC) }
 
-	a.finalizeResearch(context.Background(), "agent-1", store.ResearchStatusCompleted, "the odyssey is not in theaters", 300, "research odyssey", a.msgContext)
+	a.finalizeResearch(context.Background(), "agent-1", store.ResearchStatusCompleted, "the odyssey is not in theaters", 300, "research odyssey", a.msgContext, nil)
 
 	s, err := a.db.GetResearchStatus(context.Background(), a.user.Name, "agent-1")
 	if err != nil || s == nil {
@@ -179,7 +181,7 @@ func TestFinalizeResearch_DeliverySuccess(t *testing.T) {
 		if call.chatID != "chat-1" {
 			t.Errorf("chatID = %q, want %q", call.chatID, "chat-1")
 		}
-		if !strings.Contains(call.text, "🔬 Research task agent-1 completed") {
+		if !strings.Contains(call.text, "🔬 Research complete") {
 			t.Errorf("delivered text = %q, want completed marker", call.text)
 		}
 	default:
@@ -192,7 +194,7 @@ func TestFinalizeResearch_DeliverySuccess(t *testing.T) {
 func TestFinalizeResearch_TimedOut(t *testing.T) {
 	sender := &errSender{err: fmt.Errorf("no sender")}
 	a := setupResearchAgent(t, sender)
-	a.finalizeResearch(context.Background(), "agent-1", store.ResearchStatusTimedOut, "context deadline exceeded", 300, "deep research", a.msgContext)
+	a.finalizeResearch(context.Background(), "agent-1", store.ResearchStatusTimedOut, "context deadline exceeded", 300, "deep research", a.msgContext, nil)
 
 	out, err := a.handleResearchStatus(context.Background(), map[string]any{"agent_id": "agent-1"})
 	if err != nil {
@@ -217,9 +219,9 @@ func TestResearchStatus_RunningThenTerminal(t *testing.T) {
 	clock := &fakeClock{t: time.Date(2026, 7, 23, 18, 17, 39, 0, time.UTC)}
 	a.nowFn = clock.now
 
-	a.persistResearchStart("agent-1", "find odyssey", 300, a.msgContext)
+	a.persistResearchStart("agent-1", "find odyssey", 300, "", nil, a.msgContext)
 	clock.t = time.Date(2026, 7, 23, 18, 18, 13, 0, time.UTC)
-	a.finalizeResearch(context.Background(), "agent-1", store.ResearchStatusFailed, "boom", 300, "find odyssey", a.msgContext)
+	a.finalizeResearch(context.Background(), "agent-1", store.ResearchStatusFailed, "boom", 300, "find odyssey", a.msgContext, nil)
 
 	s, err := a.db.GetResearchStatus(context.Background(), a.user.Name, "agent-1")
 	if err != nil || s == nil {
@@ -251,7 +253,7 @@ func TestFinalizeResearch_UsesMsgCtxGateway(t *testing.T) {
 		Gateway:    "discord",
 		ExternalID: "discord-chat-1",
 	}
-	a.finalizeResearch(context.Background(), "agent-1", store.ResearchStatusCompleted, "the answer", 300, "research", discordCtx)
+	a.finalizeResearch(context.Background(), "agent-1", store.ResearchStatusCompleted, "the answer", 300, "research", discordCtx, nil)
 
 	// The message saved to the conversation history must carry the
 	// msgCtx gateway (discord), not the agent's construction-time gateway
@@ -288,7 +290,7 @@ func TestFinalizeResearch_ZeroValueMsgContextSavesUnknown(t *testing.T) {
 	a := setupResearchAgent(t, sink)
 
 	zeroCtx := gateway.MsgContext{}
-	a.finalizeResearch(context.Background(), "agent-1", store.ResearchStatusCompleted, "the answer", 300, "research", zeroCtx)
+	a.finalizeResearch(context.Background(), "agent-1", store.ResearchStatusCompleted, "the answer", 300, "research", zeroCtx, nil)
 
 	hist, err := a.db.GetConversationHistory(a.convID, 20)
 	if err != nil {
@@ -315,7 +317,7 @@ func TestPersistResearchStart_Running(t *testing.T) {
 	a := setupResearchAgent(t, &errSender{err: fmt.Errorf("nope")})
 	a.nowFn = func() time.Time { return time.Date(2026, 7, 23, 18, 17, 39, 0, time.UTC) }
 
-	a.persistResearchStart("agent-1", "find odyssey", 300, a.msgContext)
+	a.persistResearchStart("agent-1", "find odyssey", 300, "", nil, a.msgContext)
 
 	s, err := a.db.GetResearchStatus(context.Background(), a.user.Name, "agent-1")
 	if err != nil || s == nil {
@@ -335,7 +337,7 @@ func TestPersistResearchStart_Running(t *testing.T) {
 // TestHandleResearchStatus_ByAgentID checks the tool returns a single task.
 func TestHandleResearchStatus_ByAgentID(t *testing.T) {
 	a := setupResearchAgent(t, &mockSender{calls: make(chan *senderCall, 1)})
-	a.finalizeResearch(context.Background(), "agent-1", store.ResearchStatusCompleted, "the odyssey is not playing any theaters this Sunday", 300, "research odyssey", a.msgContext)
+	a.finalizeResearch(context.Background(), "agent-1", store.ResearchStatusCompleted, "the odyssey is not playing any theaters this Sunday", 300, "research odyssey", a.msgContext, nil)
 
 	out, err := a.handleResearchStatus(context.Background(), map[string]any{"agent_id": "agent-1"})
 	if err != nil {
@@ -351,7 +353,7 @@ func TestHandleResearchStatus_ByAgentID(t *testing.T) {
 // TestHandleResearchStatus_List checks the no-arg list path.
 func TestHandleResearchStatus_List(t *testing.T) {
 	a := setupResearchAgent(t, &mockSender{calls: make(chan *senderCall, 1)})
-	a.finalizeResearch(context.Background(), "agent-1", store.ResearchStatusCompleted, "result one", 300, "p1", a.msgContext)
+	a.finalizeResearch(context.Background(), "agent-1", store.ResearchStatusCompleted, "result one", 300, "p1", a.msgContext, nil)
 
 	out, err := a.handleResearchStatus(context.Background(), map[string]any{})
 	if err != nil {
@@ -472,7 +474,7 @@ func TestResolveSubagentOutcome_FastFailureNotTimeout(t *testing.T) {
 			// CRITICAL REGRESSION ASSERTION: a Failed state must NEVER be
 			// rendered as the fabricated 300-second timeout deliverable.
 			if state == store.ResearchStatusFailed {
-				deliverable := buildResearchDeliverable("agent-1", state, resultText, 300)
+				deliverable := buildResearchDeliverable(state, resultText, 300)
 				if strings.Contains(deliverable, "timed out after 300 seconds") {
 					t.Errorf("Failed deliverable = %q, must NOT contain 'timed out after 300 seconds' -- a fast failure must not be fabricating a 300s timeout", deliverable)
 				}
@@ -530,7 +532,7 @@ func TestShutdownCancelledSubagent_RecordedAsFailed(t *testing.T) {
 	// context, as handleSpawnAgent does).
 	finalCtx, finalCancel := context.WithTimeout(context.Background(), finalizeTimeout)
 	defer finalCancel()
-	a.finalizeResearch(finalCtx, "agent-shutdown", state, resultText, 300, "find hvac", a.msgContext)
+	a.finalizeResearch(finalCtx, "agent-shutdown", state, resultText, 300, "find hvac", a.msgContext, nil)
 
 	// Verify the DB record is truthful.
 	s, err := a.db.GetResearchStatus(context.Background(), a.user.Name, "agent-shutdown")
@@ -549,8 +551,10 @@ func TestShutdownCancelledSubagent_RecordedAsFailed(t *testing.T) {
 	if !strings.Contains(s.Deliverable, "context canceled") {
 		t.Errorf("deliverable = %q, should contain the truthful reason", s.Deliverable)
 	}
-	if !strings.Contains(s.Deliverable, "agent-shutdown") {
-		t.Errorf("deliverable = %q, should mention the agent ID", s.Deliverable)
+	// Issue #557: the user-facing deliverable must not expose the internal
+	// agent-N task label.
+	if strings.Contains(s.Deliverable, "agent-shutdown") {
+		t.Errorf("deliverable = %q, must not expose the internal agent ID", s.Deliverable)
 	}
 }
 
@@ -582,5 +586,112 @@ func TestResolveSubagentOutcome_LifetimeContextShutdown(t *testing.T) {
 	// Must NOT claim a deadline.
 	if strings.Contains(resultText, "deadline") {
 		t.Errorf("resultText = %q, must not claim deadline exceeded", resultText)
+	}
+}
+
+// TestFinalizeResearch_ArtifactHandoff verifies issue #557's structured
+// handoff: files the subagent produced are delivered to the originating
+// conversation via the FileSender path, and the delivered references plus a
+// JSON handoff payload are checkpointed on the task record.
+func TestFinalizeResearch_ArtifactHandoff(t *testing.T) {
+	sink := &mockSender{calls: make(chan *senderCall, 8)}
+	fileSink := &capturingFileSender{}
+	a := setupResearchAgent(t, sink)
+	a.fileSenderRegistry = map[string]gateway.FileSender{"telegram": fileSink}
+
+	root := t.TempDir()
+	a.effectiveSandboxRoot = root
+	artifactPath := root + "/report.md"
+	if err := os.WriteFile(artifactPath, []byte("findings"), 0o600); err != nil {
+		t.Fatalf("write artifact fixture: %v", err)
+	}
+
+	a.finalizeResearch(context.Background(), "agent-1", store.ResearchStatusCompleted,
+		"the odyssey is not in theaters", 300, "research odyssey", a.msgContext,
+		[]string{artifactPath, artifactPath /* duplicate: must be delivered once */})
+
+	if fileSink.file.Name != "report.md" {
+		t.Errorf("delivered file = %q, want report.md", fileSink.file.Name)
+	}
+	if string(fileSink.file.Data) != "findings" {
+		t.Errorf("delivered data = %q, want %q", fileSink.file.Data, "findings")
+	}
+	if fileSink.destination.ExternalID != "chat-1" {
+		t.Errorf("file destination = %+v, want chat-1", fileSink.destination)
+	}
+
+	s, err := a.db.GetResearchStatus(context.Background(), a.user.Name, "agent-1")
+	if err != nil || s == nil {
+		t.Fatalf("GetResearchStatus: err=%v s=%v", err, s)
+	}
+	if !strings.Contains(s.ArtifactRefs, "report.md") {
+		t.Errorf("ArtifactRefs = %q, want it to contain report.md", s.ArtifactRefs)
+	}
+	if !strings.Contains(s.HandoffPayload, `"status":"completed"`) {
+		t.Errorf("HandoffPayload = %q, want it to carry the structured status", s.HandoffPayload)
+	}
+	if !strings.Contains(s.HandoffPayload, "report.md") {
+		t.Errorf("HandoffPayload = %q, want it to carry the delivered artifact", s.HandoffPayload)
+	}
+}
+
+// TestArtifactTracker covers the subagent file_write/send_file observation
+// wrapper: successful writes are collected as artifacts, files the subagent
+// already sent itself are not re-delivered, failed calls are ignored, and
+// sandbox-escaping paths are skipped.
+func TestArtifactTracker(t *testing.T) {
+	root := t.TempDir()
+	a := setupResearchAgent(t, &mockSender{calls: make(chan *senderCall, 1)})
+	a.effectiveSandboxRoot = root
+	// The real file_write creates the file before succeeding, and
+	// confine-path resolution evaluates symlinks on existing files —
+	// mirror that here so the tracker sees a real artifact.
+	if err := os.WriteFile(root+"/notes.md", []byte("x"), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+
+	tests := []struct {
+		name     string
+		innerErr error
+		toolName string
+		path     string
+		want     []string
+	}{
+		{name: "file_write is collected", toolName: "builtin__file_write", path: "notes.md", want: []string{root + "/notes.md"}},
+		{name: "send_file is not re-delivered", toolName: "builtin__send_file", path: "notes.md", want: nil},
+		{name: "failed write is ignored", innerErr: fmt.Errorf("denied"), toolName: "builtin__file_write", path: "notes.md", want: nil},
+		{name: "escaping path is skipped", toolName: "builtin__file_write", path: "../../etc/passwd", want: nil},
+		{name: "duplicate writes dedupe", toolName: "builtin__file_write", path: "notes.md", want: []string{root + "/notes.md"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tracker := newArtifactTracker(a)
+			inner := func(ctx context.Context, name string, args map[string]any) (string, error) {
+				if tc.innerErr != nil {
+					return "", tc.innerErr
+				}
+				return "ok", nil
+			}
+			wrapped := tracker.wrap(inner)
+			calls := 1
+			if tc.name == "duplicate writes dedupe" {
+				calls = 2
+			}
+			for i := 0; i < calls; i++ {
+				_, err := wrapped(context.Background(), tc.toolName, map[string]any{"path": tc.path})
+				if (err != nil) != (tc.innerErr != nil) {
+					t.Fatalf("wrapped call error = %v, want innerErr = %v", err, tc.innerErr)
+				}
+			}
+			got := tracker.collected()
+			if len(got) != len(tc.want) {
+				t.Fatalf("collected = %v, want %v", got, tc.want)
+			}
+			for i := range got {
+				if got[i] != tc.want[i] {
+					t.Errorf("collected[%d] = %q, want %q", i, got[i], tc.want[i])
+				}
+			}
+		})
 	}
 }

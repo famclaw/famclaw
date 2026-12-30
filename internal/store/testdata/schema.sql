@@ -256,19 +256,24 @@ CREATE TABLE reminders (
 	);
 
 CREATE TABLE research_tasks (
-		user_name    TEXT NOT NULL,
-		agent_id     TEXT NOT NULL,
-		prompt       TEXT NOT NULL,
-		status       TEXT NOT NULL,                  -- running|completed|failed|timed_out
-		result       TEXT,                           -- subagent output (completed) or error text (failed/timed_out)
-		deliverable  TEXT,                           -- formatted message intended for the originating conversation
-		delivered    INTEGER NOT NULL DEFAULT 0,     -- whether the result reached the originating channel
-		delivery_err TEXT,                           -- delivery failure reason when not delivered
-		gateway      TEXT,                           -- originating gateway name
-		chat_id      TEXT,                           -- originating chat id
-		created_at   INTEGER NOT NULL,               -- unix seconds
-		started_at   INTEGER NOT NULL,               -- unix seconds
-		ended_at     INTEGER                         -- unix seconds; null while running
+		user_name       TEXT NOT NULL,
+		agent_id        TEXT NOT NULL,
+		prompt          TEXT NOT NULL,
+		status          TEXT NOT NULL,                  -- running|completed|failed|timed_out|interrupted
+		result          TEXT,                           -- subagent output (completed) or error text (failed/timed_out/interrupted)
+		deliverable     TEXT,                           -- formatted message intended for the originating conversation
+		delivered       INTEGER NOT NULL DEFAULT 0,     -- whether the result reached the originating channel
+		delivery_err    TEXT,                           -- delivery failure reason when not delivered
+		gateway         TEXT,                           -- originating gateway name
+		chat_id         TEXT,                           -- originating chat id
+		attempts        INTEGER NOT NULL DEFAULT 0,     -- how many times this (user, agent_id) task has been started
+		preset          TEXT NOT NULL DEFAULT '',       -- subagent preset name, if any
+		tools           TEXT NOT NULL DEFAULT '',       -- JSON array of allowed tool names
+		handoff_payload TEXT NOT NULL DEFAULT '',       -- JSON structured handoff for the parent agent
+		artifact_refs   TEXT NOT NULL DEFAULT '',       -- JSON array of delivered artifact file paths
+		created_at      INTEGER NOT NULL,               -- unix seconds
+		started_at      INTEGER NOT NULL,               -- unix seconds
+		ended_at        INTEGER                         -- unix seconds; null while running
 	);
 
 CREATE TABLE schedules (
