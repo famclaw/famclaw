@@ -935,6 +935,31 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 		if internalNotes != "" {
 			log.Printf("[agentcore][%s] tool_outcome_internal: %s", turn.User.Name, internalNotes)
 		}
+		// Final tool-less synthesis on cap/break exit (issue #575): when the
+		// loop ends on the iteration cap or the breaker with no
+		// model-authored answer, the last LLM response is almost always a
+		// bare tool-call message. Issuing exactly one extra no-tools call
+		// lets the model summarize what already succeeded instead of
+		// discarding the multi-step session behind a dead-end canned string.
+		// The canned notes remain the fallback when synthesis itself fails
+		// or returns empty text.
+		synthesized := false
+		if (breaker.brokeOut || len(pendingCalls) > 0) && strings.TrimSpace(turn.Output) == "" {
+			if text, ok := synthesizeTurnSummary(ctx, client, llmMsgs, deps.Temperature, deps.MaxTokens); ok {
+				turn.Output = text
+				synthesized = true
+				// Downstream stages and audit logs only see turn.Output;
+				// record that this answer was synthesized after a cut-short
+				// exit so it stays distinguishable from a normal stopped turn.
+				turn.SetMeta("final_synthesized", true)
+				exit := "tool-loop cap"
+				if breaker.brokeOut {
+					exit = "tool-loop break"
+				}
+				log.Printf("[agentcore][%s] final answer synthesized after %s", turn.User.Name, exit)
+			}
+		}
+
 		// The model's result-bearing answer, captured before any runtime note
 		// is prepended. The outbound provenance gate inspects only this, so the
 		// gate is independent of the per-tool outcome warnings above it.
@@ -944,7 +969,10 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 			// loop, not because the iteration budget ran out: disclose the
 			// break honestly in plain English (the detailed breakSummary is
 			// logged by the breaker) and suppress the misleading
-			// iteration-limit note.
+			// iteration-limit note. A synthesized progress summary keeps the
+			// same break-disclosure prefix, so the honest abort disclosure is
+			// guaranteed deterministically rather than relying on the model
+			// to mention that the turn was cut short.
 			log.Printf("[agentcore][%s] tool_loop_break: %s", breaker.userName, breaker.breakSummary)
 			pendingCalls = nil
 			if turn.Output == "" {
@@ -964,13 +992,25 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 				capNames = append(capNames, pc.Function.Name)
 			}
 			log.Printf("[agentcore][%s] tool_iteration_cap: %s not run", turn.User.Name, formatToolNames(capNames))
-			if warning != "" {
-				warning += " "
-			}
-			if turn.Output != "" {
-				turn.Output = warning + userCapNote + "\n\n" + turn.Output
+			if synthesized {
+				// The synthesized summary asserts results, so the outbound
+				// provenance gate runs on it exactly as it does on a normal
+				// stopped-turn answer; the outcome warning still leads.
+				if note := outboundProvenanceNote(turn.ToolCalls, true, true); note != "" {
+					turn.Output = note + "\n\n" + turn.Output
+				}
+				if warning != "" {
+					turn.Output = warning + "\n\n" + turn.Output
+				}
 			} else {
-				turn.Output = warning + userCapNote
+				if warning != "" {
+					warning += " "
+				}
+				if turn.Output != "" {
+					turn.Output = warning + userCapNote + "\n\n" + turn.Output
+				} else {
+					turn.Output = warning + userCapNote
+				}
 			}
 		} else {
 			// The model stopped (no further tool calls requested).
@@ -1011,6 +1051,48 @@ const (
 	userBreakNote = "I ran into repeated errors and couldn't finish that."
 	userCapNote   = "I wasn't able to finish that this time."
 )
+
+// synthesisDirective is the concise system directive appended to the single
+// tool-less final LLM call issued when the tool loop exits on the
+// iteration cap or the loop breaker with no model-authored answer (issue
+// #575). It confines the summary to verified tool results so the synthesis
+// can never invent unverified claims.
+const synthesisDirective = "The tool budget for this turn is exhausted; no further tool calls will run. " +
+	"Using only the tool results already in this conversation, write the final answer: summarize strictly " +
+	"what succeeded (including any files or artifacts created) and what remains to be done if the user " +
+	"wants you to continue. Never claim anything not backed by a tool result above."
+
+// synthesizeTurnSummary issues the single final tool-less LLM call asking the
+// model to summarize verified progress from the tool results already in msgs.
+// It reports ok=false when the call errors, returns no message, or comes back
+// with empty text, so the caller falls back to the canned cap/break note. The
+// trailing assistant message carrying the unexecuted tool calls (legacy append
+// path) is dropped: those call IDs have no tool responses, and a tool-less
+// request must not dangle them. Per-call deadlines are owned by the Chatter
+// implementation (the production client applies its configured WithTimeout to
+// every call, and the inherited ctx cancels on shutdown).
+func synthesizeTurnSummary(ctx context.Context, client llm.Chatter, msgs []llm.Message, temp float64, maxTokens int) (string, bool) {
+	synthMsgs := make([]llm.Message, len(msgs), len(msgs)+1)
+	copy(synthMsgs, msgs)
+	if n := len(synthMsgs); n > 0 && synthMsgs[n-1].Role == "assistant" && len(synthMsgs[n-1].ToolCalls) > 0 {
+		synthMsgs = synthMsgs[:n-1]
+	}
+	synthMsgs = append(synthMsgs, llm.Message{Role: "system", Content: synthesisDirective})
+	msg, err := client.ChatWithTools(ctx, synthMsgs, temp, maxTokens, nil)
+	if err != nil {
+		log.Printf("[agentcore] tool-loop synthesis call failed: %v", err)
+		return "", false
+	}
+	if msg == nil {
+		log.Printf("[agentcore] tool-loop synthesis returned no message")
+		return "", false
+	}
+	text := strings.TrimSpace(msg.Content)
+	if text == "" {
+		return "", false
+	}
+	return text, true
+}
 
 type readOnlyIndexEntry struct {
 	name     string

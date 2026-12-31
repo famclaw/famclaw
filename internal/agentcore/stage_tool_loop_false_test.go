@@ -590,6 +590,9 @@ type mockChatter struct {
 	responses []llm.Message
 	callCount *int
 	lastMsgs  []llm.Message
+	// lastToolDefs captures the tool definitions of the most recent
+	// ChatWithTools call, so tests can assert a call was tool-less (nil).
+	lastToolDefs []llm.ToolDef
 }
 
 func (m *mockChatter) Chat(ctx context.Context, messages []llm.Message, temp float64, maxTokens int, onToken func(string)) (string, error) {
@@ -621,6 +624,7 @@ func (m *mockChatter) ChatWithTools(ctx context.Context, msgs []llm.Message, tem
 		(*m.callCount)++
 	}
 	m.lastMsgs = msgs
+	m.lastToolDefs = toolDefs
 	if len(m.responses) == 0 {
 		return nil, errors.New("no more responses")
 	}
