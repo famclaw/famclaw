@@ -19,6 +19,7 @@ func TestIsRepeatGuardStuckMessage(t *testing.T) {
 		{name: "generic follow-up variant", in: repeatStuckFollowUpMessage, want: true},
 		{name: "tool-succeeded follow-up variant", in: repeatToolSucceededFollowUpMessage, want: true},
 		{name: "tool-blocked follow-up variant", in: repeatToolBlockedFollowUpMessage, want: true},
+		{name: "terminal hand-off variant", in: repeatStuckTerminalMessage, want: true},
 		{name: "follow-up variant behind the provenance note", in: note + "\n\n" + repeatToolBlockedFollowUpMessage, want: true},
 		{name: "stuck message behind the provenance note", in: note + "\n\n" + repeatStuckMessage, want: true},
 		{name: "stuck message with surrounding whitespace", in: "  " + repeatStuckMessage + "\n", want: true},

@@ -79,6 +79,22 @@ const repeatToolSucceededFollowUpMessage = "A tool ran but returned nothing veri
 // needed (answer-reliability: never hide the real reason).
 const repeatToolBlockedFollowUpMessage = "The action is still blocked — ask me to re-check once it's unblocked, or verify manually."
 
+// repeatStuckTerminalMessage is the loop-breaking hand-off variant (PR #574
+// review — residual alternation): comparing only the single most recent
+// assistant message can oscillate (base → follow-up → base → follow-up ...)
+// while a broken local model keeps re-duplicating a stale answer, which is
+// still a consecutive spam loop. When the two most recent assistant messages
+// are BOTH repeat-guard variants — i.e. this turn would be at least the third
+// consecutive canned emission — the terminal hand-off is delivered instead,
+// and it is absorbing: while the guard keeps firing, the same terminal string
+// repeats rather than restarting the carousel. That repetition is the
+// documented exception to the no-identical-back-to-back guarantee: it is not a
+// stale re-emission but a constant, honest hand-off back to the user. Like
+// the follow-ups it stays below minRepeatGuardDuplicateRunes and is registered
+// in IsRepeatGuardStuckMessage (pinned by
+// TestRepeatGuardFollowUpVariantsStayBelowFloor).
+const repeatStuckTerminalMessage = "I keep returning to the same unverified answer — ask me to re-check, or verify manually."
+
 // minRepeatGuardDuplicateRunes is the minimum normalized length (in runes) an
 // output must have to count as a stale re-emission. Short boilerplate replies
 // ("Yes, it's on your calendar.", "Sure — done.", "You're welcome.") can be
@@ -194,13 +210,19 @@ func (a *Agent) shouldRepeatGuard(history []*store.Message, turn *agentcore.Turn
 // message is already the conversation's most recent assistant message, a
 // reason-preserving follow-up variant is delivered instead (consecutive turns
 // never repeat the identical canned string, and the follow-up never hides
-// the real reason the base message carried).
+// the real reason the base message carried). When the two most recent
+// assistant messages are both guard variants — the carousel would keep
+// oscillating instead of terminating — the terminal hand-off is delivered
+// instead (see repeatStuckTerminalMessage).
 func repeatGuardStuckMessageFor(history []*store.Message, turn *agentcore.Turn) string {
 	base := stuckMessageForTurn(turn)
-	if !sameStuckMessageAsLastAssistant(history, base) {
-		return base
+	if sameStuckMessageAsLastAssistant(history, base) {
+		return followUpMessageForTurn(turn)
 	}
-	return followUpMessageForTurn(turn)
+	if consecutiveGuardEmissions(history) {
+		return repeatStuckTerminalMessage
+	}
+	return base
 }
 
 // stuckMessageForTurn picks the accurate stuck message for a turn WITHOUT the
@@ -242,6 +264,32 @@ func lastAssistantContent(history []*store.Message) string {
 	return ""
 }
 
+// secondToLastAssistantContent returns the content of the second most recent
+// assistant message in the conversation window, or "" when there is none.
+func secondToLastAssistantContent(history []*store.Message) string {
+	seen := 0
+	for i := len(history) - 1; i >= 0; i-- {
+		if m := history[i]; m != nil && m.Role == "assistant" {
+			seen++
+			if seen == 2 {
+				return m.Content
+			}
+		}
+	}
+	return ""
+}
+
+// consecutiveGuardEmissions reports whether the two most recent assistant
+// messages are BOTH repeat-guard variants (any stuck, follow-up, or terminal
+// string; provenance-note wrapper tolerated): the guard has already spoken
+// for at least two consecutive turns, so emitting another base/follow-up
+// would keep the carousel oscillating instead of terminating (PR #574
+// review — residual alternation).
+func consecutiveGuardEmissions(history []*store.Message) bool {
+	return IsRepeatGuardStuckMessage(lastAssistantContent(history)) &&
+		IsRepeatGuardStuckMessage(secondToLastAssistantContent(history))
+}
+
 // sameStuckMessageAsLastAssistant reports whether the conversation's most
 // recent assistant message already carries the stuck string msg — possibly
 // behind the outbound provenance note, which is stripped before comparing.
@@ -251,19 +299,24 @@ func sameStuckMessageAsLastAssistant(history []*store.Message, msg string) bool 
 }
 
 // suppressRepeatStuckSpam caps consecutive identical stuck-message emissions
-// (issue #570): when the conversation's most recent assistant message is
-// already the same stuck string about to be delivered, the concise generic
-// follow-up variant is delivered instead, so the exact same canned fallback
-// never repeats across back-to-back turns. Used on emission sites that have
-// no turn-accurate variant to preserve (the base is always the plain stuck
-// message there); repeatGuardStuckMessageFor routes through
-// followUpMessageForTurn to keep the base message's reason in the follow-up.
+// (issue #570) and terminates the carousel (PR #574 review): when the
+// conversation's most recent assistant message is already the same stuck
+// string about to be delivered, the concise generic follow-up variant is
+// delivered instead; when the two most recent assistant messages are both
+// guard variants, the terminal hand-off is delivered instead. Used on
+// emission sites that have no turn-accurate variant to preserve (the base is
+// always the plain stuck message there); repeatGuardStuckMessageFor routes
+// through followUpMessageForTurn to keep the base message's reason in the
+// follow-up.
 func suppressRepeatStuckSpam(history []*store.Message, msg string) string {
 	if msg == "" {
 		return msg
 	}
 	if sameStuckMessageAsLastAssistant(history, msg) {
 		return repeatStuckFollowUpMessage
+	}
+	if consecutiveGuardEmissions(history) {
+		return repeatStuckTerminalMessage
 	}
 	return msg
 }
@@ -330,5 +383,6 @@ func IsRepeatGuardStuckMessage(s string) bool {
 		body == repeatToolBlockedStuckMessage ||
 		body == repeatStuckFollowUpMessage ||
 		body == repeatToolSucceededFollowUpMessage ||
-		body == repeatToolBlockedFollowUpMessage
+		body == repeatToolBlockedFollowUpMessage ||
+		body == repeatStuckTerminalMessage
 }

@@ -190,6 +190,14 @@ func TestRepeatGuardStuckMessageFor(t *testing.T) {
 		{name: "prior tool-succeeded stuck message suppressed to success-aware follow-up", history: []*store.Message{{Role: "assistant", Content: repeatToolSucceededStuckMessage}}, turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "t", Disposition: agentcore.DispositionAttempted, Outcome: agentcore.OutcomeSuccess, Evidence: "   "}}}, want: repeatToolSucceededFollowUpMessage},
 		{name: "success outranks a blocked call in the follow-up too", history: []*store.Message{{Role: "assistant", Content: repeatToolSucceededStuckMessage}}, turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "a", Disposition: agentcore.DispositionAttempted, Outcome: agentcore.OutcomeSuccess}, {ToolName: "b", Disposition: agentcore.DispositionPending}}}, want: repeatToolSucceededFollowUpMessage},
 		{name: "blocked base against generic prior delivers the blocked base, not a follow-up", history: []*store.Message{{Role: "assistant", Content: repeatStuckMessage}}, turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "t", Disposition: agentcore.DispositionDenied}}}, want: repeatToolBlockedStuckMessage},
+		// PR #574 review (residual alternation): comparing only the most
+		// recent assistant message can oscillate base → follow-up → base ...
+		// forever. When the two most recent assistant messages are both
+		// guard variants, the terminal hand-off terminates the carousel.
+		{name: "base then follow-up prior escalates to terminal hand-off", history: []*store.Message{{Role: "assistant", Content: repeatStuckMessage}, {Role: "assistant", Content: repeatStuckFollowUpMessage}}, turn: &agentcore.Turn{}, want: repeatStuckTerminalMessage},
+		{name: "tool-succeeded pair escalates to terminal hand-off", history: []*store.Message{{Role: "assistant", Content: repeatToolSucceededStuckMessage}, {Role: "assistant", Content: repeatToolSucceededFollowUpMessage}}, turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "t", Disposition: agentcore.DispositionAttempted, Outcome: agentcore.OutcomeSuccess, Evidence: "   "}}}, want: repeatStuckTerminalMessage},
+		{name: "terminal hand-off is absorbing while the guard keeps firing", history: []*store.Message{{Role: "assistant", Content: repeatStuckMessage}, {Role: "assistant", Content: repeatStuckTerminalMessage}}, turn: &agentcore.Turn{}, want: repeatStuckTerminalMessage},
+		{name: "follow-up after unrelated prior is not an escalation", history: []*store.Message{{Role: "assistant", Content: "An unrelated earlier answer."}, {Role: "assistant", Content: repeatStuckFollowUpMessage}}, turn: &agentcore.Turn{}, want: repeatStuckMessage},
 		{name: "different prior assistant message does not suppress", history: []*store.Message{{Role: "assistant", Content: "An unrelated earlier answer."}}, turn: &agentcore.Turn{}, want: repeatStuckMessage},
 	}
 	for _, tc := range cases {
@@ -217,6 +225,7 @@ func TestRepeatGuardFollowUpVariantsStayBelowFloor(t *testing.T) {
 		{name: "generic follow-up", msg: repeatStuckFollowUpMessage},
 		{name: "tool-succeeded follow-up", msg: repeatToolSucceededFollowUpMessage},
 		{name: "tool-blocked follow-up", msg: repeatToolBlockedFollowUpMessage},
+		{name: "terminal hand-off", msg: repeatStuckTerminalMessage},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -627,14 +636,18 @@ func TestRepeatGuard_RealChat(t *testing.T) {
 
 // TestRepeatGuard_PriorStuckMessageNoCascade is the issue #570 regression:
 // once repeatStuckMessage is persisted as an assistant message, subsequent
-// turns must not cascade. Two shapes are pinned:
+// turns must not cascade. Three shapes are pinned:
 //   - the model ECHOES the prior stuck message: the guard must not fire at
 //     all (stuck messages are excluded from the comparison corpus), so the
 //     echo is delivered with a single model call and no directive;
 //   - the model re-duplicates a stale answer after a stuck-message turn:
 //     the guard fires, but the consecutive-identical emission is suppressed
 //     into the concise follow-up variant — the exact same canned string is
-//     never delivered back-to-back.
+//     never delivered back-to-back;
+//   - the model keeps duplicating after a base THEN follow-up turn: the
+//     carousel must terminate into the terminal hand-off instead of
+//     oscillating base → follow-up → base forever (PR #574 review —
+//     residual alternation).
 func TestRepeatGuard_PriorStuckMessageNoCascade(t *testing.T) {
 	stale := repeatGuardStaleText
 	cases := []struct {
@@ -659,6 +672,14 @@ func TestRepeatGuard_PriorStuckMessageNoCascade(t *testing.T) {
 			userMsg:  "and now?",
 			script:   []*llm.Message{{Role: "assistant", Content: stale}, {Role: "assistant", Content: stale}},
 			want:     repeatStuckFollowUpMessage,
+			wantCall: 2,
+		},
+		{
+			name:     "third_consecutive_guard_emission_terminates_into_hand_off",
+			seed:     [][2]string{{"assistant", stale}, {"user", "what about now?"}, {"assistant", repeatStuckMessage}, {"user", "still stuck?"}, {"assistant", repeatStuckFollowUpMessage}},
+			userMsg:  "and now?",
+			script:   []*llm.Message{{Role: "assistant", Content: stale}, {Role: "assistant", Content: stale}},
+			want:     repeatStuckTerminalMessage,
 			wantCall: 2,
 		},
 	}
