@@ -4,6 +4,18 @@ All notable changes to FamClaw are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/).
 ## Unreleased
 
+## v0.21.0 — 2026-12-30
+
+### Added
+- **Durable subagent task checkpoints and structured artifact handoff (#572, closes #557).** Generalizes `research_tasks` into durable SQLite checkpoints (`state`, `attempts`, `preset`, `handoff_payload`, `artifact_refs`) with boot-time reconciliation and automatic verified artifact delivery instead of raw internal ID dumps.
+- **Incremental conversation summary beyond the 20-message verbatim window (#561, closes #549).** Adds `conversations.summary` and `conversations.summary_upto` (guarded additive migration) with bounded asynchronous summarization so long multi-day threads preserve confirmed dates, prices, and decisions.
+- **Error-aware tool-loop recovery (#564, closes #559).** Replaces static canned loop-breaker nudges with a single structured, sanitized, error-aware re-plan prompt naming the failing tool and normalized error category before hard-blocking on repeated failure.
+
+### Fixed
+- **Prevent `repeat_guard` fallback spam cascades (#574, closes #570).** Excludes prior `repeatStuckMessage` fallback strings from the repeat-comparison corpus and caps consecutive emissions so a repeat-guard fallback can never trigger a self-reinforcing loop across turns.
+- **Shared group conversation context and `@mention`/reply gating (#567, closes #560).** Group chats across Discord, Telegram, and WhatsApp now default to replying only when `@mentioned` or directly replied-to (`gateways.group_require_mention: true`), while silently capturing non-triggering messages from known members into a shared per-group conversation with speaker attribution and separating DM conversations cleanly by gateway.
+- **Playwright module path migration (#573).** Migrates `playwright-go` imports to the canonical `github.com/mxschmitt/playwright-go` module path.
+
 ## v0.20.1 — 2026-12-24
 
 ### Added
