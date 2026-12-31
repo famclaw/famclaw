@@ -8,6 +8,7 @@ import (
 	"github.com/famclaw/famclaw/internal/config"
 	"github.com/famclaw/famclaw/internal/llm"
 	"github.com/famclaw/famclaw/internal/policy"
+	"github.com/famclaw/famclaw/internal/receipt"
 	"io/fs"
 	"log"
 	"strings"
@@ -242,8 +243,14 @@ func TestOutcomeDispositionFinalAnswer(t *testing.T) {
 			if *called != tc.called {
 				t.Error("wrong execution disposition")
 			}
-			if tc.want != "" && !strings.Contains(strings.ToLower(turn.Output), tc.want) {
-				t.Errorf("final answer omitted %s status", tc.want)
+			if tc.want != "" {
+				// Issue #578: the not-run status banner no longer prefixes the
+				// reply; the fail-closed provenance note leads instead, and the
+				// per-call disposition stays in the tool-role message and the
+				// audit log.
+				if !strings.Contains(turn.Output, receipt.UnverifiedResultNote) {
+					t.Errorf("final answer omitted the unverified disclosure for a %s call", tc.want)
+				}
 			}
 			if tc.want != "" && strings.Contains(strings.ToLower(turn.Output), "tool reported a failure") {
 				t.Error("not-run call claimed as execution failure")
@@ -283,10 +290,18 @@ func TestOutcomeMixedResults(t *testing.T) {
 			if len(turn.ToolCalls) != 2 {
 				t.Fatal("expected two tool calls")
 			}
-			if tc.failed && !strings.Contains(strings.ToLower(turn.Output), "fail") {
-				t.Error("mixed execution lacks failure warning")
-			}
-			if !tc.failed && turn.Output != "Everything completed." {
+			if tc.failed {
+				// Issue #578: the verified success grounds the turn, so the
+				// model's answer flows through without a prefixed banner; the
+				// failed call's detail stays in its tool-role result and the
+				// audit log.
+				if turn.Output != "Everything completed." {
+					t.Errorf("mixed execution output = %q, want the model's answer unchanged", turn.Output)
+				}
+				if turn.ToolCalls[1].Outcome != OutcomeFailure || turn.ToolCalls[1].Error == nil {
+					t.Errorf("failed call not recorded as failed: %+v", turn.ToolCalls[1])
+				}
+			} else if turn.Output != "Everything completed." {
 				t.Error("success response changed")
 			}
 		})

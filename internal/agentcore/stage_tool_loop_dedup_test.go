@@ -188,10 +188,12 @@ func TestStageToolLoop_DedupFailedCall(t *testing.T) {
 	}
 }
 
-// TestStageToolLoop_DedupDoesNotBlockSuccessfulCall verifies that a call
-// which SUCCEEDED earlier in the turn is NOT short-circuited when the model
-// re-emits it: only FAILED calls are deduped.
-func TestStageToolLoop_DedupDoesNotBlockSuccessfulCall(t *testing.T) {
+// TestStageToolLoop_SameTurnMutationIdempotency verifies the issue #578
+// same-turn idempotency guard: a mutating tool call that already SUCCEEDED
+// with identical arguments is not re-executed when the model re-emits it.
+// The repeat is skipped with a dedicated reason fed back to the model, and
+// the handler runs exactly once.
+func TestStageToolLoop_SameTurnMutationIdempotency(t *testing.T) {
 	const toolName = "builtin__echo"
 	chatter := &dedupChatter{
 		responses: []llm.Message{
@@ -234,14 +236,40 @@ func TestStageToolLoop_DedupDoesNotBlockSuccessfulCall(t *testing.T) {
 		t.Fatalf("stage error: %v", err)
 	}
 
-	// Both calls executed (no short-circuit) because the first SUCCEEDED.
-	if handlerCalls != 2 {
-		t.Errorf("handler calls = %d, want 2 (successful calls are not deduped)", handlerCalls)
+	// The re-emitted identical mutation is skipped; the handler ran once.
+	if handlerCalls != 1 {
+		t.Errorf("handler calls = %d, want 1 (identical same-turn mutation must not re-run)", handlerCalls)
 	}
-	// No ErrToolAlreadyFailed result should be present.
+	if len(turn.ToolCalls) != 2 {
+		t.Fatalf("tool results = %d, want 2", len(turn.ToolCalls))
+	}
+	first, second := turn.ToolCalls[0], turn.ToolCalls[1]
+	if first.Disposition != DispositionAttempted || first.Outcome != OutcomeSuccess || first.Error != nil {
+		t.Errorf("first call not recorded as a success: %+v", first)
+	}
+	if second.Disposition != DispositionSkipped || second.Outcome != OutcomeUnknown {
+		t.Errorf("repeat call not recorded as skipped/unknown: %+v", second)
+	}
+	if !errors.Is(second.Error, ErrMutationAlreadyRun) {
+		t.Errorf("repeat call error = %v, want ErrMutationAlreadyRun", second.Error)
+	}
+	// The skip reason reaches the model so it can see the repeat was treated
+	// as idempotent, not as a failure.
+	found := false
+	for _, batch := range chatter.captured {
+		for _, msg := range batch {
+			if msg.Role == "tool" && msg.ToolCallID == "call2" && strings.Contains(msg.Content, "already succeeded") {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Errorf("model never saw the idempotency skip reason; captured batches: %+v", chatter.captured)
+	}
+	// A successful prior call is never reported with the already-failed wording.
 	for _, tr := range turn.ToolCalls {
 		if errors.Is(tr.Error, ErrToolAlreadyFailed) {
-			t.Errorf("successful call should not be short-circuited: %+v", tr)
+			t.Errorf("successful prior call reported as already failed: %+v", tr)
 		}
 	}
 }

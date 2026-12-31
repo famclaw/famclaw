@@ -2,9 +2,7 @@ package agentcore
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"strings"
 	"testing"
 
 	"github.com/famclaw/famclaw/internal/config"
@@ -60,8 +58,8 @@ func outcomeMCPFixture(t *testing.T, toolName string, mode mcpOutcomeMode) (*mcp
 	return pool, Tool{Name: infos[0].Name, Source: "mcp", ReadOnly: false}, calls
 }
 
-// TestToolLoop_ReceiptOutcomeMatrix drives the full cross-turn receipt
-// contract for every outcome the tool loop can record:
+// TestToolLoop_ReceiptOutcomeMatrix drives the receipt-recording contract
+// for every outcome the tool loop can record:
 //
 //   - the outcome mapping (turn outcome → receipt outcome) for confirmed,
 //     failed, and unknown;
@@ -69,9 +67,9 @@ func outcomeMCPFixture(t *testing.T, toolName string, mode mcpOutcomeMode) (*mcp
 //     tool name behave identically (no domain-specific routing);
 //   - arg preservation: the receipt keeps object/calendar/timezone args
 //     verbatim (canonical JSON round-trip);
-//   - suppression: a replay in a later turn with the same (user, conv,
-//     tool, args) is not re-executed, and the model-facing message states
-//     the recorded outcome.
+//   - non-gating: a repeat of the same (user, conv, tool, args) in a later
+//     turn re-executes — receipts are recorded for the feedback/audit path,
+//     never to block dispatch (issue #578).
 func TestToolLoop_ReceiptOutcomeMatrix(t *testing.T) {
 	args := map[string]any{
 		"object":   "event",
@@ -85,7 +83,6 @@ func TestToolLoop_ReceiptOutcomeMatrix(t *testing.T) {
 		toolName     string
 		mode         mcpOutcomeMode
 		wantReceipt  receipt.Outcome
-		wantWord     string
 		wantToolCall ExecutionOutcome
 	}{
 		{
@@ -93,7 +90,6 @@ func TestToolLoop_ReceiptOutcomeMatrix(t *testing.T) {
 			toolName:     "cal_create",
 			mode:         modeSuccess,
 			wantReceipt:  receipt.OutcomeConfirmed,
-			wantWord:     "confirmed",
 			wantToolCall: OutcomeSuccess,
 		},
 		{
@@ -101,7 +97,6 @@ func TestToolLoop_ReceiptOutcomeMatrix(t *testing.T) {
 			toolName:     "cal_create",
 			mode:         modeToolError,
 			wantReceipt:  receipt.OutcomeFailed,
-			wantWord:     "failed",
 			wantToolCall: OutcomeFailure,
 		},
 		{
@@ -109,7 +104,6 @@ func TestToolLoop_ReceiptOutcomeMatrix(t *testing.T) {
 			toolName:     "cal_create",
 			mode:         modeTransportError,
 			wantReceipt:  receipt.OutcomeUnknown,
-			wantWord:     "unknown",
 			wantToolCall: OutcomeUnknown,
 		},
 		{
@@ -117,7 +111,6 @@ func TestToolLoop_ReceiptOutcomeMatrix(t *testing.T) {
 			toolName:     "gmail_send",
 			mode:         modeSuccess,
 			wantReceipt:  receipt.OutcomeConfirmed,
-			wantWord:     "confirmed",
 			wantToolCall: OutcomeSuccess,
 		},
 		{
@@ -125,7 +118,6 @@ func TestToolLoop_ReceiptOutcomeMatrix(t *testing.T) {
 			toolName:     "gmail_send",
 			mode:         modeToolError,
 			wantReceipt:  receipt.OutcomeFailed,
-			wantWord:     "failed",
 			wantToolCall: OutcomeFailure,
 		},
 		{
@@ -133,7 +125,6 @@ func TestToolLoop_ReceiptOutcomeMatrix(t *testing.T) {
 			toolName:     "gmail_send",
 			mode:         modeTransportError,
 			wantReceipt:  receipt.OutcomeUnknown,
-			wantWord:     "unknown",
 			wantToolCall: OutcomeUnknown,
 		},
 	}
@@ -170,9 +161,9 @@ func TestToolLoop_ReceiptOutcomeMatrix(t *testing.T) {
 				t.Fatalf("turn1: ToolCalls=%+v, want outcome %v", turn1.ToolCalls, tc.wantToolCall)
 			}
 
-			got, err := receipt.HasReceipt(context.Background(), store, "parent", "conv-1", tool.Name, args)
+			got, err := store.LookupReceipt(context.Background(), receipt.Fingerprint("parent", "conv-1", tool.Name, args))
 			if err != nil {
-				t.Fatalf("turn1: HasReceipt: %v", err)
+				t.Fatalf("turn1: LookupReceipt: %v", err)
 			}
 			if got == nil {
 				t.Fatal("turn1: no receipt recorded")
@@ -181,9 +172,24 @@ func TestToolLoop_ReceiptOutcomeMatrix(t *testing.T) {
 				t.Errorf("turn1: receipt outcome = %v, want %v", got.Outcome, tc.wantReceipt)
 			}
 
-			// Turn 2: same (user, conv, tool, args) must be suppressed —
-			// no re-execution, and the model-facing message names the
-			// recorded outcome.
+			// Turn 2: the same (user, conv, tool, args) in a later turn is
+			// NOT receipt-suppressed — the repeat is dispatched and reports
+			// its own outcome. The first receipt stays authoritative for
+			// feedback; the duplicate record is rejected with ErrExists and
+			// ignored.
+			//
+			// The transport variants exercise the pool's effect-unknown
+			// fence: after a transport-level failure the failed call is
+			// never reissued on the replaced client ("A failed call is never
+			// reissued: its effect may already have occurred",
+			// mcp.Pool.CallTool), and this in-process fixture server has no
+			// reconnect configuration, so the handler is not reached a second
+			// time. The retry still records attempted+unknown rather than
+			// being blocked by the earlier receipt.
+			wantTurn2Calls := 2
+			if tc.mode == modeTransportError {
+				wantTurn2Calls = 1
+			}
 			turn2 := &Turn{
 				User:   &config.UserConfig{Name: "parent", Role: "parent"},
 				ConvID: "conv-1",
@@ -203,21 +209,21 @@ func TestToolLoop_ReceiptOutcomeMatrix(t *testing.T) {
 			if err := NewStageToolLoop(deps2)(context.Background(), turn2); err != nil {
 				t.Fatal(err)
 			}
-			if *mcpCalls != 1 {
-				t.Fatalf("turn2: mcp re-executed (calls=%d, want still 1 — receipt must suppress replay)", *mcpCalls)
+			if *mcpCalls != wantTurn2Calls {
+				t.Fatalf("turn2: mcpCalls=%d, want %d — a later turn's retry must not be receipt-suppressed", *mcpCalls, wantTurn2Calls)
 			}
 			if len(turn2.ToolCalls) != 1 {
-				t.Fatalf("turn2: ToolCalls len=%d, want 1 suppressed entry", len(turn2.ToolCalls))
+				t.Fatalf("turn2: ToolCalls len=%d, want 1 executed entry", len(turn2.ToolCalls))
 			}
 			tr := turn2.ToolCalls[0]
-			if tr.Disposition != DispositionSkipped {
-				t.Errorf("turn2: disposition = %v, want skipped", tr.Disposition)
+			if tr.Disposition != DispositionAttempted {
+				t.Errorf("turn2: disposition = %v, want attempted (executed)", tr.Disposition)
 			}
-			if !errors.Is(tr.Error, ErrReceiptSuppressed) {
-				t.Errorf("turn2: error = %v, want ErrReceiptSuppressed", tr.Error)
+			if tr.Outcome != tc.wantToolCall {
+				t.Errorf("turn2: outcome = %v, want %v", tr.Outcome, tc.wantToolCall)
 			}
-			if !strings.Contains(tr.Output, "Recorded outcome: "+tc.wantWord) {
-				t.Errorf("turn2: suppression message %q does not state outcome %q", tr.Output, tc.wantWord)
+			if tc.mode == modeTransportError && tr.Error == nil {
+				t.Error("turn2: transport retry recorded without an error")
 			}
 		})
 	}

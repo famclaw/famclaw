@@ -36,8 +36,7 @@ func TestStageToolLoop_InventedToolClaimGated(t *testing.T) {
 			wantExecutions:  0,
 			wantDisposition: DispositionDenied,
 			wantOutcome:     OutcomeUnknown,
-			wantOutput: "A tool call was denied and was not run.\n\n" +
-				receipt.UnverifiedResultNote + "\n\n" +
+			wantOutput: receipt.UnverifiedResultNote + "\n\n" +
 				"Done! The flight is booked.",
 		},
 		{
@@ -47,8 +46,7 @@ func TestStageToolLoop_InventedToolClaimGated(t *testing.T) {
 			wantExecutions:  0,
 			wantDisposition: DispositionDenied,
 			wantOutcome:     OutcomeUnknown,
-			wantOutput: "A tool call was denied and was not run.\n\n" +
-				receipt.UnverifiedResultNote + "\n\n" +
+			wantOutput: receipt.UnverifiedResultNote + "\n\n" +
 				"Reise gebucht. Fertig.",
 		},
 		{

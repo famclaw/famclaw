@@ -36,11 +36,13 @@ func receiptMCPFixture(t *testing.T, toolName string, readOnly bool) (*mcp.Pool,
 	return pool, Tool{Name: infos[0].Name, Source: "mcp", ReadOnly: readOnly}, calls
 }
 
-// TestToolLoop_CrossTurnReceiptSuppression verifies that after a mutation
-// tool completes in turn 1 (recording a receipt), the same mutation in
-// turn 2 (new pipeline run, same user+conv) is suppressed — the tool
-// handler is NOT called again.
-func TestToolLoop_CrossTurnReceiptSuppression(t *testing.T) {
+// TestToolLoop_CrossTurnRetryReExecutes verifies that after a mutation tool
+// completes in turn 1 (recording a receipt), the same mutation in turn 2 (new
+// pipeline run, same user+conv) is NOT suppressed — the handler executes
+// again. Receipts feed the feedback/audit path; only the same-turn
+// idempotency guard blocks duplicate mutations, and it never sees prior
+// turns (issue #578 AC3: an explicit user retry must not be receipt-blocked).
+func TestToolLoop_CrossTurnRetryReExecutes(t *testing.T) {
 	store := newMemoryReceiptStore()
 
 	args := map[string]any{"object": "event", "calendar": "work", "timezone": "UTC", "summary": "Meeting"}
@@ -76,9 +78,9 @@ func TestToolLoop_CrossTurnReceiptSuppression(t *testing.T) {
 	}
 
 	// Verify a receipt was recorded.
-	got, err := receipt.HasReceipt(context.Background(), store, "parent", "conv-1", tool.Name, args)
+	got, err := store.LookupReceipt(context.Background(), receipt.Fingerprint("parent", "conv-1", tool.Name, args))
 	if err != nil {
-		t.Fatalf("turn1: HasReceipt: %v", err)
+		t.Fatalf("turn1: LookupReceipt: %v", err)
 	}
 	if got == nil {
 		t.Fatal("turn1: no receipt recorded after successful mutation")
@@ -87,7 +89,7 @@ func TestToolLoop_CrossTurnReceiptSuppression(t *testing.T) {
 		t.Fatalf("turn1: receipt outcome = %v, want confirmed", got.Outcome)
 	}
 
-	// Turn 2: same user, same conv, same tool, same args → suppressed.
+	// Turn 2: same user, same conv, same tool, same args → re-executes.
 	turn2 := &Turn{
 		User:   &config.UserConfig{Name: "parent", Role: "parent"},
 		ConvID: "conv-1",
@@ -108,23 +110,27 @@ func TestToolLoop_CrossTurnReceiptSuppression(t *testing.T) {
 	if err := NewStageToolLoop(deps2)(context.Background(), turn2); err != nil {
 		t.Fatal(err)
 	}
-	if *mcpCalls != 1 {
-		t.Fatalf("turn2: mcp re-executed (calls=%d, want still 1 — receipt suppressed replay)", *mcpCalls)
+	if *mcpCalls != 2 {
+		t.Fatalf("turn2: mcpCalls=%d, want 2 — a later turn's retry must always execute", *mcpCalls)
 	}
 	if len(turn2.ToolCalls) != 1 {
-		t.Fatalf("turn2: ToolCalls len=%d, want 1 (suppressed entry)", len(turn2.ToolCalls))
+		t.Fatalf("turn2: ToolCalls len=%d, want 1 (executed entry)", len(turn2.ToolCalls))
 	}
 	tr := turn2.ToolCalls[0]
-	if tr.Disposition != DispositionSkipped {
-		t.Errorf("turn2: disposition = %v, want skipped (receipt-suppressed)", tr.Disposition)
+	if tr.Disposition != DispositionAttempted {
+		t.Errorf("turn2: disposition = %v, want attempted (executed)", tr.Disposition)
 	}
-	if tr.Error == nil {
-		t.Error("turn2: suppressed call should carry an error")
+	if tr.Outcome != OutcomeSuccess {
+		t.Errorf("turn2: outcome = %v, want success", tr.Outcome)
+	}
+	if tr.Error != nil {
+		t.Errorf("turn2: error = %v, want nil (retry must not be blocked)", tr.Error)
 	}
 }
 
 // TestToolLoop_CrossUserReceiptNoLeak verifies that a receipt recorded for
-// user A does not suppress user B's identical mutation.
+// user A has no effect on user B's identical mutation: receipts are scoped
+// per user (fingerprint) and never gate dispatch.
 func TestToolLoop_CrossUserReceiptNoLeak(t *testing.T) {
 	store := newMemoryReceiptStore()
 
@@ -151,7 +157,7 @@ func TestToolLoop_CrossUserReceiptNoLeak(t *testing.T) {
 	}
 	_ = NewStageToolLoop(depsA)(context.Background(), turnA)
 
-	// User B with the same args: receipt must NOT suppress.
+	// User B with the same args: Alice's receipt must not affect B's call.
 	turnB := &Turn{
 		User:   &config.UserConfig{Name: "bob", Role: "parent"},
 		ConvID: "conv-1",
@@ -172,7 +178,7 @@ func TestToolLoop_CrossUserReceiptNoLeak(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Bob's call must have executed (not suppressed by Alice's receipt).
+	// Bob's call must have executed (Alice's receipt has no effect on it).
 	if len(turnB.ToolCalls) != 1 || turnB.ToolCalls[0].Outcome != OutcomeSuccess {
 		t.Fatalf("cross-user: bob's mutation was suppressed by alice's receipt: %+v", turnB.ToolCalls)
 	}
@@ -205,9 +211,9 @@ func TestToolLoop_ReadOnlyNoReceipt(t *testing.T) {
 	_ = NewStageToolLoop(deps)(context.Background(), turn)
 
 	// No receipt should be recorded for a read-only tool.
-	got, err := receipt.HasReceipt(context.Background(), store, "parent", "conv-1", tool.Name, args)
+	got, err := store.LookupReceipt(context.Background(), receipt.Fingerprint("parent", "conv-1", tool.Name, args))
 	if err != nil {
-		t.Fatalf("HasReceipt: %v", err)
+		t.Fatalf("LookupReceipt: %v", err)
 	}
 	if got != nil {
 		t.Fatalf("read-only tool recorded a receipt: %+v", got)

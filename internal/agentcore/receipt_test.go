@@ -79,8 +79,8 @@ func TestReceiptFingerprint_CrossUser(t *testing.T) {
 }
 
 // TestReceiptFingerprint_ReplayPrevention verifies that the same user issuing
-// the same mutation twice gets the same receipt ID — the tool loop uses this
-// to detect and suppress the replay.
+// the same mutation twice gets the same receipt ID, so identical mutations
+// collapse to one receipt identity.
 func TestReceiptFingerprint_ReplayPrevention(t *testing.T) {
 	args := map[string]any{"object": "event", "calendar": "primary", "timezone": "US/Eastern", "summary": "Standup"}
 	first := receipt.Fingerprint("carol", "conv-9", "calendar_create", args)
@@ -91,12 +91,8 @@ func TestReceiptFingerprint_ReplayPrevention(t *testing.T) {
 }
 
 // memoryReceiptStore is an in-memory receipt.Store for unit tests.
-// lookupErr, when set, makes every LookupReceipt fail — it simulates a
-// transient database read failure so callers can be tested for fail-closed
-// behavior (a prior mutation must not become dispatchable again).
 type memoryReceiptStore struct {
-	receipts  map[string]*receipt.Receipt
-	lookupErr error
+	receipts map[string]*receipt.Receipt
 }
 
 func newMemoryReceiptStore() *memoryReceiptStore {
@@ -112,9 +108,6 @@ func (s *memoryReceiptStore) RecordReceipt(_ context.Context, r *receipt.Receipt
 }
 
 func (s *memoryReceiptStore) LookupReceipt(_ context.Context, receiptID string) (*receipt.Receipt, error) {
-	if s.lookupErr != nil {
-		return nil, s.lookupErr
-	}
 	r, ok := s.receipts[receiptID]
 	if !ok {
 		return nil, nil
@@ -273,52 +266,20 @@ func TestReceiptLookup_NonExistent(t *testing.T) {
 	}
 }
 
-// TestReceiptHasReceipt verifies the convenience helper: returns nil for
-// unknown receipts and the receipt for known ones.
-func TestReceiptHasReceipt(t *testing.T) {
-	ctx := context.Background()
+// TestRecordMutationReceipt_NilUserNoOp verifies the record side of the
+// receipt preconditions: a turn with a nil User records nothing and does not
+// panic, even when the disposition and store are otherwise eligible.
+func TestRecordMutationReceipt_NilUserNoOp(t *testing.T) {
 	store := newMemoryReceiptStore()
-	args := map[string]any{"object": "event", "calendar": "primary", "timezone": "UTC"}
-	id := receipt.Fingerprint("gina", "conv-G", "calendar_create", args)
-	r := &receipt.Receipt{
-		ID: id, UserName: "gina", ConversationID: "conv-G",
-		ToolName: "calendar_create",
-		Outcome:  receipt.OutcomeConfirmed, CreatedAt: time.Now(),
+	turn := &Turn{User: nil, ConvID: "conv-1"}
+	tr := &ToolResult{
+		ToolName:    "cal_create",
+		Args:        map[string]any{"object": "event"},
+		Disposition: DispositionAttempted,
+		Outcome:     OutcomeSuccess,
 	}
-	if err := store.RecordReceipt(ctx, r); err != nil {
-		t.Fatal(err)
-	}
-
-	// Known receipt: found.
-	got, err := receipt.HasReceipt(ctx, store, "gina", "conv-G", "calendar_create", args)
-	if err != nil {
-		t.Fatalf("HasReceipt for known: %v", err)
-	}
-	if got == nil || got.Outcome != receipt.OutcomeConfirmed {
-		t.Errorf("HasReceipt for known = %+v, want confirmed", got)
-	}
-
-	// Unknown: not found.
-	missing, err := receipt.HasReceipt(ctx, store, "gina", "conv-G", "calendar_update", args)
-	if err != nil {
-		t.Fatalf("HasReceipt for unknown: %v", err)
-	}
-	if missing != nil {
-		t.Errorf("HasReceipt for unknown = %+v, want nil", missing)
-	}
-
-	// Cross-user: not found.
-	crossUser, err := receipt.HasReceipt(ctx, store, "henry", "conv-G", "calendar_create", args)
-	if err != nil {
-		t.Fatalf("HasReceipt cross-user: %v", err)
-	}
-	if crossUser != nil {
-		t.Errorf("HasReceipt cross-user = %+v, want nil", crossUser)
-	}
-
-	// Nil store: nil, nil.
-	gotNil, err := receipt.HasReceipt(ctx, nil, "gina", "conv-G", "calendar_create", args)
-	if err != nil || gotNil != nil {
-		t.Errorf("HasReceipt with nil store = (%+v, %v), want (nil, nil)", gotNil, err)
+	recordMutationReceipt(context.Background(), store, turn, map[string]bool{}, tr)
+	if len(store.receipts) != 0 {
+		t.Fatalf("nil user recorded %d receipts, want 0", len(store.receipts))
 	}
 }

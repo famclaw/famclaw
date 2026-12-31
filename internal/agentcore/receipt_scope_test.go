@@ -1,7 +1,6 @@
 package agentcore
 
 import (
-	"errors"
 	"testing"
 
 	"github.com/famclaw/famclaw/internal/config"
@@ -10,13 +9,15 @@ import (
 )
 
 // TestToolLoop_ReadOnlyRepeatReadNotSuppressed verifies that a read-only MCP
-// tool invoked with identical arguments in successive turns is executed
-// EVERY time — receipt suppression must never gate repeated reads, or
-// proactive re-reads (e.g. a scheduled briefing re-checking a calendar)
-// would silently degrade to "already read this" no-ops. The fixture is a
-// non-calendar Google-service-shaped tool (gmail_search) to pin that the
-// receipt/replay layer is provider-neutral: read semantics come from the
-// server-declared readOnlyHint annotation, never from tool-name routing.
+// tool invoked with identical arguments — repeatedly within one turn and
+// again in a later turn — is executed EVERY time: the same-turn mutation
+// idempotency guard exempts read-only tools and no receipt is ever recorded
+// for them, or proactive re-reads (e.g. a scheduled briefing re-checking a
+// calendar) would silently degrade to "already read this" no-ops. The
+// fixture is a non-calendar Google-service-shaped tool (gmail_search) to pin
+// that the receipt/replay layer is provider-neutral: read semantics come
+// from the server-declared readOnlyHint annotation, never from tool-name
+// routing.
 func TestToolLoop_ReadOnlyRepeatReadNotSuppressed(t *testing.T) {
 	store := newMemoryReceiptStore()
 
@@ -47,12 +48,6 @@ func TestToolLoop_ReadOnlyRepeatReadNotSuppressed(t *testing.T) {
 		if len(tr.ToolCalls) != 1 {
 			t.Fatalf("turn %d: ToolCalls=%+v, want exactly one entry", turn, tr.ToolCalls)
 		}
-		// Check the suppression sentinel BEFORE the generic outcome
-		// assertion so a wrongly-suppressed read fails with the specific
-		// diagnostic instead of a generic outcome mismatch.
-		if errors.Is(tr.ToolCalls[0].Error, ErrReceiptSuppressed) {
-			t.Fatalf("turn %d: identical repeat read was receipt-suppressed", turn)
-		}
 		if tr.ToolCalls[0].Outcome != OutcomeSuccess {
 			t.Fatalf("turn %d: ToolCalls[0] outcome=%v, want success", turn, tr.ToolCalls[0].Outcome)
 		}
@@ -61,26 +56,25 @@ func TestToolLoop_ReadOnlyRepeatReadNotSuppressed(t *testing.T) {
 		}
 	}
 
-	got, err := receipt.HasReceipt(t.Context(), store, "parent", "conv-1", tool.Name, args)
+	got, err := store.LookupReceipt(t.Context(), receipt.Fingerprint("parent", "conv-1", tool.Name, args))
 	if err != nil {
-		t.Fatalf("HasReceipt: %v", err)
+		t.Fatalf("LookupReceipt: %v", err)
 	}
 	if got != nil {
 		t.Fatalf("read-only tool recorded a receipt across repeat reads: %+v", got)
 	}
 }
 
-// TestToolLoop_CrossConversationReceiptNoLeak verifies receipt scoping
-// end to end at the loop level: a confirmed mutation in one conversation
-// must not suppress the same (user, tool, args) mutation issued from a
-// DIFFERENT conversation of the same user — and suppression must still
-// fire WITHIN each conversation, so this test also pins the positive case
-// (a repeat inside conv-2 IS suppressed) and cannot pass if receipt
-// suppression were disabled entirely. The fingerprint unit test pins
-// conversation-scoped identity; this test pins that the tool loop actually
-// consults the (user, conversation)-scoped receipt, so a fresh conversation
-// can legitimately repeat a mutation the old conversation already made.
-func TestToolLoop_CrossConversationReceiptNoLeak(t *testing.T) {
+// TestToolLoop_CrossTurnRetryNotSuppressed verifies the receipt scoping and
+// non-gating contract end to end at the loop level: a confirmed mutation in
+// one conversation records a receipt under that conversation's fingerprint
+// (for the feedback/audit path), but receipts never gate dispatch — a repeat
+// of the same (user, tool, args) mutation in a later turn, whether in the
+// SAME conversation or a DIFFERENT one, always re-executes (issue #578 AC3:
+// an explicit user retry must never be blocked by a prior turn's receipt).
+// Within-loop duplicate-mutation protection is the same-turn idempotency
+// guard, which reads only this turn's recorded results.
+func TestToolLoop_CrossTurnRetryNotSuppressed(t *testing.T) {
 	store := newMemoryReceiptStore()
 
 	args := map[string]any{"to": "family@example.com", "subject": "dinner"}
@@ -110,9 +104,9 @@ func TestToolLoop_CrossConversationReceiptNoLeak(t *testing.T) {
 	if *mcpCalls != 1 || len(turn1.ToolCalls) != 1 || turn1.ToolCalls[0].Outcome != OutcomeSuccess {
 		t.Fatalf("conv-1 turn: ToolCalls=%+v mcpCalls=%d, want one success", turn1.ToolCalls, *mcpCalls)
 	}
-	got, err := receipt.HasReceipt(t.Context(), store, "parent", "conv-1", tool.Name, args)
+	got, err := store.LookupReceipt(t.Context(), receipt.Fingerprint("parent", "conv-1", tool.Name, args))
 	if err != nil {
-		t.Fatalf("HasReceipt: %v", err)
+		t.Fatalf("LookupReceipt: %v", err)
 	}
 	if got == nil || got.Outcome != receipt.OutcomeConfirmed {
 		t.Fatalf("conv-1 turn: receipt = %+v, want confirmed", got)
@@ -139,19 +133,21 @@ func TestToolLoop_CrossConversationReceiptNoLeak(t *testing.T) {
 		t.Fatal(err)
 	}
 	if *mcpCalls != 2 {
-		t.Fatalf("conv-2 turn: mcpCalls=%d, want 2 — conv-1's receipt must not suppress conv-2", *mcpCalls)
+		t.Fatalf("conv-2 turn: mcpCalls=%d, want 2 — a later turn's retry must always execute", *mcpCalls)
 	}
-	if len(turn2.ToolCalls) != 1 || turn2.ToolCalls[0].Outcome != OutcomeSuccess {
+	if len(turn2.ToolCalls) != 1 || turn2.ToolCalls[0].Outcome != OutcomeSuccess || turn2.ToolCalls[0].Error != nil {
 		t.Fatalf("conv-2 turn: ToolCalls=%+v, want one success", turn2.ToolCalls)
 	}
-	if errors.Is(turn2.ToolCalls[0].Error, ErrReceiptSuppressed) {
-		t.Fatal("conv-2 turn: mutation wrongly receipt-suppressed across conversations")
+	got2, err := store.LookupReceipt(t.Context(), receipt.Fingerprint("parent", "conv-2", tool.Name, args))
+	if err != nil {
+		t.Fatalf("LookupReceipt: %v", err)
+	}
+	if got2 == nil || got2.Outcome != receipt.OutcomeConfirmed {
+		t.Fatalf("conv-2 turn: receipt = %+v, want confirmed under conv-2's fingerprint", got2)
 	}
 
-	// Repeat the same mutation INSIDE conv-2: conv-2's own receipt must now
-	// suppress the replay. This pins that suppression is still active, so
-	// the cross-conversation assertion above cannot pass vacuously if
-	// receipt suppression were disabled entirely.
+	// Repeat the same mutation INSIDE conv-2 (a later turn, same conversation):
+	// still executes — receipts never suppress across turns.
 	turn3 := &Turn{
 		User:   &config.UserConfig{Name: "parent", Role: "parent"},
 		ConvID: "conv-2",
@@ -171,16 +167,16 @@ func TestToolLoop_CrossConversationReceiptNoLeak(t *testing.T) {
 	if err := NewStageToolLoop(deps3)(t.Context(), turn3); err != nil {
 		t.Fatal(err)
 	}
-	if *mcpCalls != 2 {
-		t.Fatalf("conv-2 repeat: mcp re-executed (calls=%d, want still 2 — conv-2's own receipt must suppress)", *mcpCalls)
+	if *mcpCalls != 3 {
+		t.Fatalf("conv-2 repeat: mcpCalls=%d, want 3 — a later turn's retry must never be receipt-blocked", *mcpCalls)
 	}
 	if len(turn3.ToolCalls) != 1 {
-		t.Fatalf("conv-2 repeat: ToolCalls=%+v, want one suppressed entry", turn3.ToolCalls)
+		t.Fatalf("conv-2 repeat: ToolCalls=%+v, want one executed entry", turn3.ToolCalls)
 	}
-	if !errors.Is(turn3.ToolCalls[0].Error, ErrReceiptSuppressed) {
-		t.Errorf("conv-2 repeat: error=%v, want ErrReceiptSuppressed", turn3.ToolCalls[0].Error)
+	if turn3.ToolCalls[0].Disposition != DispositionAttempted {
+		t.Errorf("conv-2 repeat: disposition=%v, want attempted (executed)", turn3.ToolCalls[0].Disposition)
 	}
-	if turn3.ToolCalls[0].Disposition != DispositionSkipped {
-		t.Errorf("conv-2 repeat: disposition=%v, want skipped", turn3.ToolCalls[0].Disposition)
+	if turn3.ToolCalls[0].Outcome != OutcomeSuccess {
+		t.Errorf("conv-2 repeat: outcome=%v, want success", turn3.ToolCalls[0].Outcome)
 	}
 }

@@ -111,7 +111,9 @@ func TestOutcomeDedupUnknown(t *testing.T) {
 		{"unknown", OutcomeUnknown, errors.New("transport"), 0, "uncertain"},
 		{"unknown without diagnostic", OutcomeUnknown, nil, 0, "uncertain"},
 		{"failure", OutcomeFailure, errors.New("failure"), 0, "already failed"},
-		{"success", OutcomeSuccess, nil, 1, ""},
+		// Issue #578: a same-turn prior success for identical args is the
+		// idempotency guard — the repeat is skipped, not re-executed.
+		{"success", OutcomeSuccess, nil, 0, "already succeeded"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const name = "builtin__operation"

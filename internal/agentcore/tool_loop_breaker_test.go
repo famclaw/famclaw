@@ -475,3 +475,130 @@ func TestToolLoopBreakerRecordSuccessResetsRun(t *testing.T) {
 		t.Errorf("failures[B] = %d, want 1 (other tools' counters untouched)", b.failures["B"])
 	}
 }
+
+// TestToolLoopBreakerRepetitionNudge is a table-driven suite over the merged
+// repetition tracker (issue #578, from ActionLoopDetector): each case feeds a
+// sequence of executed actions to observeAction on a fresh breaker and
+// asserts on the resulting repetitionNudge() output. The tracker is
+// non-blocking — observeAction never refuses an action.
+func TestToolLoopBreakerRepetitionNudge(t *testing.T) {
+	cases := []struct {
+		name        string
+		push        func(b *toolLoopBreaker)
+		wantInNudge string // "" means expect an empty nudge
+	}{
+		{
+			name: "no repetition",
+			push: func(b *toolLoopBreaker) {
+				for i, name := range []string{"navigate", "click", "fill", "extract", "snapshot"} {
+					b.observeAction(name, map[string]any{"i": i})
+				}
+			},
+			wantInNudge: "",
+		},
+		{
+			name: "five same triggers 5-threshold",
+			push: func(b *toolLoopBreaker) {
+				for range 5 {
+					b.observeAction("builtin__browser_click", map[string]any{"ref": "e1"})
+				}
+			},
+			wantInNudge: "If this repetition is intentional",
+		},
+		{
+			name: "eight same triggers 8-threshold",
+			push: func(b *toolLoopBreaker) {
+				for range 8 {
+					b.observeAction("builtin__browser_click", map[string]any{"ref": "e1"})
+				}
+			},
+			wantInNudge: "Reconsider — call browser_extract",
+		},
+		{
+			name: "twelve same triggers STOP",
+			push: func(b *toolLoopBreaker) {
+				for range 12 {
+					b.observeAction("builtin__browser_click", map[string]any{"ref": "e1"})
+				}
+			},
+			wantInNudge: "STOP",
+		},
+		{
+			name: "alternating unique actions — no nudge",
+			push: func(b *toolLoopBreaker) {
+				// Each push has a distinct args map ({"i": i}) so every hash
+				// is unique — no action accumulates a repetition count.
+				for i := range 30 {
+					name := "action_a"
+					if i%2 == 1 {
+						name = "action_b"
+					}
+					b.observeAction(name, map[string]any{"i": i})
+				}
+			},
+			wantInNudge: "",
+		},
+		{
+			name: "key-order-normalized args hash identically",
+			push: func(b *toolLoopBreaker) {
+				// {a,b} and {b,a} must produce the same hash — 10 identical
+				// hashes total, enough for the 8-threshold.
+				for range 5 {
+					b.observeAction("builtin__browser_fill", map[string]any{"a": 1, "b": 2})
+				}
+				for range 5 {
+					b.observeAction("builtin__browser_fill", map[string]any{"b": 2, "a": 1})
+				}
+			},
+			wantInNudge: "Reconsider — call browser_extract",
+		},
+		{
+			name: "evicted repetition no longer nudges",
+			push: func(b *toolLoopBreaker) {
+				for range 12 {
+					b.observeAction("builtin__browser_click", map[string]any{"ref": "e1"})
+				}
+				// 20 distinct actions fill the window and evict every click
+				// hash: the repetition count drops below the stop threshold.
+				for i := range 20 {
+					b.observeAction("unique", map[string]any{"i": i})
+				}
+			},
+			wantInNudge: "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newToolLoopBreaker("tester")
+			tc.push(b)
+			got := b.repetitionNudge()
+			if tc.wantInNudge == "" {
+				if got != "" {
+					t.Errorf("expected empty nudge, got %q", got)
+				}
+				return
+			}
+			if !strings.Contains(got, tc.wantInNudge) {
+				t.Errorf("expected nudge containing %q, got %q", tc.wantInNudge, got)
+			}
+		})
+	}
+}
+
+// TestToolLoopBreakerRepetitionDefaultCap verifies the rolling window defaults
+// to repWindowCap entries — including on a zero-value breaker constructed
+// without newToolLoopBreaker, where observeAction applies the defensive cap
+// default instead of panicking — and that the STOP threshold still fires at
+// the cap.
+func TestToolLoopBreakerRepetitionDefaultCap(t *testing.T) {
+	b := &toolLoopBreaker{} // zero value: repCap == 0
+	for range 25 {
+		b.observeAction("act", map[string]any{})
+	}
+	if len(b.repWindow) != repWindowCap {
+		t.Errorf("zero-value breaker: expected window size %d after default, got %d", repWindowCap, len(b.repWindow))
+	}
+	if !strings.Contains(b.repetitionNudge(), "STOP") {
+		t.Errorf("zero-value breaker: expected STOP nudge after 25 same-action pushes, got %q", b.repetitionNudge())
+	}
+}

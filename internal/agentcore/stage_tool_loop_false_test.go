@@ -8,6 +8,7 @@ import (
 
 	"github.com/famclaw/famclaw/internal/config"
 	"github.com/famclaw/famclaw/internal/llm"
+	"github.com/famclaw/famclaw/internal/receipt"
 )
 
 // TestStageToolLoop_FalseCompletionNeutralization tests that when no tool succeeds
@@ -116,7 +117,7 @@ func TestStageToolLoop_FalseCompletionNeutralization(t *testing.T) {
 				}
 			},
 			wantOutputNotEqual: "Done! I saved the file.",
-			wantOutputContains: `"builtin__fail" reported a failure; some changes may still have occurred`,
+			wantOutputContains: receipt.UnverifiedResultNote,
 		},
 		{
 			name: "read-only builtin failure carries no mutation warning",
@@ -157,7 +158,7 @@ func TestStageToolLoop_FalseCompletionNeutralization(t *testing.T) {
 			wantOutputNotContains: "changes may",
 		},
 		{
-			name: "mutation builtin failure keeps the mutation warning",
+			name: "mutation builtin failure answers with the unverified stance",
 			setup: func(deps *ToolLoopDeps, turn *Turn) {
 				// A tool with no ReadOnly declaration in the registry is
 				// conservatively treated as potentially mutating.
@@ -188,7 +189,8 @@ func TestStageToolLoop_FalseCompletionNeutralization(t *testing.T) {
 					}
 				}
 			},
-			wantOutputContains: `"builtin__file_write" reported a failure; some changes may still have occurred`,
+			wantOutputContains:    receipt.UnverifiedResultNote,
+			wantOutputNotContains: "changes may still have occurred",
 		},
 		{
 			name: "purely conversational turn (no tool attempted)",
@@ -247,7 +249,7 @@ func TestStageToolLoop_FalseCompletionNeutralization(t *testing.T) {
 				}
 			},
 			wantOutputNotEqual: "Listo, lo he guardado.",
-			wantOutputContains: `"builtin__fail" reported a failure; some changes may still have occurred`,
+			wantOutputContains: receipt.UnverifiedResultNote,
 		},
 		{
 			name: "German false success",
@@ -280,7 +282,7 @@ func TestStageToolLoop_FalseCompletionNeutralization(t *testing.T) {
 				}
 			},
 			wantOutputNotEqual: "Fertig, gespeichert.",
-			wantOutputContains: `"builtin__fail" reported a failure; some changes may still have occurred`,
+			wantOutputContains: receipt.UnverifiedResultNote,
 		},
 		{
 			name: "Japanese false success",
@@ -313,7 +315,7 @@ func TestStageToolLoop_FalseCompletionNeutralization(t *testing.T) {
 				}
 			},
 			wantOutputNotEqual: "完了しました。",
-			wantOutputContains: `"builtin__fail" reported a failure; some changes may still have occurred`,
+			wantOutputContains: receipt.UnverifiedResultNote,
 		},
 		{
 			name: "English success without tool call (should not trigger)",
@@ -460,7 +462,7 @@ func TestStageToolLoop_FalseCompletionNeutralization(t *testing.T) {
 				}
 			},
 			wantOutputNotEqual: "Done — all taken care of!",
-			wantOutputContains: `"builtin__fail" reported a failure; some changes may still have occurred`,
+			wantOutputContains: receipt.UnverifiedResultNote,
 		},
 		{
 			name: "model already mentions failure — note still prepended (no silent skip)",
@@ -493,7 +495,7 @@ func TestStageToolLoop_FalseCompletionNeutralization(t *testing.T) {
 				}
 			},
 			wantOutputNotEqual: "Sorry, all my tools failed to run.",
-			wantOutputContains: `"builtin__fail" reported a failure; some changes may still have occurred`,
+			wantOutputContains: receipt.UnverifiedResultNote,
 		},
 		{
 			name: "cap exhausted: model never stops, notes lead and last text is preserved (language-independent)",
