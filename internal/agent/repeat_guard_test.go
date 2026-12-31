@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/famclaw/famclaw/internal/agentcore"
 	"github.com/famclaw/famclaw/internal/llm"
@@ -179,16 +180,52 @@ func TestRepeatGuardStuckMessageFor(t *testing.T) {
 		{name: "blocked plus failed attempt still names the block", turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "a", Disposition: agentcore.DispositionDenied}, {ToolName: "b", Disposition: agentcore.DispositionAttempted, Outcome: agentcore.OutcomeFailure}}}, want: repeatToolBlockedStuckMessage},
 		// Issue #570: consecutive identical emissions are suppressed — when
 		// the most recent assistant message already carries the same stuck
-		// string, the concise follow-up variant is delivered instead.
+		// string, a reason-preserving follow-up variant is delivered instead.
 		{name: "prior identical stuck message suppressed to follow-up", history: []*store.Message{{Role: "assistant", Content: repeatStuckMessage}}, turn: &agentcore.Turn{}, want: repeatStuckFollowUpMessage},
 		{name: "prior stuck message behind provenance note still suppressed", history: []*store.Message{{Role: "assistant", Content: receipt.UnverifiedResultNote + "\n\n" + repeatStuckMessage}}, turn: &agentcore.Turn{}, want: repeatStuckFollowUpMessage},
-		{name: "prior tool-blocked stuck message suppressed to follow-up", history: []*store.Message{{Role: "assistant", Content: repeatToolBlockedStuckMessage}}, turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "t", Disposition: agentcore.DispositionDenied}}}, want: repeatStuckFollowUpMessage},
+		// Review feedback (PR #574): the suppression must never hide the real
+		// reason — the follow-up variant keeps the base message's qualifier.
+		{name: "prior tool-blocked stuck message suppressed to block-aware follow-up", history: []*store.Message{{Role: "assistant", Content: repeatToolBlockedStuckMessage}}, turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "t", Disposition: agentcore.DispositionDenied}}}, want: repeatToolBlockedFollowUpMessage},
+		{name: "prior tool-blocked stuck message suppressed to block-aware follow-up (pending)", history: []*store.Message{{Role: "assistant", Content: repeatToolBlockedStuckMessage}}, turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "t", Disposition: agentcore.DispositionPending}}}, want: repeatToolBlockedFollowUpMessage},
+		{name: "prior tool-succeeded stuck message suppressed to success-aware follow-up", history: []*store.Message{{Role: "assistant", Content: repeatToolSucceededStuckMessage}}, turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "t", Disposition: agentcore.DispositionAttempted, Outcome: agentcore.OutcomeSuccess, Evidence: "   "}}}, want: repeatToolSucceededFollowUpMessage},
+		{name: "success outranks a blocked call in the follow-up too", history: []*store.Message{{Role: "assistant", Content: repeatToolSucceededStuckMessage}}, turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "a", Disposition: agentcore.DispositionAttempted, Outcome: agentcore.OutcomeSuccess}, {ToolName: "b", Disposition: agentcore.DispositionPending}}}, want: repeatToolSucceededFollowUpMessage},
+		{name: "blocked base against generic prior delivers the blocked base, not a follow-up", history: []*store.Message{{Role: "assistant", Content: repeatStuckMessage}}, turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "t", Disposition: agentcore.DispositionDenied}}}, want: repeatToolBlockedStuckMessage},
 		{name: "different prior assistant message does not suppress", history: []*store.Message{{Role: "assistant", Content: "An unrelated earlier answer."}}, turn: &agentcore.Turn{}, want: repeatStuckMessage},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := repeatGuardStuckMessageFor(tc.history, tc.turn); got != tc.want {
 				t.Errorf("repeatGuardStuckMessageFor = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestRepeatGuardFollowUpVariantsStayBelowFloor pins the invariant asserted in
+// the repeatStuckFollowUpMessage comment (review feedback, PR #574): every
+// follow-up variant must stay below minRepeatGuardDuplicateRunes so it can
+// never itself anchor a duplicate match, and every follow-up variant must be
+// registered in IsRepeatGuardStuckMessage so it is excluded from the
+// comparison corpus. The table fails if the floor constant is ever lowered
+// below a follow-up's normalized length, or a new follow-up is added without
+// registering it.
+func TestRepeatGuardFollowUpVariantsStayBelowFloor(t *testing.T) {
+	cases := []struct {
+		name string
+		msg  string
+	}{
+		{name: "generic follow-up", msg: repeatStuckFollowUpMessage},
+		{name: "tool-succeeded follow-up", msg: repeatToolSucceededFollowUpMessage},
+		{name: "tool-blocked follow-up", msg: repeatToolBlockedFollowUpMessage},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			n := utf8.RuneCountInString(normalizeForRepeatCompare(tc.msg))
+			if n >= minRepeatGuardDuplicateRunes {
+				t.Errorf("follow-up is %d normalized runes, want < %d (minRepeatGuardDuplicateRunes) so it can never anchor a duplicate match", n, minRepeatGuardDuplicateRunes)
+			}
+			if !IsRepeatGuardStuckMessage(tc.msg) {
+				t.Errorf("follow-up variant is not registered in IsRepeatGuardStuckMessage — it could anchor a duplicate match in the comparison corpus")
 			}
 		})
 	}
