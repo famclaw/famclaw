@@ -754,3 +754,60 @@ func TestMarshalJSONOrNull(t *testing.T) {
 		})
 	}
 }
+
+// TestFinalizeResearch_ArtifactsGatedByState pins the anti-flood gate: only
+// completed tasks deliver artifact files; failed/timed-out tasks leave their
+// partial scratch files undelivered.
+func TestFinalizeResearch_ArtifactsGatedByState(t *testing.T) {
+	sink := &mockSender{calls: make(chan *senderCall, 8)}
+	fileSink := &capturingFileSender{}
+	a := setupResearchAgent(t, sink)
+	a.fileSenderRegistry = map[string]gateway.FileSender{"telegram": fileSink}
+
+	root := t.TempDir()
+	a.effectiveSandboxRoot = root
+	artifactPath := root + "/scratch.md"
+	if err := os.WriteFile(artifactPath, []byte("partial"), 0o600); err != nil {
+		t.Fatalf("write artifact fixture: %v", err)
+	}
+
+	a.finalizeResearch(context.Background(), "agent-1", store.ResearchStatusFailed,
+		"boom", 300, "research x", a.msgContext, []string{artifactPath})
+
+	if fileSink.file.Name != "" {
+		t.Errorf("failed task must not deliver artifacts, got file %q", fileSink.file.Name)
+	}
+	s, err := a.db.GetResearchStatus(context.Background(), a.user.Name, "agent-1")
+	if err != nil || s == nil {
+		t.Fatalf("GetResearchStatus: err=%v s=%v", err, s)
+	}
+	if s.ArtifactRefs != "" {
+		t.Errorf("ArtifactRefs = %q, want empty for a failed task", s.ArtifactRefs)
+	}
+}
+
+// TestDeliverResearchArtifacts_Cap pins the flood guard: a subagent that
+// writes many files cannot push more than maxArtifactDeliveries into the
+// conversation.
+func TestDeliverResearchArtifacts_Cap(t *testing.T) {
+	sink := &mockSender{calls: make(chan *senderCall, 8)}
+	fileSink := &capturingFileSender{}
+	a := setupResearchAgent(t, sink)
+	a.fileSenderRegistry = map[string]gateway.FileSender{"telegram": fileSink}
+
+	root := t.TempDir()
+	a.effectiveSandboxRoot = root
+	var paths []string
+	for i := range maxArtifactDeliveries + 3 {
+		p := fmt.Sprintf("%s/note-%d.md", root, i)
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatalf("write fixture: %v", err)
+		}
+		paths = append(paths, p)
+	}
+
+	delivered := a.deliverResearchArtifacts(context.Background(), "agent-1", a.msgContext, paths)
+	if len(delivered) != maxArtifactDeliveries {
+		t.Errorf("delivered %d artifacts, want cap of %d", len(delivered), maxArtifactDeliveries)
+	}
+}

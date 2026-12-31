@@ -188,6 +188,13 @@ func resolveSubagentOutcome(resultCh <-chan subagent.Result, subCtx context.Cont
 func (a *Agent) finalizeResearch(ctx context.Context, agentID string, state store.ResearchStatusState, resultText string, timeoutSec int, prompt string, msgCtx gateway.MsgContext, artifacts []string) {
 	deliverable := buildResearchDeliverable(state, resultText, timeoutSec)
 
+	// Only completed tasks deliver artifacts: failed/timed-out tasks can
+	// leave partial scratch files behind, and pushing those into the family
+	// chat is noise rather than a handoff.
+	if state != store.ResearchStatusCompleted {
+		artifacts = nil
+	}
+
 	// Deliver any artifacts the subagent produced before the summary message,
 	// so the user sees the files first and the summary last.
 	deliveredArtifacts := a.deliverResearchArtifacts(ctx, agentID, msgCtx, artifacts)
@@ -348,6 +355,11 @@ func (t *artifactTracker) collected() []string {
 // (existence, regular-file, and size-cap checks included). Delivery failures
 // are logged, never fatal — the summary message still goes out. Returns the
 // absolute paths that were successfully delivered, for checkpointing.
+// maxArtifactDeliveries bounds how many artifact files a single research task
+// pushes into the originating conversation, so a subagent that writes one note
+// per source cannot flood the family chat at finalize time.
+const maxArtifactDeliveries = 5
+
 func (a *Agent) deliverResearchArtifacts(ctx context.Context, agentID string, msgCtx gateway.MsgContext, artifacts []string) []string {
 	if len(artifacts) == 0 {
 		return nil
@@ -358,9 +370,13 @@ func (a *Agent) deliverResearchArtifacts(ctx context.Context, agentID string, ms
 		return nil
 	}
 	dest := gateway.OutboundDestination{ExternalID: msgCtx.ExternalID, GroupID: msgCtx.GroupID}
-	delivered := make([]string, 0, len(artifacts))
+	delivered := make([]string, 0, min(len(artifacts), maxArtifactDeliveries))
 	seen := make(map[string]bool, len(artifacts))
 	for _, absPath := range artifacts {
+		if len(delivered) >= maxArtifactDeliveries {
+			log.Printf("[agent][%s] research %s capped artifact delivery at %d of %d file(s)", a.user.Name, agentID, maxArtifactDeliveries, len(artifacts))
+			break
+		}
 		if absPath == "" || seen[absPath] {
 			continue
 		}
