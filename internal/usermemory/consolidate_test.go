@@ -519,3 +519,96 @@ func TestRenderCore_ChargesCategoryOverhead(t *testing.T) {
 		t.Error("expected the newest category to fit")
 	}
 }
+
+func TestRenderCore_OmittedFirstMemoryStillChargesHeader(t *testing.T) {
+	now := time.Now()
+	// Two memories share one category: the newer one is huge and cannot fit,
+	// the smaller one does. The category header is emitted for the smaller
+	// memory, so it must be charged against the budget even though the
+	// first-seen memory of the category was omitted.
+	snap := &Snapshot{MemoriesByCategory: map[string][]Memory{
+		"prefs": {
+			{UserName: "mia", Category: "prefs", Label: "big", Value: strings.Repeat("v", 2000), UpdatedAt: now},
+			{UserName: "mia", Category: "prefs", Label: "tea", Value: "green tea", UpdatedAt: now.Add(-time.Hour)},
+		},
+	}}
+	// Budget sits between the uncharged fit (old bug: emits over budget) and
+	// the charged fit; the emitted block must never exceed it.
+	const budget = 220
+	out := snap.RenderCore(budget)
+	if len(out) > budget {
+		t.Errorf("RenderCore emitted %d bytes, budget is %d:\n%s", len(out), budget, out)
+	}
+}
+
+// promptEchoChatter extracts the shellfish memory only when the extraction
+// prompt actually contains a sibling's shellfish statement.
+type promptEchoChatter struct{ reply string }
+
+func (p *promptEchoChatter) Chat(ctx context.Context, messages []llm.Message, temp float64, maxTokens int, onToken func(string)) (string, error) {
+	return p.ChatSync(ctx, messages, temp, maxTokens)
+}
+func (p *promptEchoChatter) ChatMessage(ctx context.Context, messages []llm.Message, temp float64, maxTokens int) (*llm.Message, error) {
+	return &llm.Message{Role: "assistant", Content: p.reply}, nil
+}
+func (p *promptEchoChatter) ChatWithTools(ctx context.Context, messages []llm.Message, temp float64, maxTokens int, tools []llm.ToolDef) (*llm.Message, error) {
+	return &llm.Message{Role: "assistant", Content: p.reply}, nil
+}
+func (p *promptEchoChatter) ChatSync(ctx context.Context, messages []llm.Message, temp float64, maxTokens int) (string, error) {
+	if len(messages) == 0 {
+		return `{"memories":[]}`, nil
+	}
+	if !strings.Contains(messages[0].Content, "shellfish") {
+		return `{"memories":[]}`, nil
+	}
+	return p.reply, nil
+}
+
+func TestConsolidator_ExtractIgnoresOtherMembersMessages(t *testing.T) {
+	db := newTestStore(t)
+	s := NewStore(db)
+	ctx := context.Background()
+
+	// Shared group thread: mia posts normally, her sibling sam states an
+	// allergy. Extraction for mia must not see sam's turn. Both need an
+	// existing memory so the consolidator enumerates them.
+	if err := s.UpsertMemory(ctx, &Memory{UserName: "mia", Category: "prefs", Label: "drink", Value: "tea"}); err != nil {
+		t.Fatalf("seed mia memory: %v", err)
+	}
+	if err := s.UpsertMemory(ctx, &Memory{UserName: "sam", Category: "prefs", Label: "drink", Value: "juice"}); err != nil {
+		t.Fatalf("seed sam memory: %v", err)
+	}
+	if err := db.SaveMessage("conv-group", "mia", "", "user", "I like green tea", "", "allow", "telegram"); err != nil {
+		t.Fatalf("seed mia: %v", err)
+	}
+	if err := db.SaveMessage("conv-group", "sam", "", "user", "I'm allergic to shellfish", "", "allow", "telegram"); err != nil {
+		t.Fatalf("seed sam: %v", err)
+	}
+
+	fc := &promptEchoChatter{reply: `{"memories":[{"category":"health","label":"allergy","value":"shellfish"}]}`}
+	cons := NewConsolidator(db, time.Hour, WithChatterFor(func(string) (llm.Chatter, error) { return fc, nil }))
+	cons.RunOnce(ctx)
+
+	mia, err := s.ListMemories(ctx, "mia", "")
+	if err != nil {
+		t.Fatalf("list mia: %v", err)
+	}
+	for _, m := range mia {
+		if strings.Contains(strings.ToLower(m.Value), "shellfish") {
+			t.Errorf("mia got sam's allergy as her own memory: %+v", mia)
+		}
+	}
+	sam, err := s.ListMemories(ctx, "sam", "")
+	if err != nil {
+		t.Fatalf("list sam: %v", err)
+	}
+	found := false
+	for _, m := range sam {
+		if m.Label == "allergy" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("sam's own allergy statement should extract for sam, got %+v", sam)
+	}
+}

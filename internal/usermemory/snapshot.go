@@ -109,23 +109,26 @@ func (s *Snapshot) RenderCore(budget int) string {
 	catOverhead := func(c string) int { return len("- "+categoryDisplayLabel(c)+":") + 2 }
 	for _, m := range all {
 		itemLen := len(renderMemoryItem(m)) + 2 // separator + newline
+		overhead := 0
 		if !chargedCat[m.Category] {
-			chargedCat[m.Category] = true
-			itemLen += catOverhead(m.Category)
+			overhead = catOverhead(m.Category)
 		}
+		total := itemLen + overhead
 		if m.Pinned {
-			if pinnedUsed+itemLen > pinnedCap {
+			if pinnedUsed+total > pinnedCap {
 				omitted++
 				continue
 			}
 			selected = append(selected, m)
-			used += itemLen
-			pinnedUsed += itemLen
+			used += total
+			pinnedUsed += total
+			chargedCat[m.Category] = true
 			continue
 		}
-		if used+itemLen <= budget {
+		if used+total <= budget {
 			selected = append(selected, m)
-			used += itemLen
+			used += total
+			chargedCat[m.Category] = true
 			continue
 		}
 		omitted++

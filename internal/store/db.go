@@ -1545,6 +1545,36 @@ func (d *DB) RecentMessagesByUser(ctx context.Context, userName string, limit in
 	return msgs, rows.Err()
 }
 
+// OwnRecentMessages returns the most recent messages the user authored
+// themselves (role = 'user'). Unlike RecentMessagesByUser it excludes other
+// members' turns in shared group threads, so consolidation extraction cannot
+// attribute a sibling's statement to the target user. Rows recorded under a
+// non-allow policy_action are excluded, matching RecentMessagesByUser.
+func (d *DB) OwnRecentMessages(ctx context.Context, userName string, limit int) ([]*Message, error) {
+	rows, err := d.sql.QueryContext(ctx, `
+		SELECT m.id, m.conversation_id, m.role, m.content, m.gateway,
+		       COALESCE(m.category,''), COALESCE(m.policy_action,''), m.created_at
+		FROM messages m
+		WHERE m.user_name = ? AND m.role = 'user'
+		  AND COALESCE(m.policy_action,'') IN ('', 'allow')
+		ORDER BY m.created_at DESC LIMIT ?`, userName, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var msgs []*Message
+	for rows.Next() {
+		m := &Message{}
+		if err := rows.Scan(&m.ID, &m.ConversationID, &m.Role, &m.Content,
+			&m.Gateway, &m.Category, &m.PolicyAction, &m.CreatedAt); err != nil {
+			return nil, err
+		}
+		msgs = append(msgs, m)
+	}
+	return msgs, rows.Err()
+}
+
 // ConversationIdleTimeout is the maximum gap between a user's last message
 // and their current message that still counts as the same conversation.
 // If the gap exceeds this threshold, a fresh conversation ID is generated.

@@ -197,7 +197,7 @@ func (c *Consolidator) extract(ctx context.Context, userName string) error {
 	if err != nil || chatter == nil {
 		return nil // no backend for this user — skip extraction silently
 	}
-	msgs, err := c.store.db.RecentMessagesByUser(ctx, userName, c.window)
+	msgs, err := c.store.db.OwnRecentMessages(ctx, userName, c.window)
 	if err != nil {
 		return fmt.Errorf("load recent messages: %w", err)
 	}
