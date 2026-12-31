@@ -458,11 +458,11 @@ func TestLoopDetectorUsesInvocationArguments(t *testing.T) {
 				args["ref"] = fmt.Sprintf("mutated-%d", calls)
 				return "ok", nil
 			}}
-			// ReadOnly keeps the issue #578 same-turn mutation idempotency
+			// Repeatable keeps the issue #578 same-turn mutation idempotency
 			// guard out of this test: it pins the repetition nudge, and every
 			// click re-emits the same arguments, which the guard would
 			// otherwise short-circuit after the first success.
-			turn := &Turn{User: &config.UserConfig{Name: "tester"}, Tools: []Tool{{Name: "builtin__browser_click", ReadOnly: true}}}
+			turn := &Turn{User: &config.UserConfig{Name: "tester"}, Tools: []Tool{{Name: "builtin__browser_click", Repeatable: true}}}
 			turn.SetMeta("pending_tool_calls", []llm.ToolCall{{ID: "first", Function: llm.ToolCallFunction{Name: "builtin__browser_click", Arguments: map[string]any{"ref": "e1"}}}})
 			turn.SetMeta("llm_messages", []llm.Message{{Role: "system", Content: "sys"}, {Role: "user", Content: "keep clicking"}})
 			if err := NewStageToolLoop(deps)(context.Background(), turn); err != nil {

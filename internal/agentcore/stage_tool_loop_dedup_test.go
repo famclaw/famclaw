@@ -338,6 +338,71 @@ func TestStageToolLoop_ReadOnlyRepeatNotBlocked(t *testing.T) {
 	}
 }
 
+// TestStageToolLoop_RepeatableMutationNotBlocked verifies the repeatable
+// exemption of the same-turn mutation idempotency guard (issue #578 review):
+// a mutating tool the owning package declares Repeatable — browser press_key,
+// where five identical ArrowDown presses are one scroll, not five accidental
+// dispatches — lets both dispatches run and records no skip.
+func TestStageToolLoop_RepeatableMutationNotBlocked(t *testing.T) {
+	const toolName = "builtin__browser_press_key"
+	args := map[string]any{"key": "ArrowDown"}
+	chatter := &dedupChatter{
+		responses: []llm.Message{
+			// 2nd LLM call: model repeats the identical (successful) press
+			{
+				Role:    "assistant",
+				Content: "scroll again",
+				ToolCalls: []llm.ToolCall{{
+					ID:       "call2",
+					Function: llm.ToolCallFunction{Name: toolName, Arguments: args},
+				}},
+			},
+			// 3rd LLM call: final answer
+			{Role: "assistant", Content: "done now"},
+		},
+	}
+
+	var handlerCalls int
+	deps := ToolLoopDeps{
+		MaxIterations: 10,
+		BuiltinHandler: func(_ context.Context, name string, _ map[string]any) (string, error) {
+			handlerCalls++
+			if name != toolName {
+				return "", errors.New("unexpected tool: " + name)
+			}
+			return "pressed", nil
+		},
+		ClientFactory: func(*Turn) llm.Chatter { return chatter },
+	}
+
+	turn := &Turn{
+		User:  &config.UserConfig{Name: "tester", Role: "parent"},
+		Tools: []Tool{{Name: toolName, Repeatable: true}},
+	}
+	turn.SetMeta("pending_tool_calls", []llm.ToolCall{{
+		ID:       "call1",
+		Function: llm.ToolCallFunction{Name: toolName, Arguments: args},
+	}})
+	turn.SetMeta("llm_messages", []llm.Message{{Role: "user", Content: "scroll down"}})
+
+	stage := NewStageToolLoop(deps)
+	if err := stage(context.Background(), turn); err != nil {
+		t.Fatalf("stage error: %v", err)
+	}
+
+	if handlerCalls != 2 {
+		t.Errorf("handler calls = %d, want 2 (declared-repeatable repeats are legitimate)", handlerCalls)
+	}
+	for _, tr := range turn.ToolCalls {
+		if errors.Is(tr.Error, ErrMutationAlreadyRun) {
+			t.Errorf("repeatable repeat should not be short-circuited: %+v", tr)
+		}
+		if tr.Error != nil {
+			t.Errorf("repeatable repeat recorded an error: %+v", tr)
+		}
+	}
+}
+
 // TestStageToolLoop_DedupReasonByDisposition verifies that when the model
 // re-emits a call that never executed earlier in the turn, the dedup reason
 // is worded by the prior result's Disposition: a policy-blocked call must

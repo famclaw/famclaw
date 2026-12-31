@@ -15,6 +15,15 @@ type Tool struct {
 	// A declaration does not verify the effects of a call. Unset tools are
 	// conservatively treated as potentially mutating.
 	ReadOnly bool
+	// Repeatable marks a mutating tool whose identical repeat within one turn
+	// is a legitimate intent (issue #578 review): pressing ArrowDown five
+	// times to scroll is one action, not five accidents. The tool loop's
+	// same-turn mutation idempotency guard exempts declared-repeatable tools;
+	// unset tools stay conservatively guarded. Like ReadOnly, this is a
+	// declaration by the owning package — core never infers it from tool
+	// names — and it never marks the tool read-only: mutation receipts,
+	// failure disclosure, and policy gating all still apply.
+	Repeatable bool
 	// Group names a deferred tool group (issue #540). Tools with a non-empty
 	// Group are withheld from the turn's tool set until the model calls
 	// builtin__activate_tools for that group, keeping casual turns cheap on

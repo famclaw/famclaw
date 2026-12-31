@@ -214,7 +214,7 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 		// allows after firing, so the model can close out with the refusal
 		// feedback instead of being cut off mid-thought.
 		correctiveDone := false
-		var readOnlyCache readOnlyIndexCache
+		var flagCache toolFlagIndexCache
 		var searchExcerpts []SearchExcerpt
 
 		// Execute tool calls
@@ -234,8 +234,9 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 				turnAllowed[t.Name] = true
 			}
 
-			// Resolve read-only status without conflating tools with the same bare name.
-			turnReadOnly := readOnlyCache.get(turn.Tools)
+			// Resolve per-tool declarations without conflating tools with the
+			// same bare name.
+			turnReadOnly, turnRepeatable := flagCache.get(turn.Tools)
 
 			// pageChanged is reset per-batch: set when a mutating tool call
 			// produces a different URL than the last known one.
@@ -399,10 +400,12 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 				// mutating call whose exact (tool, args) already succeeded
 				// earlier in THIS turn is not dispatched again — a second
 				// dispatch would risk performing the mutation twice. Read-only
-				// repeats are legitimate and pass through. Prior turns' receipts
-				// are never consulted here, so a later turn's explicit retry is
-				// never blocked.
-				if priorSuccessfulMutation(turn.ToolCalls, turnReadOnly, tc.Function.Name, tc.Function.Arguments) {
+				// repeats are legitimate and pass through, and so do calls the
+				// owning package declares Repeatable (pressing ArrowDown five
+				// times to scroll is one intent, not five accidental
+				// dispatches). Prior turns' receipts are never consulted here,
+				// so a later turn's explicit retry is never blocked.
+				if !turnRepeatable[tc.Function.Name] && priorSuccessfulMutation(turn.ToolCalls, turnReadOnly, tc.Function.Name, tc.Function.Arguments) {
 					injectToolError(&llmMsgs, turn, tc, ErrMutationAlreadyRun,
 						"this exact mutation already succeeded earlier in this turn; do not repeat it — repeating it could perform the action twice.", start)
 					continue
@@ -909,7 +912,7 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 		// The user-facing warning is plain English and covers only outcomes
 		// the user must know about; the detailed state-machine diagnostics
 		// are logged for audit instead of being dumped on the chat reply.
-		readOnlyIdx := readOnlyCache.get(turn.Tools)
+		readOnlyIdx, _ := flagCache.get(turn.Tools)
 		warning, internalNotes := classifyOutcomeNotes(turn.ToolCalls, readOnlyIdx)
 		if internalNotes != "" {
 			log.Printf("[agentcore][%s] tool_outcome_internal: %s", turn.User.Name, internalNotes)
@@ -1080,47 +1083,50 @@ func synthesizeTurnSummary(ctx context.Context, client llm.Chatter, msgs []llm.M
 	return text, true
 }
 
-type readOnlyIndexEntry struct {
-	name     string
-	readOnly bool
+type toolFlagEntry struct {
+	name       string
+	readOnly   bool
+	repeatable bool
 }
 
-type readOnlyIndexCache struct {
-	metadata []readOnlyIndexEntry
-	index    map[string]bool
+type toolFlagIndexCache struct {
+	metadata   []toolFlagEntry
+	readOnly   map[string]bool
+	repeatable map[string]bool
 }
 
-// get reuses the index only while each ordered name and read-only flag matches.
-func (c *readOnlyIndexCache) get(tools []Tool) map[string]bool {
-	if c.index != nil && len(c.metadata) == len(tools) {
+// get reuses the indices only while each ordered name and flag matches.
+func (c *toolFlagIndexCache) get(tools []Tool) (map[string]bool, map[string]bool) {
+	if c.readOnly != nil && c.repeatable != nil && len(c.metadata) == len(tools) {
 		same := true
 		for i, tool := range tools {
-			if c.metadata[i].name != tool.Name || c.metadata[i].readOnly != tool.ReadOnly {
+			if c.metadata[i].name != tool.Name || c.metadata[i].readOnly != tool.ReadOnly || c.metadata[i].repeatable != tool.Repeatable {
 				same = false
 				break
 			}
 		}
 		if same {
-			return c.index
+			return c.readOnly, c.repeatable
 		}
 	}
-	c.metadata = make([]readOnlyIndexEntry, len(tools))
+	c.metadata = make([]toolFlagEntry, len(tools))
 	for i, tool := range tools {
-		c.metadata[i] = readOnlyIndexEntry{name: tool.Name, readOnly: tool.ReadOnly}
+		c.metadata[i] = toolFlagEntry{name: tool.Name, readOnly: tool.ReadOnly, repeatable: tool.Repeatable}
 	}
-	c.index = buildReadOnlyIndex(tools)
-	return c.index
+	c.readOnly = buildReadOnlyIndex(tools)
+	c.repeatable = buildRepeatableIndex(tools)
+	return c.readOnly, c.repeatable
 }
 
-// buildReadOnlyIndex gives exact names priority and only adds unambiguous bare aliases.
-// Duplicate exact names are read-only only when every declaration says so.
-func buildReadOnlyIndex(tools []Tool) map[string]bool {
+// buildToolFlagIndex gives exact names priority and only adds unambiguous bare aliases.
+// Duplicate exact names carry the flag only when every declaration says so.
+func buildToolFlagIndex(tools []Tool, flag func(Tool) bool) map[string]bool {
 	exact := make(map[string]bool, len(tools))
 	for _, tool := range tools {
 		if prior, ok := exact[tool.Name]; ok {
-			exact[tool.Name] = prior && tool.ReadOnly
+			exact[tool.Name] = prior && flag(tool)
 		} else {
-			exact[tool.Name] = tool.ReadOnly
+			exact[tool.Name] = flag(tool)
 		}
 	}
 	aliases := make(map[string][]string, len(exact))
@@ -1136,6 +1142,16 @@ func buildReadOnlyIndex(tools []Tool) map[string]bool {
 		}
 	}
 	return exact
+}
+
+// buildReadOnlyIndex indexes the read-only declarations of tools.
+func buildReadOnlyIndex(tools []Tool) map[string]bool {
+	return buildToolFlagIndex(tools, func(t Tool) bool { return t.ReadOnly })
+}
+
+// buildRepeatableIndex indexes the repeatable-mutation declarations of tools.
+func buildRepeatableIndex(tools []Tool) map[string]bool {
+	return buildToolFlagIndex(tools, func(t Tool) bool { return t.Repeatable })
 }
 
 // turnReadOnlyLookup defaults unknown and ambiguous identities to mutating.
@@ -1361,10 +1377,11 @@ var ErrMutationAlreadyRun = errors.New("mutation already succeeded this turn")
 // priorSuccessfulMutation reports whether an identical mutating call already
 // succeeded earlier in this turn: same tool name, deep-equal arguments, and a
 // recorded successful attempt. Read-only tools are exempt — repeating a read
-// is legitimate — so the guard mirrors recordMutationReceipt's non-read-only
-// precondition. Map comparison is order independent, matching
-// priorUnsuccessfulCall. Successful calls from earlier turns are not part of
-// turn.ToolCalls, so a later turn's explicit retry is never blocked.
+// is legitimate — and the caller additionally exempts tools declared
+// Repeatable, whose identical repeats are the intended semantics. Map
+// comparison is order independent, matching priorUnsuccessfulCall. Successful
+// calls from earlier turns are not part of turn.ToolCalls, so a later turn's
+// explicit retry is never blocked.
 func priorSuccessfulMutation(results []ToolResult, readOnly map[string]bool, name string, args map[string]any) bool {
 	if readOnly[name] {
 		return false

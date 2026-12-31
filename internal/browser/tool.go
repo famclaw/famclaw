@@ -142,6 +142,7 @@ func Tools(allowedRoles []string) []agentcore.Tool {
 	}
 	for i := range tools {
 		tools[i].ReadOnly = observationOnly[tools[i].Name]
+		tools[i].Repeatable = naturallyRepeatable[tools[i].Name]
 	}
 	return tools
 }
@@ -158,6 +159,17 @@ var observationOnly = map[string]bool{
 	"builtin__browser_wait_for":   true,
 	"builtin__browser_extract":    true,
 	"builtin__browser_screenshot": true,
+}
+
+// naturallyRepeatable names the mutating browser tools for which an identical
+// repeat within one turn is a legitimate intent (issue #578 review): holding
+// ArrowDown to scroll, Tab to walk fields, Enter to confirm. The tool loop's
+// same-turn mutation idempotency guard exempts them. Click, fill, select, and
+// navigate stay guarded — a repeated identical click or submit can
+// double-perform the action — and press_key remains a mutation: receipts,
+// failure disclosure, and policy gating still apply.
+var naturallyRepeatable = map[string]bool{
+	"builtin__browser_press_key": true,
 }
 
 // normRequired ensures the "required" JSON-schema field is always an array,

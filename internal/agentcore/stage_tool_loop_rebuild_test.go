@@ -369,11 +369,11 @@ func TestToolLoop_LoopDetector_InjectsNudgeAt5(t *testing.T) {
 
 	turn := &Turn{
 		User: &config.UserConfig{Name: "tester"},
-		// ReadOnly keeps the issue #578 same-turn mutation idempotency
+		// Repeatable keeps the issue #578 same-turn mutation idempotency
 		// guard out of this test: it pins the repetition nudge, and every
 		// click re-emits the same arguments, which the guard would
 		// otherwise short-circuit after the first success.
-		Tools: []Tool{{Name: "builtin__browser_click", ReadOnly: true}},
+		Tools: []Tool{{Name: "builtin__browser_click", Repeatable: true}},
 	}
 	turn.SetMeta("pending_tool_calls", []llm.ToolCall{{
 		ID:       "click_0",
