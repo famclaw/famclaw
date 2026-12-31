@@ -163,13 +163,15 @@ var observationOnly = map[string]bool{
 
 // naturallyRepeatable names the mutating browser tools for which an identical
 // repeat within one turn is a legitimate intent (issue #578 review): holding
-// ArrowDown to scroll, Tab to walk fields, Enter to confirm. The tool loop's
-// same-turn mutation idempotency guard exempts them. Click, fill, select, and
-// navigate stay guarded — a repeated identical click or submit can
-// double-perform the action — and press_key remains a mutation: receipts,
-// failure disclosure, and policy gating still apply.
+// ArrowDown to scroll, Tab to walk fields, Enter to confirm, or navigating
+// back to a URL already visited this turn (A→B→A). The tool loop's same-turn
+// mutation idempotency guard exempts them. Click, fill, and select stay
+// guarded — a repeated identical click or submit can double-perform the
+// action. These remain mutations: receipts, failure disclosure, and policy
+// gating still apply, and the loop detector still nudges runaway repeats.
 var naturallyRepeatable = map[string]bool{
 	"builtin__browser_press_key": true,
+	"builtin__browser_navigate":  true,
 }
 
 // normRequired ensures the "required" JSON-schema field is always an array,
