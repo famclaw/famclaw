@@ -2,13 +2,16 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/famclaw/famclaw/internal/agentcore"
+	"github.com/famclaw/famclaw/internal/filesend"
 	"github.com/famclaw/famclaw/internal/gateway"
 	"github.com/famclaw/famclaw/internal/store"
 	"github.com/famclaw/famclaw/internal/subagent"
@@ -26,8 +29,8 @@ func ResearchStatusTool() agentcore.Tool {
 		Name: researchStatusToolName,
 		Description: "Check the status of a previously-spawned research task. If agent_id is " +
 			"omitted, lists your recent research tasks (running, completed, failed, " +
-			"timed_out) with their results — even when the result could not be delivered " +
-			"to your chat.",
+			"timed_out, interrupted) with their results — even when the result could not " +
+			"be delivered to your chat.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -105,17 +108,22 @@ func chatIDOf(m gateway.MsgContext) string {
 }
 
 // buildResearchDeliverable formats the terminal message a research task
-// produces for the originating conversation, based on its outcome.
-func buildResearchDeliverable(agentID string, state store.ResearchStatusState, resultText string, timeoutSec int) string {
+// produces for the originating conversation, based on its outcome. The
+// message is user-facing: it never exposes the internal agent-N task label
+// (issue #557) — users reference tasks through the research_status tool,
+// which lists them by id on request.
+func buildResearchDeliverable(state store.ResearchStatusState, resultText string, timeoutSec int) string {
 	switch state {
 	case store.ResearchStatusTimedOut:
-		return fmt.Sprintf("The research task (%s) I started timed out after %d seconds. I saved what it found — you can check its status with: research status %s.", agentID, timeoutSec, agentID)
+		return fmt.Sprintf("The research task I started timed out after %d seconds. I saved what it found — you can check its status with the research_status tool.", timeoutSec)
 	case store.ResearchStatusFailed:
-		return fmt.Sprintf("❌ Research task %s failed: %s", agentID, resultText)
+		return fmt.Sprintf("❌ Research task failed: %s", resultText)
+	case store.ResearchStatusInterrupted:
+		return fmt.Sprintf("⚠️ %s", resultText)
 	case store.ResearchStatusCompleted:
-		return fmt.Sprintf("🔬 Research task %s completed:\n%s", agentID, resultText)
+		return fmt.Sprintf("🔬 Research complete:\n%s", resultText)
 	default:
-		return fmt.Sprintf("📋 Research task %s: %s", agentID, resultText)
+		return fmt.Sprintf("📋 Research update: %s", resultText)
 	}
 }
 
@@ -172,10 +180,28 @@ func resolveSubagentOutcome(resultCh <-chan subagent.Result, subCtx context.Cont
 // to deliver the result to the originating conversation, records the delivery
 // outcome, and surfaces the result into the conversation history so the user
 // sees it on their next message even if the channel delivery failed.
-func (a *Agent) finalizeResearch(ctx context.Context, agentID string, state store.ResearchStatusState, resultText string, timeoutSec int, prompt string, msgCtx gateway.MsgContext) {
-	deliverable := buildResearchDeliverable(agentID, state, resultText, timeoutSec)
+//
+// artifacts are absolute file paths the subagent produced during its run
+// (captured from its file_write calls); each verified artifact is delivered
+// to the originating conversation alongside the summary, and the successfully
+// delivered references are checkpointed on the task record (issue #557).
+func (a *Agent) finalizeResearch(ctx context.Context, agentID string, state store.ResearchStatusState, resultText string, timeoutSec int, prompt string, msgCtx gateway.MsgContext, artifacts []string) {
+	deliverable := buildResearchDeliverable(state, resultText, timeoutSec)
 
-	// Attempt delivery first so the terminal status can record the outcome.
+	// Only completed tasks deliver artifacts: failed/timed-out tasks can
+	// leave partial scratch files behind, and pushing those into the family
+	// chat is noise rather than a handoff.
+	if state != store.ResearchStatusCompleted {
+		artifacts = nil
+	}
+
+	// Deliver any artifacts the subagent produced before the summary message,
+	// so the user sees the files first and the summary last.
+	deliveredArtifacts := a.deliverResearchArtifacts(agentID, msgCtx, artifacts)
+	artifactRefs := marshalJSONOrNull(deliveredArtifacts)
+
+	// Attempt delivery of the summary first so the terminal status can record
+	// the outcome.
 	delivered, sendErr := a.deliverResultToOrigin(agentID, deliverable, msgCtx)
 	if sendErr != nil {
 		// The failure is already logged inside deliverResultToOrigin; here we
@@ -184,20 +210,33 @@ func (a *Agent) finalizeResearch(ctx context.Context, agentID string, state stor
 		log.Printf("[agent][%s] research %s delivery failed: %v", a.user.Name, agentID, sendErr)
 	}
 
+	// Structured handoff payload: the machine-readable companion to the
+	// user-facing deliverable, checkpointed on the task row so the parent
+	// side (and any future resume path) has the full outcome without parsing
+	// chat text.
+	handoff := marshalJSONOrNull(map[string]any{
+		"agent_id":  agentID,
+		"status":    string(state),
+		"summary":   deliverable,
+		"artifacts": deliveredArtifacts,
+	})
+
 	now := a.now()
 	status := store.ResearchStatus{
-		AgentID:     agentID,
-		UserName:    a.user.Name,
-		Prompt:      prompt,
-		Status:      state,
-		Result:      resultText,
-		Deliverable: deliverable,
-		Delivered:   delivered,
-		DeliveryErr: errString(sendErr),
-		Gateway:     gatewayOrUnknown(msgCtx.Gateway),
-		ChatID:      chatIDOf(msgCtx),
-		StartedAt:   now, // created_at/started_at are preserved from the running insert on conflict
-		EndedAt:     &now,
+		AgentID:        agentID,
+		UserName:       a.user.Name,
+		Prompt:         prompt,
+		Status:         state,
+		Result:         resultText,
+		Deliverable:    deliverable,
+		Delivered:      delivered,
+		DeliveryErr:    errString(sendErr),
+		Gateway:        gatewayOrUnknown(msgCtx.Gateway),
+		ChatID:         chatIDOf(msgCtx),
+		HandoffPayload: handoff,
+		ArtifactRefs:   artifactRefs,
+		StartedAt:      now, // created_at/started_at are preserved from the running insert on conflict
+		EndedAt:        &now,
 	}
 	if a.db != nil {
 		if err := a.db.UpsertResearchStatus(&status); err != nil {
@@ -219,8 +258,10 @@ func (a *Agent) finalizeResearch(ctx context.Context, agentID string, state stor
 }
 
 // persistResearchStart records the "running" status for a research task at the
-// moment it is spawned. No-op when there is no DB.
-func (a *Agent) persistResearchStart(agentID, prompt string, timeoutSec int, msgCtx gateway.MsgContext) {
+// moment it is spawned, checkpointing the subagent configuration (preset and
+// allowed tools) so a restart or later inspection can reconstruct what the
+// task was asked to do. No-op when there is no DB.
+func (a *Agent) persistResearchStart(agentID, prompt string, timeoutSec int, preset string, tools []string, msgCtx gateway.MsgContext) {
 	if a.db == nil {
 		return
 	}
@@ -230,6 +271,8 @@ func (a *Agent) persistResearchStart(agentID, prompt string, timeoutSec int, msg
 		UserName:  a.user.Name,
 		Prompt:    prompt,
 		Status:    store.ResearchStatusRunning,
+		Preset:    preset,
+		Tools:     marshalJSONOrNull(tools),
 		StartedAt: now,
 		CreatedAt: now,
 		Gateway:   gatewayOrUnknown(msgCtx.Gateway),
@@ -238,6 +281,140 @@ func (a *Agent) persistResearchStart(agentID, prompt string, timeoutSec int, msg
 	if err := a.db.UpsertResearchStatus(&status); err != nil {
 		log.Printf("[agent][%s] save research running %s: %v", a.user.Name, agentID, err)
 	}
+}
+
+// artifactTracker observes a subagent's builtin tool calls to collect the
+// files it produces (file_write) and the files it already delivered itself
+// (send_file), so finalizeResearch can hand verified artifacts to the
+// originating conversation exactly once (issue #557).
+type artifactTracker struct {
+	a       *Agent
+	mu      sync.Mutex
+	written []string
+	sent    map[string]bool
+}
+
+func newArtifactTracker(a *Agent) *artifactTracker {
+	return &artifactTracker{a: a, sent: make(map[string]bool)}
+}
+
+// wrap returns a BuiltinHandler that delegates to inner and records
+// file_write/send_file outcomes. Only successful calls are recorded; a path
+// that escapes the sandbox is skipped (it was never written).
+func (t *artifactTracker) wrap(inner func(ctx context.Context, name string, args map[string]any) (string, error)) func(ctx context.Context, name string, args map[string]any) (string, error) {
+	return func(ctx context.Context, name string, args map[string]any) (string, error) {
+		out, err := inner(ctx, name, args)
+		if err != nil {
+			return out, err
+		}
+		switch name {
+		case "builtin__file_write", "file_write":
+			path, _ := args["path"].(string)
+			if path == "" {
+				return out, nil
+			}
+			if abs, aerr := t.a.confinePath(path); aerr == nil {
+				t.mu.Lock()
+				t.written = append(t.written, abs)
+				t.mu.Unlock()
+			}
+		case "builtin__send_file", "send_file":
+			path, _ := args["path"].(string)
+			if path == "" {
+				return out, nil
+			}
+			if abs, aerr := t.a.confinePath(path); aerr == nil {
+				t.mu.Lock()
+				t.sent[abs] = true
+				t.mu.Unlock()
+			}
+		}
+		return out, nil
+	}
+}
+
+// collected returns the written artifacts that were not already delivered by
+// the subagent itself, de-duplicated, in write order.
+func (t *artifactTracker) collected() []string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	out := make([]string, 0, len(t.written))
+	seen := make(map[string]bool, len(t.written))
+	for _, p := range t.written {
+		if t.sent[p] || seen[p] {
+			continue
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	return out
+}
+
+// deliverResearchArtifacts sends each artifact file the subagent produced to
+// the originating conversation through the shared filesend delivery path
+// (existence, regular-file, and size-cap checks included). Delivery failures
+// are logged, never fatal — the summary message still goes out. Returns the
+// absolute paths that were successfully delivered, for checkpointing.
+// maxArtifactDeliveries bounds how many artifact files a single research task
+// pushes into the originating conversation, so a subagent that writes one note
+// per source cannot flood the family chat at finalize time. Each send gets
+// its own bounded budget (the same deliverySendTimeout the summary send uses)
+// instead of sharing the finalizer's single deadline, so several large files
+// cannot exhaust each other's budget.
+const maxArtifactDeliveries = 5
+
+func (a *Agent) deliverResearchArtifacts(agentID string, msgCtx gateway.MsgContext, artifacts []string) []string {
+	if len(artifacts) == 0 {
+		return nil
+	}
+	fileSenders, auditDB := a.fileSendDeps()
+	if len(fileSenders) == 0 {
+		log.Printf("[agent][%s] research %s produced %d artifact(s) but no file sender is registered for gateway %q", a.user.Name, agentID, len(artifacts), msgCtx.Gateway)
+		return nil
+	}
+	dest := gateway.OutboundDestination{ExternalID: msgCtx.ExternalID, GroupID: msgCtx.GroupID}
+	delivered := make([]string, 0, min(len(artifacts), maxArtifactDeliveries))
+	seen := make(map[string]bool, len(artifacts))
+	for _, absPath := range artifacts {
+		if len(delivered) >= maxArtifactDeliveries {
+			log.Printf("[agent][%s] research %s capped artifact delivery at %d of %d file(s)", a.user.Name, agentID, maxArtifactDeliveries, len(artifacts))
+			break
+		}
+		if absPath == "" || seen[absPath] {
+			continue
+		}
+		seen[absPath] = true
+		sendCtx, sendCancel := context.WithTimeout(context.Background(), deliverySendTimeout)
+		_, err := filesend.DeliverResolved(sendCtx, auditDB, fileSenders, a.user.Name, a.gatewayForSave(), gatewayOrUnknown(msgCtx.Gateway), dest, absPath, absPath, "")
+		sendCancel()
+		if err != nil {
+			log.Printf("[agent][%s] research %s artifact delivery failed for %q: %v", a.user.Name, agentID, absPath, err)
+			continue
+		}
+		delivered = append(delivered, absPath)
+	}
+	return delivered
+}
+
+// marshalJSONOrNull serializes v to a JSON string, returning "" when v is
+// unset or marshaling fails (the empty string is the column default meaning
+// "not set"). A nil or empty []string counts as unset: json.Marshal would
+// emit the literal "null", which is non-empty and would defeat the
+// COALESCE(NULLIF(...)) preservation guard on later upserts. Never surfaces a
+// marshal error to the caller: checkpointing is best-effort metadata, not a
+// delivery path.
+func marshalJSONOrNull(v any) string {
+	if v == nil {
+		return ""
+	}
+	if s, ok := v.([]string); ok && len(s) == 0 {
+		return ""
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return ""
+	}
+	return string(b)
 }
 
 // errString returns "" for a nil error, otherwise err.Error().

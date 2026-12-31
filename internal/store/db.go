@@ -207,19 +207,24 @@ func (d *DB) migrate() error {
 	);
 
 	CREATE TABLE IF NOT EXISTS research_tasks (
-		user_name    TEXT NOT NULL,
-		agent_id     TEXT NOT NULL,
-		prompt       TEXT NOT NULL,
-		status       TEXT NOT NULL,                  -- running|completed|failed|timed_out
-		result       TEXT,                           -- subagent output (completed) or error text (failed/timed_out)
-		deliverable  TEXT,                           -- formatted message intended for the originating conversation
-		delivered    INTEGER NOT NULL DEFAULT 0,     -- whether the result reached the originating channel
-		delivery_err TEXT,                           -- delivery failure reason when not delivered
-		gateway      TEXT,                           -- originating gateway name
-		chat_id      TEXT,                           -- originating chat id
-		created_at   INTEGER NOT NULL,               -- unix seconds
-		started_at   INTEGER NOT NULL,               -- unix seconds
-		ended_at     INTEGER                         -- unix seconds; null while running
+		user_name       TEXT NOT NULL,
+		agent_id        TEXT NOT NULL,
+		prompt          TEXT NOT NULL,
+		status          TEXT NOT NULL,                  -- running|completed|failed|timed_out|interrupted
+		result          TEXT,                           -- subagent output (completed) or error text (failed/timed_out/interrupted)
+		deliverable     TEXT,                           -- formatted message intended for the originating conversation
+		delivered       INTEGER NOT NULL DEFAULT 0,     -- whether the result reached the originating channel
+		delivery_err    TEXT,                           -- delivery failure reason when not delivered
+		gateway         TEXT,                           -- originating gateway name
+		chat_id         TEXT,                           -- originating chat id
+		attempts        INTEGER NOT NULL DEFAULT 0,     -- how many times this (user, agent_id) task has been started
+		preset          TEXT NOT NULL DEFAULT '',       -- subagent preset name, if any
+		tools           TEXT NOT NULL DEFAULT '',       -- JSON array of allowed tool names
+		handoff_payload TEXT NOT NULL DEFAULT '',       -- JSON structured handoff for the parent agent
+		artifact_refs   TEXT NOT NULL DEFAULT '',       -- JSON array of delivered artifact file paths
+		created_at      INTEGER NOT NULL,               -- unix seconds
+		started_at      INTEGER NOT NULL,               -- unix seconds
+		ended_at        INTEGER                         -- unix seconds; null while running
 	);
 	CREATE UNIQUE INDEX IF NOT EXISTS idx_research_tasks_pk ON research_tasks(user_name, agent_id);
 	CREATE INDEX IF NOT EXISTS idx_research_tasks_status ON research_tasks(status);
@@ -631,6 +636,28 @@ func (d *DB) migrate() error {
 	if _, err := d.sql.ExecContext(context.Background(), `ALTER TABLE conversations ADD COLUMN summary_next_attempt INTEGER NOT NULL DEFAULT 0`); err != nil {
 		if !strings.Contains(err.Error(), "duplicate column name") {
 			return fmt.Errorf("migrate add conversations summary_next_attempt: %w", err)
+		}
+	}
+
+	// Guard for existing deployments that predate the durable research-task
+	// checkpoint columns (issue #557). attempts counts how many times the
+	// (user_name, agent_id) task has been started (the in-memory scheduler
+	// counter resets on restart, so IDs can be reused); preset/tools record
+	// the subagent configuration; handoff_payload carries the structured
+	// parent handoff JSON; artifact_refs lists the artifact files delivered
+	// to the originating conversation. SQLite does not support ADD COLUMN
+	// IF NOT EXISTS, so each ALTER ignores the "duplicate column" error.
+	for _, stmt := range []string{
+		`ALTER TABLE research_tasks ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE research_tasks ADD COLUMN preset TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE research_tasks ADD COLUMN tools TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE research_tasks ADD COLUMN handoff_payload TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE research_tasks ADD COLUMN artifact_refs TEXT NOT NULL DEFAULT ''`,
+	} {
+		if _, err := d.sql.ExecContext(context.Background(), stmt); err != nil {
+			if !strings.Contains(err.Error(), "duplicate column name") {
+				return fmt.Errorf("migrate research_tasks checkpoint columns: %w", err)
+			}
 		}
 	}
 
@@ -2682,27 +2709,33 @@ func (d *DB) GetUndeliveredReminders(ctx context.Context, limit int) ([]Undelive
 type ResearchStatusState string
 
 const (
-	ResearchStatusRunning   ResearchStatusState = "running"
-	ResearchStatusCompleted ResearchStatusState = "completed"
-	ResearchStatusFailed    ResearchStatusState = "failed"
-	ResearchStatusTimedOut  ResearchStatusState = "timed_out"
+	ResearchStatusRunning     ResearchStatusState = "running"
+	ResearchStatusCompleted   ResearchStatusState = "completed"
+	ResearchStatusFailed      ResearchStatusState = "failed"
+	ResearchStatusTimedOut    ResearchStatusState = "timed_out"
+	ResearchStatusInterrupted ResearchStatusState = "interrupted"
 )
 
 // ResearchStatus is a persistent record of a spawned research task.
 type ResearchStatus struct {
-	AgentID     string
-	UserName    string
-	Prompt      string
-	Status      ResearchStatusState
-	Result      string // subagent output (completed) or error text (failed/timed_out)
-	Deliverable string // formatted message for the originating conversation
-	Delivered   bool
-	DeliveryErr string
-	Gateway     string
-	ChatID      string
-	CreatedAt   time.Time
-	StartedAt   time.Time
-	EndedAt     *time.Time
+	AgentID        string
+	UserName       string
+	Prompt         string
+	Status         ResearchStatusState
+	Result         string // subagent output (completed) or error text (failed/timed_out/interrupted)
+	Deliverable    string // formatted message for the originating conversation
+	Delivered      bool
+	DeliveryErr    string
+	Gateway        string
+	ChatID         string
+	Attempts       int    // how many times this (user, agent_id) task has been started
+	Preset         string // subagent preset name, if any
+	Tools          string // JSON array of allowed tool names
+	HandoffPayload string // JSON structured handoff for the parent agent
+	ArtifactRefs   string // JSON array of delivered artifact file paths
+	CreatedAt      time.Time
+	StartedAt      time.Time
+	EndedAt        *time.Time
 }
 
 // UpsertResearchStatus inserts or updates a research task row. The
@@ -2722,24 +2755,91 @@ func (d *DB) UpsertResearchStatus(r *ResearchStatus) error {
 	_, err := d.sql.ExecContext(context.Background(), `
 		INSERT INTO research_tasks
 			(user_name, agent_id, prompt, status, result, deliverable,
-			 delivered, delivery_err, gateway, chat_id, created_at, started_at, ended_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			 delivered, delivery_err, gateway, chat_id,
+			 attempts, preset, tools, handoff_payload, artifact_refs,
+			 created_at, started_at, ended_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(user_name, agent_id) DO UPDATE SET
-			prompt       = excluded.prompt,
-			status       = excluded.status,
-			result       = excluded.result,
-			deliverable  = excluded.deliverable,
-			delivered    = excluded.delivered,
-			delivery_err = excluded.delivery_err,
-			ended_at     = excluded.ended_at`,
+			prompt          = excluded.prompt,
+			status          = excluded.status,
+			result          = excluded.result,
+			deliverable     = excluded.deliverable,
+			delivered       = excluded.delivered,
+			delivery_err    = excluded.delivery_err,
+			ended_at        = excluded.ended_at,
+			-- Checkpoint columns are only preserved on the running→terminal
+			-- transition (the finalize upsert carries no preset/tools/handoff/
+			-- artifacts and must not wipe what persistResearchStart recorded).
+			-- A row transitioning back to "running" (id reuse after restart)
+			-- is a brand-new generation: inherit the previous task's checkpoint
+			-- data would report stale artifacts/completed handoff against the
+			-- new task, so those columns are cleared instead.
+			preset          = CASE WHEN excluded.status = 'running' THEN excluded.preset
+			                      ELSE COALESCE(NULLIF(excluded.preset, ''), research_tasks.preset) END,
+			tools           = CASE WHEN excluded.status = 'running' THEN excluded.tools
+			                      ELSE COALESCE(NULLIF(excluded.tools, ''), research_tasks.tools) END,
+			handoff_payload = CASE WHEN excluded.status = 'running' THEN excluded.handoff_payload
+			                      ELSE COALESCE(NULLIF(excluded.handoff_payload, ''), research_tasks.handoff_payload) END,
+			artifact_refs   = CASE WHEN excluded.status = 'running' THEN excluded.artifact_refs
+			                      ELSE COALESCE(NULLIF(excluded.artifact_refs, ''), research_tasks.artifact_refs) END,
+			-- A row transitioning back to "running" (id reuse after restart)
+			-- must refresh its timestamps, or the startup reconciliation
+			-- processStart guard would see the previous generation's
+			-- started_at and misreport the live task as interrupted, and
+			-- created_at ordering would rank the fresh task oldest.
+			created_at      = CASE WHEN excluded.status = 'running'
+			                      THEN excluded.created_at ELSE research_tasks.created_at END,
+			started_at      = CASE WHEN excluded.status = 'running'
+			                      THEN excluded.started_at ELSE research_tasks.started_at END,
+			attempts        = CASE WHEN excluded.status = 'running' AND research_tasks.status <> 'running'
+			                      THEN research_tasks.attempts + 1
+			                      ELSE research_tasks.attempts END`,
 		r.UserName, r.AgentID, r.Prompt, string(r.Status), r.Result, r.Deliverable,
 		delivered, r.DeliveryErr, r.Gateway, r.ChatID,
+		r.Preset, r.Tools, r.HandoffPayload, r.ArtifactRefs,
 		r.CreatedAt.Unix(), r.StartedAt.Unix(), ended)
 	if err != nil {
 		return fmt.Errorf("upsert research status: %w", err)
 	}
 	return nil
 }
+
+// RecordResearchDelivery writes back only the delivery outcome columns of an
+// interrupted research task. It is deliberately narrower than
+// UpsertResearchStatus: the startup reconciliation notification runs in a
+// background goroutine whose sends can block for 30s each, and a new spawn
+// may reuse the same (user_name, agent_id) while it works. A full-row
+// write-back would clobber that fresh "running" row back to "interrupted";
+// the status guard here makes the write a no-op unless the row is still the
+// interrupted one it was read as.
+func (d *DB) RecordResearchDelivery(ctx context.Context, userName, agentID string, delivered bool, deliveryErr string) error {
+	flag := 0
+	if delivered {
+		flag = 1
+	}
+	_, err := d.sql.ExecContext(ctx, `
+		UPDATE research_tasks
+		SET delivered = ?, delivery_err = ?
+		WHERE user_name = ? AND agent_id = ? AND status = 'interrupted'`,
+		flag, deliveryErr, userName, agentID)
+	if err != nil {
+		return fmt.Errorf("record research delivery: %w", err)
+	}
+	return nil
+}
+
+// researchStatusSelect is the shared column list for reading research_tasks
+// rows, so GetResearchStatus and ListResearchStatusByUser can never drift
+// apart when checkpoint columns are added.
+const researchStatusSelect = `
+	SELECT user_name, agent_id, prompt, status,
+	       COALESCE(result,''), COALESCE(deliverable,''),
+	       delivered, COALESCE(delivery_err,''),
+	       COALESCE(gateway,''), COALESCE(chat_id,''),
+	       attempts, COALESCE(preset,''), COALESCE(tools,''),
+	       COALESCE(handoff_payload,''), COALESCE(artifact_refs,''),
+	       created_at, started_at, ended_at
+	FROM research_tasks`
 
 // GetResearchStatus returns the status record for a specific task owned by
 // the given user, or nil if none exists.
@@ -2748,18 +2848,14 @@ func (d *DB) GetResearchStatus(ctx context.Context, userName, agentID string) (*
 	var delivered int
 	var ended sql.NullInt64
 	var createdAt, startedAt int64
-	err := d.sql.QueryRowContext(ctx, `
-		SELECT user_name, agent_id, prompt, status,
-		       COALESCE(result,''), COALESCE(deliverable,''),
-		       delivered, COALESCE(delivery_err,''),
-		       COALESCE(gateway,''), COALESCE(chat_id,''),
-		       created_at, started_at, ended_at
-		FROM research_tasks
+	err := d.sql.QueryRowContext(ctx, researchStatusSelect+`
 		WHERE user_name = ? AND agent_id = ?`,
 		userName, agentID).Scan(
 		&r.UserName, &r.AgentID, &r.Prompt, &r.Status,
 		&r.Result, &r.Deliverable, &delivered, &r.DeliveryErr,
-		&r.Gateway, &r.ChatID, &createdAt, &startedAt, &ended)
+		&r.Gateway, &r.ChatID,
+		&r.Attempts, &r.Preset, &r.Tools, &r.HandoffPayload, &r.ArtifactRefs,
+		&createdAt, &startedAt, &ended)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -2782,13 +2878,7 @@ func (d *DB) ListResearchStatusByUser(ctx context.Context, userName string, limi
 	if limit <= 0 {
 		limit = 20
 	}
-	rows, err := d.sql.QueryContext(ctx, `
-		SELECT user_name, agent_id, prompt, status,
-		       COALESCE(result,''), COALESCE(deliverable,''),
-		       delivered, COALESCE(delivery_err,''),
-		       COALESCE(gateway,''), COALESCE(chat_id,''),
-		       created_at, started_at, ended_at
-		FROM research_tasks
+	rows, err := d.sql.QueryContext(ctx, researchStatusSelect+`
 		WHERE user_name = ?
 		ORDER BY created_at DESC, agent_id DESC
 		LIMIT ?`, userName, limit)
@@ -2805,7 +2895,9 @@ func (d *DB) ListResearchStatusByUser(ctx context.Context, userName string, limi
 		if err := rows.Scan(
 			&r.UserName, &r.AgentID, &r.Prompt, &r.Status,
 			&r.Result, &r.Deliverable, &delivered, &r.DeliveryErr,
-			&r.Gateway, &r.ChatID, &createdAt, &startedAt, &ended); err != nil {
+			&r.Gateway, &r.ChatID,
+			&r.Attempts, &r.Preset, &r.Tools, &r.HandoffPayload, &r.ArtifactRefs,
+			&createdAt, &startedAt, &ended); err != nil {
 			return nil, fmt.Errorf("scan research status: %w", err)
 		}
 		r.Delivered = delivered == 1
@@ -2818,4 +2910,79 @@ func (d *DB) ListResearchStatusByUser(ctx context.Context, userName string, limi
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// interruptedResearchResult is the honest terminal text recorded for tasks
+// that were still "running" when the process died: the subagent goroutine is
+// gone, so the task can never complete — it is marked interrupted rather
+// than silently vanishing or being mislabelled as a timeout.
+const interruptedResearchResult = "the server restarted while this research task was still running; its result was not saved"
+
+// ReconcileInterruptedResearch marks every research task still recorded as
+// "running" with started_at at or before processStart as "interrupted" at
+// startup. The comparison is inclusive on purpose: started_at has second
+// granularity, so a strict "<" would never flip an orphan whose start second
+// equals the process start second (crash-loop restarts), stranding it as
+// "running" forever. Callers must therefore run this before the gateways
+// begin processing inbound messages, so no current-generation "running" row
+// can exist yet. The in-memory scheduler does not survive restarts, so a
+// running row older than process start can only belong to the previous
+// generation. The interrupted rows are returned so the caller can
+// best-effort notify the originating conversation. Per-row failures are
+// joined into the returned error but never strand rows already flipped: they
+// are returned alongside it so the caller still notifies them.
+func (d *DB) ReconcileInterruptedResearch(ctx context.Context, now, processStart time.Time) ([]*ResearchStatus, error) {
+	rows, err := d.sql.QueryContext(ctx, `
+		SELECT user_name, agent_id FROM research_tasks
+		WHERE status = 'running' AND started_at <= ?`, processStart.Unix())
+	if err != nil {
+		return nil, fmt.Errorf("list running research tasks: %w", err)
+	}
+	type pk struct{ userName, agentID string }
+	var pks []pk
+	for rows.Next() {
+		var p pk
+		if err := rows.Scan(&p.userName, &p.agentID); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("scan running research task: %w", err)
+		}
+		pks = append(pks, p)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("list running research tasks: %w", err)
+	}
+	rows.Close()
+
+	out := make([]*ResearchStatus, 0, len(pks))
+	var joinErr error
+	for _, p := range pks {
+		_, err := d.sql.ExecContext(ctx, `
+			UPDATE research_tasks
+			SET status = 'interrupted',
+			    result = ?,
+			    deliverable = ?,
+			    ended_at = ?
+			WHERE user_name = ? AND agent_id = ? AND status = 'running'`,
+			// The deliverable carries the same user-facing formatting the
+			// agent path renders for interrupted tasks, so the startup
+			// reconciliation notice matches every other research notification.
+			interruptedResearchResult, "⚠️ "+interruptedResearchResult, now.Unix(), p.userName, p.agentID)
+		if err != nil {
+			// Keep going: rows already flipped must still be returned so the
+			// caller notifies them. Aborting here would strand the flipped
+			// rows un-notified forever (they are no longer "running").
+			joinErr = errors.Join(joinErr, fmt.Errorf("interrupt research task %s/%s: %w", p.userName, p.agentID, err))
+			continue
+		}
+		r, err := d.GetResearchStatus(ctx, p.userName, p.agentID)
+		if err != nil {
+			joinErr = errors.Join(joinErr, fmt.Errorf("read back interrupted task %s/%s: %w", p.userName, p.agentID, err))
+			continue
+		}
+		if r != nil {
+			out = append(out, r)
+		}
+	}
+	return out, joinErr
 }

@@ -270,6 +270,8 @@ Concurrency is bounded by the scheduler (`subagent.NewScheduler(2)` in `cmd/famc
 
 Research subagents run asynchronously: the parent acknowledges the task immediately ("Started your research (task N). I'll post the result here when it's done.") and, when the subagent finishes, posts its result back into the originating conversation on the gateway it came from (Telegram, Discord, web). Delivery is bounded by a 30-second timeout per send.
 
+Every research task is checkpointed in SQLite (`research_tasks`): the running status (with preset/tools and an attempts counter), the terminal result, a structured handoff payload, delivered artifact references, and the delivery outcome. Files the subagent produced via `file_write` are delivered to the originating conversation alongside the summary; if a task was still running when the process died, startup reconciliation marks it `interrupted` with an honest result and best-effort notifies the conversation instead of letting it vanish.
+
 ---
 
 ## Web fetch (`web_fetch`)

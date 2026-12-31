@@ -522,6 +522,11 @@ func (g *guardedValue) Set(v string) {
 
 func main() {
 	log.SetFlags(log.Ldate | log.Ltime | log.Lshortfile)
+	// Process start anchor: research-task reconciliation only flips rows
+	// started before this instant, so tasks spawned by this very process
+	// (gateways are live before reconcile runs) are never misreported as
+	// interrupted.
+	processStart := time.Now()
 
 	// Sandbox launcher mode - detects if we're running as a sandboxed MCP server
 	if len(os.Args) >= 3 && os.Args[1] == "-sandbox-launcher" && os.Args[2] == "--sandbox-root" {
@@ -1121,19 +1126,64 @@ func main() {
 	}
 	stopGateways := func() {}
 	var reminderScheduler *reminder.Scheduler
-	if len(gateways) > 0 {
-		// Wire every enabled gateway that can send outbound messages into the
-		// agent's sender registry, keyed by gateway name (e.g. "telegram").
-		for _, g := range gateways {
-			if s, ok := g.(gateway.Sender); ok {
-				senderRegistry[g.Name()] = s
-			}
-			if fs, ok := g.(gateway.FileSender); ok {
-				fileSenderRegistry[g.Name()] = fs
-			}
+	// Wire every enabled gateway that can send outbound messages into the
+	// agent's sender registry, keyed by gateway name (e.g. "telegram").
+	for _, g := range gateways {
+		if s, ok := g.(gateway.Sender); ok {
+			senderRegistry[g.Name()] = s
 		}
+		if fs, ok := g.(gateway.FileSender); ok {
+			fileSenderRegistry[g.Name()] = fs
+		}
+	}
+
+	// Reconcile research tasks that were still "running" when the previous
+	// process died (issue #557). The in-memory subagent scheduler does not
+	// survive restarts, so a running row at or before processStart is
+	// orphaned: mark it interrupted with an honest result and best-effort
+	// notify the originating conversation, instead of letting the task vanish
+	// silently. This runs BEFORE gateway.StartAll so no current-generation
+	// "running" row can exist yet, which keeps the inclusive started_at
+	// comparison (second granularity) safe even for same-second restarts.
+	// Notification runs in a background goroutine rooted at gwCtx so a
+	// degraded gateway cannot stall startup (web server, reminder scheduler)
+	// for 30s per orphaned task.
+	interrupted, reconcileErr := db.ReconcileInterruptedResearch(gwCtx, time.Now(), processStart)
+	if reconcileErr != nil {
+		log.Printf("Research reconcile: %v", reconcileErr)
+	}
+
+	if len(gateways) > 0 {
 		stopGateways = gateway.StartAll(gwCtx, gateways, router.Handle)
 		log.Printf("Gateways: %d started", len(gateways))
+	}
+
+	if len(interrupted) > 0 {
+		go func(rows []*store.ResearchStatus) {
+			log.Printf("Research reconcile: %d orphaned task(s) marked interrupted", len(rows))
+			for _, r := range rows {
+				var sendErr error
+				if sender, ok := senderRegistry[r.Gateway]; ok && r.ChatID != "" {
+					notifyCtx, cancel := context.WithTimeout(gwCtx, 30*time.Second)
+					sendErr = sender.Send(notifyCtx, r.ChatID, r.Deliverable)
+					cancel()
+				} else {
+					sendErr = fmt.Errorf("no sender registered for gateway %q", r.Gateway)
+				}
+				r.Delivered = sendErr == nil
+				r.DeliveryErr = ""
+				if sendErr != nil {
+					r.DeliveryErr = sendErr.Error()
+					log.Printf("Research reconcile: notify for %s failed: %v", r.AgentID, sendErr)
+				}
+				// Targeted delivery-column write-back guarded by
+				// status = 'interrupted': a new spawn reusing this id while
+				// the send blocks must not be clobbered back to interrupted.
+				if err := db.RecordResearchDelivery(gwCtx, r.UserName, r.AgentID, r.Delivered, r.DeliveryErr); err != nil {
+					log.Printf("Research reconcile: record delivery for %s: %v", r.AgentID, err)
+				}
+			}
+		}(interrupted)
 	}
 
 	// Reminder scheduler — delivers due reminders proactively through the

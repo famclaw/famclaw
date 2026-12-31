@@ -1545,13 +1545,18 @@ func (a *Agent) handleSpawnAgent(ctx context.Context, args map[string]any) (stri
 		})
 	}
 
+	// Wrap the subagent's builtin handler so files it writes are captured as
+	// artifacts and delivered to the originating conversation when the task
+	// finalizes (issue #557). Files the subagent already sent itself via
+	// send_file are tracked too, so they are never delivered twice.
+	artifactTracker := newArtifactTracker(a)
 	execDeps := subagent.ExecutorDeps{
 		Pool:            a.pool,
 		Config:          a.cfg,
 		Temperature:     a.cfg.LLM.Temperature,
 		MaxTokens:       a.cfg.LLM.MaxResponseTokens,
 		BuiltinDefs:     builtinDefs,
-		BuiltinHandler:  a.makeBuiltinHandler(),
+		BuiltinHandler:  artifactTracker.wrap(a.makeBuiltinHandler()),
 		BuiltinReadOnly: builtinReadOnly,
 		ReasoningCache:  a.reasoningCache,
 	}
@@ -1579,9 +1584,10 @@ func (a *Agent) handleSpawnAgent(ctx context.Context, args map[string]any) (stri
 		return "", fmt.Errorf("spawning subagent: %w", err)
 	}
 
-	// Record the "running" status so a crash/timeout/delivery failure leaves a
-	// queryable trace even if the background goroutine never completes.
-	a.persistResearchStart(agentID, cfg.Prompt, timeoutSec, a.msgContext)
+	// Record the "running" status (with preset/tools checkpointed) so a
+	// crash/timeout/delivery failure leaves a queryable trace even if the
+	// background goroutine never completes.
+	a.persistResearchStart(agentID, cfg.Prompt, timeoutSec, cfg.Preset, cfg.Tools, a.msgContext)
 
 	log.Printf("[agent][%s] spawned subagent %s on profile %q (timeout=%ds)", a.user.Name, agentID, profile, timeoutSec)
 
@@ -1602,7 +1608,7 @@ func (a *Agent) handleSpawnAgent(ctx context.Context, args map[string]any) (stri
 		finalCtx, finalCancel := context.WithTimeout(lifetimeCtx, finalizeTimeout)
 		defer finalCancel()
 		state, resultText := resolveSubagentOutcome(resultCh, subCtx)
-		a.finalizeResearch(finalCtx, agentID, state, resultText, timeoutSec, prompt, msgCtx)
+		a.finalizeResearch(finalCtx, agentID, state, resultText, timeoutSec, prompt, msgCtx, artifactTracker.collected())
 	}()
 
 	return ackMsg, nil
