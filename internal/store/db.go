@@ -2771,6 +2771,15 @@ func (d *DB) UpsertResearchStatus(r *ResearchStatus) error {
 			tools           = COALESCE(NULLIF(excluded.tools, ''), research_tasks.tools),
 			handoff_payload = COALESCE(NULLIF(excluded.handoff_payload, ''), research_tasks.handoff_payload),
 			artifact_refs   = COALESCE(NULLIF(excluded.artifact_refs, ''), research_tasks.artifact_refs),
+			-- A row transitioning back to "running" (id reuse after restart)
+			-- must refresh its timestamps, or the startup reconciliation
+			-- processStart guard would see the previous generation's
+			-- started_at and misreport the live task as interrupted, and
+			-- created_at ordering would rank the fresh task oldest.
+			created_at      = CASE WHEN excluded.status = 'running'
+			                      THEN excluded.created_at ELSE research_tasks.created_at END,
+			started_at      = CASE WHEN excluded.status = 'running'
+			                      THEN excluded.started_at ELSE research_tasks.started_at END,
 			attempts        = CASE WHEN excluded.status = 'running' AND research_tasks.status <> 'running'
 			                      THEN research_tasks.attempts + 1
 			                      ELSE research_tasks.attempts END`,
@@ -2882,6 +2891,9 @@ const interruptedResearchResult = "the server restarted while this research task
 // process start can only belong to the previous generation, and leaving it
 // running would misreport a dead task as active. The interrupted rows are
 // returned so the caller can best-effort notify the originating conversation.
+// Per-row failures are joined into the returned error but never strand
+// rows already flipped: they are returned alongside it so the caller still
+// notifies them.
 func (d *DB) ReconcileInterruptedResearch(ctx context.Context, now, processStart time.Time) ([]*ResearchStatus, error) {
 	rows, err := d.sql.QueryContext(ctx, `
 		SELECT user_name, agent_id FROM research_tasks
@@ -2906,6 +2918,7 @@ func (d *DB) ReconcileInterruptedResearch(ctx context.Context, now, processStart
 	rows.Close()
 
 	out := make([]*ResearchStatus, 0, len(pks))
+	var joinErr error
 	for _, p := range pks {
 		_, err := d.sql.ExecContext(ctx, `
 			UPDATE research_tasks
@@ -2916,15 +2929,20 @@ func (d *DB) ReconcileInterruptedResearch(ctx context.Context, now, processStart
 			WHERE user_name = ? AND agent_id = ? AND status = 'running'`,
 			interruptedResearchResult, interruptedResearchResult, now.Unix(), p.userName, p.agentID)
 		if err != nil {
-			return nil, fmt.Errorf("interrupt research task %s/%s: %w", p.userName, p.agentID, err)
+			// Keep going: rows already flipped must still be returned so the
+			// caller notifies them. Aborting here would strand the flipped
+			// rows un-notified forever (they are no longer "running").
+			joinErr = errors.Join(joinErr, fmt.Errorf("interrupt research task %s/%s: %w", p.userName, p.agentID, err))
+			continue
 		}
 		r, err := d.GetResearchStatus(ctx, p.userName, p.agentID)
 		if err != nil {
-			return nil, err
+			joinErr = errors.Join(joinErr, fmt.Errorf("read back interrupted task %s/%s: %w", p.userName, p.agentID, err))
+			continue
 		}
 		if r != nil {
 			out = append(out, r)
 		}
 	}
-	return out, nil
+	return out, joinErr
 }

@@ -101,6 +101,7 @@ func TestResearchStatus_AttemptsCountersRestarts(t *testing.T) {
 
 	// Re-start after the terminal state (ID reuse after a restart).
 	restart := *start
+	restart.CreatedAt = now.Add(time.Hour)
 	restart.StartedAt = now.Add(time.Hour)
 	if err := db.UpsertResearchStatus(&restart); err != nil {
 		t.Fatalf("restart: %v", err)
@@ -115,6 +116,15 @@ func TestResearchStatus_AttemptsCountersRestarts(t *testing.T) {
 	}
 	if got.Status != ResearchStatusRunning {
 		t.Errorf("Status = %q, want running", got.Status)
+	}
+	// Timestamps must be refreshed on the transition back to running, or the
+	// startup reconciliation processStart guard would see the stale
+	// started_at and misreport the live task as interrupted.
+	if !got.StartedAt.Equal(restart.StartedAt) {
+		t.Errorf("StartedAt = %v, want %v refreshed on restart", got.StartedAt, restart.StartedAt)
+	}
+	if !got.CreatedAt.Equal(restart.CreatedAt) {
+		t.Errorf("CreatedAt = %v, want %v refreshed on restart", got.CreatedAt, restart.CreatedAt)
 	}
 
 	// A second terminal update must not inflate attempts again.

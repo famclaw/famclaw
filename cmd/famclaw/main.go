@@ -1148,29 +1148,36 @@ func main() {
 	// notify the originating conversation, instead of letting the task vanish
 	// silently. Rows started after processStart belong to this process
 	// (gateway messages may already be flowing) and are left untouched.
-	if interrupted, err := db.ReconcileInterruptedResearch(gwCtx, time.Now(), processStart); err != nil {
-		log.Printf("Research reconcile: %v", err)
-	} else if len(interrupted) > 0 {
-		log.Printf("Research reconcile: %d orphaned task(s) marked interrupted", len(interrupted))
-		for _, r := range interrupted {
-			var sendErr error
-			if sender, ok := senderRegistry[r.Gateway]; ok && r.ChatID != "" {
-				notifyCtx, cancel := context.WithTimeout(gwCtx, 30*time.Second)
-				sendErr = sender.Send(notifyCtx, r.ChatID, r.Deliverable)
-				cancel()
-			} else {
-				sendErr = fmt.Errorf("no sender registered for gateway %q", r.Gateway)
+	// Notification runs in a background goroutine rooted at gwCtx so a
+	// degraded gateway cannot stall startup (web server, reminder scheduler)
+	// for 30s per orphaned task.
+	interrupted, reconcileErr := db.ReconcileInterruptedResearch(gwCtx, time.Now(), processStart)
+	if reconcileErr != nil {
+		log.Printf("Research reconcile: %v", reconcileErr)
+	}
+	if len(interrupted) > 0 {
+		go func(rows []*store.ResearchStatus) {
+			log.Printf("Research reconcile: %d orphaned task(s) marked interrupted", len(rows))
+			for _, r := range rows {
+				var sendErr error
+				if sender, ok := senderRegistry[r.Gateway]; ok && r.ChatID != "" {
+					notifyCtx, cancel := context.WithTimeout(gwCtx, 30*time.Second)
+					sendErr = sender.Send(notifyCtx, r.ChatID, r.Deliverable)
+					cancel()
+				} else {
+					sendErr = fmt.Errorf("no sender registered for gateway %q", r.Gateway)
+				}
+				r.Delivered = sendErr == nil
+				r.DeliveryErr = ""
+				if sendErr != nil {
+					r.DeliveryErr = sendErr.Error()
+					log.Printf("Research reconcile: notify for %s failed: %v", r.AgentID, sendErr)
+				}
+				if err := db.UpsertResearchStatus(r); err != nil {
+					log.Printf("Research reconcile: record delivery for %s: %v", r.AgentID, err)
+				}
 			}
-			r.Delivered = sendErr == nil
-			r.DeliveryErr = ""
-			if sendErr != nil {
-				r.DeliveryErr = sendErr.Error()
-				log.Printf("Research reconcile: notify for %s failed: %v", r.AgentID, sendErr)
-			}
-			if err := db.UpsertResearchStatus(r); err != nil {
-				log.Printf("Research reconcile: record delivery for %s: %v", r.AgentID, err)
-			}
-		}
+		}(interrupted)
 	}
 
 	// Reminder scheduler — delivers due reminders proactively through the
