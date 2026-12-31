@@ -1176,7 +1176,10 @@ func main() {
 					r.DeliveryErr = sendErr.Error()
 					log.Printf("Research reconcile: notify for %s failed: %v", r.AgentID, sendErr)
 				}
-				if err := db.UpsertResearchStatus(r); err != nil {
+				// Targeted delivery-column write-back guarded by
+				// status = 'interrupted': a new spawn reusing this id while
+				// the send blocks must not be clobbered back to interrupted.
+				if err := db.RecordResearchDelivery(gwCtx, r.UserName, r.AgentID, r.Delivered, r.DeliveryErr); err != nil {
 					log.Printf("Research reconcile: record delivery for %s: %v", r.AgentID, err)
 				}
 			}

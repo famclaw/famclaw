@@ -2804,6 +2804,30 @@ func (d *DB) UpsertResearchStatus(r *ResearchStatus) error {
 	return nil
 }
 
+// RecordResearchDelivery writes back only the delivery outcome columns of an
+// interrupted research task. It is deliberately narrower than
+// UpsertResearchStatus: the startup reconciliation notification runs in a
+// background goroutine whose sends can block for 30s each, and a new spawn
+// may reuse the same (user_name, agent_id) while it works. A full-row
+// write-back would clobber that fresh "running" row back to "interrupted";
+// the status guard here makes the write a no-op unless the row is still the
+// interrupted one it was read as.
+func (d *DB) RecordResearchDelivery(ctx context.Context, userName, agentID string, delivered bool, deliveryErr string) error {
+	flag := 0
+	if delivered {
+		flag = 1
+	}
+	_, err := d.sql.ExecContext(ctx, `
+		UPDATE research_tasks
+		SET delivered = ?, delivery_err = ?
+		WHERE user_name = ? AND agent_id = ? AND status = 'interrupted'`,
+		flag, deliveryErr, userName, agentID)
+	if err != nil {
+		return fmt.Errorf("record research delivery: %w", err)
+	}
+	return nil
+}
+
 // researchStatusSelect is the shared column list for reading research_tasks
 // rows, so GetResearchStatus and ListResearchStatusByUser can never drift
 // apart when checkpoint columns are added.

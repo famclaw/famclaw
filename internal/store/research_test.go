@@ -198,6 +198,67 @@ func TestResearchStatus_TerminalUpdateKeepsCheckpointFields(t *testing.T) {
 	}
 }
 
+// TestRecordResearchDelivery verifies the delivery write-back only touches
+// the delivery columns of a row that is still "interrupted": a new spawn that
+// reuses the id while the notification send blocks must not be clobbered.
+func TestRecordResearchDelivery(t *testing.T) {
+	db, cleanup := newTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	processStart := now.Add(30 * time.Second)
+
+	orphan := &ResearchStatus{
+		UserName: "dep", AgentID: "agent-1", Prompt: "p",
+		Status: ResearchStatusRunning, Gateway: "telegram", ChatID: "chat-1",
+		CreatedAt: now, StartedAt: now,
+	}
+	if err := db.UpsertResearchStatus(orphan); err != nil {
+		t.Fatalf("seed orphan: %v", err)
+	}
+	if _, err := db.ReconcileInterruptedResearch(ctx, processStart, processStart); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+
+	if err := db.RecordResearchDelivery(ctx, "dep", "agent-1", true, ""); err != nil {
+		t.Fatalf("RecordResearchDelivery: %v", err)
+	}
+	got, err := db.GetResearchStatus(ctx, "dep", "agent-1")
+	if err != nil || got == nil {
+		t.Fatalf("GetResearchStatus: err=%v got=%v", err, got)
+	}
+	if !got.Delivered || got.DeliveryErr != "" {
+		t.Errorf("Delivered = %v, DeliveryErr = %q, want true/empty", got.Delivered, got.DeliveryErr)
+	}
+	if got.Status != ResearchStatusInterrupted {
+		t.Errorf("Status = %q, want interrupted (write-back must not change status)", got.Status)
+	}
+
+	// A new spawn reusing the id transitions the row back to running; the
+	// delivery write-back must then be a no-op, not a clobber.
+	restart := &ResearchStatus{
+		UserName: "dep", AgentID: "agent-1", Prompt: "p",
+		Status: ResearchStatusRunning, Gateway: "telegram", ChatID: "chat-1",
+		CreatedAt: processStart.Add(time.Hour), StartedAt: processStart.Add(time.Hour),
+	}
+	if err := db.UpsertResearchStatus(restart); err != nil {
+		t.Fatalf("restart: %v", err)
+	}
+	if err := db.RecordResearchDelivery(ctx, "dep", "agent-1", false, "gateway unreachable"); err != nil {
+		t.Fatalf("RecordResearchDelivery on live row: %v", err)
+	}
+	live, err := db.GetResearchStatus(ctx, "dep", "agent-1")
+	if err != nil || live == nil {
+		t.Fatalf("GetResearchStatus live: err=%v got=%v", err, live)
+	}
+	if live.Status != ResearchStatusRunning {
+		t.Errorf("live row status = %q, want running (write-back must be a no-op)", live.Status)
+	}
+	if live.Delivered || live.DeliveryErr != "" {
+		t.Errorf("live row delivery = %v/%q, want untouched (false/empty)", live.Delivered, live.DeliveryErr)
+	}
+}
+
 // TestReconcileInterruptedResearch verifies the startup reconciliation: rows
 // left "running" by a dead previous process (started before process start)
 // are marked interrupted with an honest result, rows started by the current
