@@ -522,6 +522,11 @@ func (g *guardedValue) Set(v string) {
 
 func main() {
 	log.SetFlags(log.Ldate | log.Ltime | log.Lshortfile)
+	// Process start anchor: research-task reconciliation only flips rows
+	// started before this instant, so tasks spawned by this very process
+	// (gateways are live before reconcile runs) are never misreported as
+	// interrupted.
+	processStart := time.Now()
 
 	// Sandbox launcher mode - detects if we're running as a sandboxed MCP server
 	if len(os.Args) >= 3 && os.Args[1] == "-sandbox-launcher" && os.Args[2] == "--sandbox-root" {
@@ -1138,10 +1143,12 @@ func main() {
 
 	// Reconcile research tasks that were still "running" when the previous
 	// process died (issue #557). The in-memory subagent scheduler does not
-	// survive restarts, so a running row is orphaned: mark it interrupted
-	// with an honest result and best-effort notify the originating
-	// conversation, instead of letting the task vanish silently.
-	if interrupted, err := db.ReconcileInterruptedResearch(gwCtx, time.Now()); err != nil {
+	// survive restarts, so a running row from an older process generation is
+	// orphaned: mark it interrupted with an honest result and best-effort
+	// notify the originating conversation, instead of letting the task vanish
+	// silently. Rows started after processStart belong to this process
+	// (gateway messages may already be flowing) and are left untouched.
+	if interrupted, err := db.ReconcileInterruptedResearch(gwCtx, time.Now(), processStart); err != nil {
 		log.Printf("Research reconcile: %v", err)
 	} else if len(interrupted) > 0 {
 		log.Printf("Research reconcile: %d orphaned task(s) marked interrupted", len(interrupted))

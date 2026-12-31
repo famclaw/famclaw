@@ -2875,14 +2875,17 @@ func (d *DB) ListResearchStatusByUser(ctx context.Context, userName string, limi
 const interruptedResearchResult = "the server restarted while this research task was still running; its result was not saved"
 
 // ReconcileInterruptedResearch marks every research task still recorded as
-// "running" as "interrupted" at startup. A running row can only belong to a
-// previous process generation (the in-memory scheduler does not survive
-// restarts), so leaving it running would misreport a dead task as active.
-// The interrupted rows are returned so the caller can best-effort notify the
-// originating conversation.
-func (d *DB) ReconcileInterruptedResearch(ctx context.Context, now time.Time) ([]*ResearchStatus, error) {
+// "running" with started_at strictly before processStart as "interrupted" at
+// startup. Rows started by this process generation (e.g. a spawn_agent that
+// arrived while the gateways were already coming up) are left alone: the
+// in-memory scheduler does not survive restarts, so a running row older than
+// process start can only belong to the previous generation, and leaving it
+// running would misreport a dead task as active. The interrupted rows are
+// returned so the caller can best-effort notify the originating conversation.
+func (d *DB) ReconcileInterruptedResearch(ctx context.Context, now, processStart time.Time) ([]*ResearchStatus, error) {
 	rows, err := d.sql.QueryContext(ctx, `
-		SELECT user_name, agent_id FROM research_tasks WHERE status = 'running'`)
+		SELECT user_name, agent_id FROM research_tasks
+		WHERE status = 'running' AND started_at < ?`, processStart.Unix())
 	if err != nil {
 		return nil, fmt.Errorf("list running research tasks: %w", err)
 	}

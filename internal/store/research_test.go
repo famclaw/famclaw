@@ -174,14 +174,16 @@ func TestResearchStatus_TerminalUpdateKeepsCheckpointFields(t *testing.T) {
 }
 
 // TestReconcileInterruptedResearch verifies the startup reconciliation: rows
-// left "running" by a dead previous process are marked interrupted with an
-// honest result, terminal rows are untouched, and the interrupted rows are
-// returned for best-effort notification.
+// left "running" by a dead previous process (started before process start)
+// are marked interrupted with an honest result, rows started by the current
+// process generation are left untouched, terminal rows are untouched, and
+// the interrupted rows are returned for best-effort notification.
 func TestReconcileInterruptedResearch(t *testing.T) {
 	db, cleanup := newTestDB(t)
 	defer cleanup()
 	ctx := context.Background()
 	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	processStart := now.Add(30 * time.Second)
 
 	running := &ResearchStatus{
 		UserName: "dep", AgentID: "agent-1", Prompt: "p",
@@ -190,6 +192,17 @@ func TestReconcileInterruptedResearch(t *testing.T) {
 	}
 	if err := db.UpsertResearchStatus(running); err != nil {
 		t.Fatalf("seed running: %v", err)
+	}
+	// A row started after process start belongs to this process generation
+	// (gateway messages may already be flowing while reconcile runs) and
+	// must never be flipped to interrupted.
+	live := &ResearchStatus{
+		UserName: "dep", AgentID: "agent-3", Prompt: "p",
+		Status: ResearchStatusRunning, Gateway: "telegram", ChatID: "chat-1",
+		CreatedAt: processStart.Add(time.Second), StartedAt: processStart.Add(time.Second),
+	}
+	if err := db.UpsertResearchStatus(live); err != nil {
+		t.Fatalf("seed live: %v", err)
 	}
 	completed := &ResearchStatus{
 		UserName: "dep", AgentID: "agent-2", Prompt: "p",
@@ -201,7 +214,7 @@ func TestReconcileInterruptedResearch(t *testing.T) {
 		t.Fatalf("seed completed: %v", err)
 	}
 
-	got, err := db.ReconcileInterruptedResearch(ctx, now.Add(time.Minute))
+	got, err := db.ReconcileInterruptedResearch(ctx, processStart, processStart)
 	if err != nil {
 		t.Fatalf("ReconcileInterruptedResearch: %v", err)
 	}
@@ -227,8 +240,17 @@ func TestReconcileInterruptedResearch(t *testing.T) {
 		t.Errorf("agent-2 status = %q, want completed (untouched)", second.Status)
 	}
 
-	// A second reconcile is a no-op (nothing is running anymore).
-	again, err := db.ReconcileInterruptedResearch(ctx, now.Add(2*time.Minute))
+	// The current-generation running row must still be running.
+	liveAfter, err := db.GetResearchStatus(ctx, "dep", "agent-3")
+	if err != nil || liveAfter == nil {
+		t.Fatalf("GetResearchStatus agent-3: err=%v", err)
+	}
+	if liveAfter.Status != ResearchStatusRunning {
+		t.Errorf("agent-3 status = %q, want running (current-generation rows must not be reconciled)", liveAfter.Status)
+	}
+
+	// A second reconcile is a no-op for the orphan; only the live row remains.
+	again, err := db.ReconcileInterruptedResearch(ctx, processStart.Add(2*time.Minute), processStart)
 	if err != nil {
 		t.Fatalf("second reconcile: %v", err)
 	}
