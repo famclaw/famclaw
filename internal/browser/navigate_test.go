@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/playwright-community/playwright-go"
+	"github.com/mxschmitt/playwright-go"
 )
 
 // mockPage embeds playwright.Page so unmocked methods panic if reached.

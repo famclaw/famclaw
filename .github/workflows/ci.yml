@@ -75,6 +75,7 @@ jobs:
         run: |
           set -euo pipefail
           git ls-files | .github/scripts/check-backup-files.sh
+          git ls-files | .github/scripts/check-dependency-paths.sh
           # Every internal/ package must be reachable from ./cmd/... — an
           # internal package that never appears in the cmd dependency graph
           # is unwired dead code (see AGENTS.md "Reuse-First & No Dead Code").
@@ -118,11 +119,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends shellcheck
-          shellcheck -x scripts/install-rpi.sh scripts/test-install-rpi.sh scripts/install-macos-dev.sh scripts/update.sh scripts/test-update-sh.sh .github/scripts/check-private-details.sh .github/scripts/test-check-private-details.sh .github/scripts/check-backup-files.sh .github/scripts/test-backup-files.sh
+          shellcheck -x scripts/install-rpi.sh scripts/test-install-rpi.sh scripts/install-macos-dev.sh scripts/update.sh scripts/test-update-sh.sh .github/scripts/check-private-details.sh .github/scripts/test-check-private-details.sh .github/scripts/check-backup-files.sh .github/scripts/test-backup-files.sh .github/scripts/check-dependency-paths.sh .github/scripts/test-dependency-paths.sh
           ./scripts/test-install-rpi.sh
           ./scripts/test-update-sh.sh
           .github/scripts/test-check-private-details.sh
           .github/scripts/test-backup-files.sh
+          .github/scripts/test-dependency-paths.sh
 
       - name: SD image builder regression tests
         run: python3 .github/scripts/test-build-image.py
@@ -280,8 +282,8 @@ jobs:
       - name: Start Playwright service
         run: >-
           docker run --detach --name playwright-service --network host
-          --entrypoint /bin/bash mcr.microsoft.com/playwright:v1.57.0-jammy
-          -lc 'npx --yes playwright@1.57.0 run-server --port 3000'
+          --entrypoint /bin/bash mcr.microsoft.com/playwright:v1.64.1-jammy
+          -lc 'npx --yes playwright@1.64.1 run-server --port 3000'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -302,7 +304,7 @@ jobs:
 
       - name: Install Playwright Go driver
         run: |
-          npm install --prefix "$RUNNER_TEMP/playwright-driver-source" --no-save playwright@1.57.0
+          npm install --prefix "$RUNNER_TEMP/playwright-driver-source" --no-save playwright@1.64.1
           mkdir -p "$RUNNER_TEMP/playwright-driver/package"
           ln -s "$(command -v node)" "$RUNNER_TEMP/playwright-driver/node"
           ln -s "$RUNNER_TEMP/playwright-driver-source/node_modules/playwright-core/cli.js" "$RUNNER_TEMP/playwright-driver/package/cli.js"

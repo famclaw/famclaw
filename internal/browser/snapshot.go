@@ -13,7 +13,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/playwright-community/playwright-go"
+	"github.com/mxschmitt/playwright-go"
 )
 
 // interactiveRoles are the aria roles we surface to the LLM as refable
