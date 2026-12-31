@@ -23,6 +23,11 @@ const DefaultExtractWindow = 60
 // hung backend cannot stall the whole pass.
 const defaultExtractTimeout = 120 * time.Second
 
+// maxExistingMemoriesChars caps the "existing memories" section of the
+// extraction prompt so a user at the memory cap cannot produce a huge prompt
+// (and token bill) on every consolidation tick.
+const maxExistingMemoriesChars = 8000
+
 // defaultInterval is the fallback tick gap when Start is called without a
 // positive interval (time.NewTicker panics on non-positive durations).
 const defaultInterval = 6 * time.Hour
@@ -277,8 +282,21 @@ func buildExtractionPrompt(userName string, msgs []*store.Message, existing []Me
 	if len(existing) == 0 {
 		b.WriteString("(none)\n")
 	} else {
+		// Bound the section so a user at the 100-memory cap with near-max
+		// values cannot produce a ~200 KB prompt every consolidation tick.
+		used := 0
+		omitted := 0
 		for _, m := range existing {
-			fmt.Fprintf(&b, "- [%s/%s] %s\n", m.Category, m.Label, m.Value)
+			line := fmt.Sprintf("- [%s/%s] %s\n", m.Category, m.Label, truncate(m.Value, 300))
+			if used+len(line) > maxExistingMemoriesChars {
+				omitted++
+				continue
+			}
+			b.WriteString(line)
+			used += len(line)
+		}
+		if omitted > 0 {
+			fmt.Fprintf(&b, "(+%d more memories omitted for size)\n", omitted)
 		}
 	}
 	b.WriteString("\nRecent conversation (oldest first):\n")
@@ -361,9 +379,18 @@ func (c *Consolidator) prune(ctx context.Context, userName string) error {
 		}
 		return memos[i].UpdatedAt.After(memos[j].UpdatedAt)
 	})
-	for _, m := range memos[MaxMemoriesPerUser:] {
+	// Only unpinned rows count against the cap, consistent with the
+	// UpsertMemory eviction SQL (pinned = 0). Breaking on the first pinned
+	// row would stop enforcement entirely once a user has at least
+	// MaxMemoriesPerUser pinned rows.
+	unpinned := 0
+	for _, m := range memos {
 		if m.Pinned {
-			break // pinned rows are never evicted by consolidation
+			continue
+		}
+		unpinned++
+		if unpinned <= MaxMemoriesPerUser {
+			continue
 		}
 		if _, err := c.store.DeleteMemory(ctx, userName, m.ID); err != nil {
 			return fmt.Errorf("prune memory %d: %w", m.ID, err)

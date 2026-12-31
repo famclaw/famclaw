@@ -400,6 +400,66 @@ func TestTruncate_RuneBoundary(t *testing.T) {
 	}
 }
 
+func TestConsolidator_PruneCountsOnlyUnpinned(t *testing.T) {
+	db := newTestStore(t)
+	s := NewStore(db)
+	ctx := context.Background()
+
+	// A user with >= MaxMemoriesPerUser pinned rows must still have unpinned
+	// rows beyond the cap pruned (the old "break on first pinned" logic
+	// stopped enforcing the cap entirely in this situation).
+	for i := 0; i < MaxMemoriesPerUser; i++ {
+		m := &Memory{UserName: "gina", Category: "pinned", Label: fmt.Sprintf("p%03d", i), Value: fmt.Sprintf("pv %d", i)}
+		if err := s.UpsertMemory(ctx, m); err != nil {
+			t.Fatalf("seed pinned %d: %v", i, err)
+		}
+		if _, err := s.SetMemoryPinned(ctx, "gina", m.ID, true); err != nil {
+			t.Fatalf("pin %d: %v", i, err)
+		}
+	}
+	for i := 0; i < MaxMemoriesPerUser+10; i++ {
+		m := &Memory{UserName: "gina", Category: "misc", Label: fmt.Sprintf("m%03d", i), Value: fmt.Sprintf("mv %d", i)}
+		if err := s.UpsertMemory(ctx, m); err != nil {
+			t.Fatalf("seed unpinned %d: %v", i, err)
+		}
+	}
+
+	cons := NewConsolidator(db, time.Hour)
+	cons.RunOnce(ctx)
+
+	memos, _ := s.ListMemories(ctx, "gina", "")
+	unpinned := 0
+	for _, m := range memos {
+		if !m.Pinned {
+			unpinned++
+		}
+	}
+	if unpinned > MaxMemoriesPerUser {
+		t.Errorf("unpinned rows = %d, want <= %d despite %d pinned rows", unpinned, MaxMemoriesPerUser, MaxMemoriesPerUser)
+	}
+}
+
+func TestBuildExtractionPrompt_Bounded(t *testing.T) {
+	var existing []Memory
+	for i := 0; i < 200; i++ {
+		existing = append(existing, Memory{
+			Category: "preferences",
+			Label:    fmt.Sprintf("label-%03d", i),
+			Value:    strings.Repeat("x", 2048),
+		})
+	}
+	msgs := []*store.Message{{Role: "user", Content: "hi"}}
+	out := buildExtractionPrompt("hank", msgs, existing)
+	content := out[0].Content
+	// The existing-memories section must be capped, not ~400 KB.
+	if len(content) > 64*1024 {
+		t.Errorf("prompt size = %d bytes, want bounded well under 64 KiB", len(content))
+	}
+	if !strings.Contains(content, "omitted for size") {
+		t.Error("expected an omission note when the section is capped")
+	}
+}
+
 func TestConsolidator_DedupeSameCategoryOnly(t *testing.T) {
 	db := newTestStore(t)
 	s := NewStore(db)
