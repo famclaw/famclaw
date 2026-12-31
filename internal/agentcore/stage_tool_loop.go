@@ -969,17 +969,16 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 			// loop, not because the iteration budget ran out: disclose the
 			// break honestly in plain English (the detailed breakSummary is
 			// logged by the breaker) and suppress the misleading
-			// iteration-limit note. A synthesized progress summary replaces
-			// the break note; the provenance gate and outcome warning still
-			// run on it via the stopped-turn branch below.
+			// iteration-limit note. A synthesized progress summary keeps the
+			// same break-disclosure prefix, so the honest abort disclosure is
+			// guaranteed deterministically rather than relying on the model
+			// to mention that the turn was cut short.
 			log.Printf("[agentcore][%s] tool_loop_break: %s", breaker.userName, breaker.breakSummary)
 			pendingCalls = nil
-			if !synthesized {
-				if turn.Output == "" {
-					turn.Output = userBreakNote
-				} else {
-					turn.Output = userBreakNote + "\n\n" + turn.Output
-				}
+			if turn.Output == "" {
+				turn.Output = userBreakNote
+			} else {
+				turn.Output = userBreakNote + "\n\n" + turn.Output
 			}
 		}
 		if len(pendingCalls) > 0 {

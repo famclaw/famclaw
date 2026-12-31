@@ -154,19 +154,21 @@ func TestStageToolLoop_SynthesisNilMessage(t *testing.T) {
 
 // TestStageToolLoop_BreakSynthesis pins issue #575 on the loop-breaker path:
 // tool_loop_break with an empty final answer triggers the same single
-// tool-less synthesis call instead of the bare break note.
+// tool-less synthesis call, and the synthesized summary keeps the break
+// disclosure prefix so the honest abort notice never disappears.
 func TestStageToolLoop_BreakSynthesis(t *testing.T) {
 	cases := []struct {
-		name          string
-		synthResponse *llm.Message
-		wantContains  string
-		wantAbsent    string
+		name             string
+		synthResponse    *llm.Message
+		wantContains     string
+		wantAlsoContains string
+		wantAbsent       string
 	}{
 		{
-			name:          "break with empty answer synthesizes a progress summary",
-			synthResponse: &llm.Message{Content: "Summary: the first lookup succeeded; the retry kept failing."},
-			wantContains:  "Summary: the first lookup succeeded; the retry kept failing.",
-			wantAbsent:    userBreakNote,
+			name:             "break with empty answer synthesizes a progress summary",
+			synthResponse:    &llm.Message{Content: "Summary: the first lookup succeeded; the retry kept failing."},
+			wantContains:     userBreakNote,
+			wantAlsoContains: "Summary: the first lookup succeeded; the retry kept failing.",
 		},
 		{
 			name:          "empty synthesis text falls back to the break note",
@@ -216,6 +218,9 @@ func TestStageToolLoop_BreakSynthesis(t *testing.T) {
 			}
 			if !strings.Contains(turn.Output, tc.wantContains) {
 				t.Errorf("output = %q, want it to contain %q", turn.Output, tc.wantContains)
+			}
+			if tc.wantAlsoContains != "" && !strings.Contains(turn.Output, tc.wantAlsoContains) {
+				t.Errorf("output = %q, want it to also contain %q", turn.Output, tc.wantAlsoContains)
 			}
 			if tc.wantAbsent != "" && strings.Contains(turn.Output, tc.wantAbsent) {
 				t.Errorf("output = %q, must not contain %q", turn.Output, tc.wantAbsent)
