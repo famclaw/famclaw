@@ -1126,28 +1126,25 @@ func main() {
 	}
 	stopGateways := func() {}
 	var reminderScheduler *reminder.Scheduler
-	if len(gateways) > 0 {
-		// Wire every enabled gateway that can send outbound messages into the
-		// agent's sender registry, keyed by gateway name (e.g. "telegram").
-		for _, g := range gateways {
-			if s, ok := g.(gateway.Sender); ok {
-				senderRegistry[g.Name()] = s
-			}
-			if fs, ok := g.(gateway.FileSender); ok {
-				fileSenderRegistry[g.Name()] = fs
-			}
+	// Wire every enabled gateway that can send outbound messages into the
+	// agent's sender registry, keyed by gateway name (e.g. "telegram").
+	for _, g := range gateways {
+		if s, ok := g.(gateway.Sender); ok {
+			senderRegistry[g.Name()] = s
 		}
-		stopGateways = gateway.StartAll(gwCtx, gateways, router.Handle)
-		log.Printf("Gateways: %d started", len(gateways))
+		if fs, ok := g.(gateway.FileSender); ok {
+			fileSenderRegistry[g.Name()] = fs
+		}
 	}
 
 	// Reconcile research tasks that were still "running" when the previous
 	// process died (issue #557). The in-memory subagent scheduler does not
-	// survive restarts, so a running row from an older process generation is
+	// survive restarts, so a running row at or before processStart is
 	// orphaned: mark it interrupted with an honest result and best-effort
 	// notify the originating conversation, instead of letting the task vanish
-	// silently. Rows started after processStart belong to this process
-	// (gateway messages may already be flowing) and are left untouched.
+	// silently. This runs BEFORE gateway.StartAll so no current-generation
+	// "running" row can exist yet, which keeps the inclusive started_at
+	// comparison (second granularity) safe even for same-second restarts.
 	// Notification runs in a background goroutine rooted at gwCtx so a
 	// degraded gateway cannot stall startup (web server, reminder scheduler)
 	// for 30s per orphaned task.
@@ -1155,6 +1152,12 @@ func main() {
 	if reconcileErr != nil {
 		log.Printf("Research reconcile: %v", reconcileErr)
 	}
+
+	if len(gateways) > 0 {
+		stopGateways = gateway.StartAll(gwCtx, gateways, router.Handle)
+		log.Printf("Gateways: %d started", len(gateways))
+	}
+
 	if len(interrupted) > 0 {
 		go func(rows []*store.ResearchStatus) {
 			log.Printf("Research reconcile: %d orphaned task(s) marked interrupted", len(rows))

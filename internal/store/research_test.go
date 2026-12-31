@@ -214,6 +214,17 @@ func TestReconcileInterruptedResearch(t *testing.T) {
 	if err := db.UpsertResearchStatus(live); err != nil {
 		t.Fatalf("seed live: %v", err)
 	}
+	// A row started in the same wall-clock second as process start (crash-loop
+	// restart) is still an orphan: started_at has second granularity, so the
+	// inclusive comparison must flip it rather than strand it running forever.
+	sameSecond := &ResearchStatus{
+		UserName: "dep", AgentID: "agent-4", Prompt: "p",
+		Status: ResearchStatusRunning, Gateway: "telegram", ChatID: "chat-1",
+		CreatedAt: processStart, StartedAt: processStart,
+	}
+	if err := db.UpsertResearchStatus(sameSecond); err != nil {
+		t.Fatalf("seed same-second row: %v", err)
+	}
 	completed := &ResearchStatus{
 		UserName: "dep", AgentID: "agent-2", Prompt: "p",
 		Status: ResearchStatusCompleted, Result: "done",
@@ -228,17 +239,28 @@ func TestReconcileInterruptedResearch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReconcileInterruptedResearch: %v", err)
 	}
-	if len(got) != 1 {
-		t.Fatalf("returned %d rows, want exactly the 1 orphaned running task", len(got))
+	if len(got) != 2 {
+		t.Fatalf("returned %d rows, want the 2 orphaned running tasks (agent-1, agent-4)", len(got))
 	}
-	if got[0].AgentID != "agent-1" || got[0].Status != ResearchStatusInterrupted {
-		t.Errorf("got = %+v, want agent-1 interrupted", got[0])
+	byAgent := map[string]*ResearchStatus{}
+	for _, r := range got {
+		byAgent[r.AgentID] = r
 	}
-	if got[0].Result == "" || got[0].Deliverable == "" {
-		t.Errorf("interrupted row must carry an honest result/deliverable, got %+v", got[0])
+	orphan := byAgent["agent-1"]
+	if orphan == nil || orphan.Status != ResearchStatusInterrupted {
+		t.Errorf("agent-1 not interrupted: %+v", orphan)
 	}
-	if got[0].EndedAt == nil {
-		t.Error("interrupted row must have EndedAt set")
+	sameSecondGot := byAgent["agent-4"]
+	if sameSecondGot == nil || sameSecondGot.Status != ResearchStatusInterrupted {
+		t.Errorf("agent-4 (same-second restart) not interrupted: %+v", sameSecondGot)
+	}
+	if orphan != nil {
+		if orphan.Result == "" || orphan.Deliverable == "" {
+			t.Errorf("interrupted row must carry an honest result/deliverable, got %+v", orphan)
+		}
+		if orphan.EndedAt == nil {
+			t.Error("interrupted row must have EndedAt set")
+		}
 	}
 
 	// The terminal row must be untouched.
