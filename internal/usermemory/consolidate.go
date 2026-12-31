@@ -325,10 +325,11 @@ func normalizeValue(v string) string {
 	return strings.Join(strings.Fields(strings.ToLower(strings.TrimSpace(v))), " ")
 }
 
-// dedupe removes duplicate-value rows *within the same category*, keeping the
-// pinned row or the most-recently-updated one per normalized value. Rows in
-// different categories with the same value are distinct facts (e.g. a health
-// "peanuts" allergy vs a preferences "peanuts") and are never merged.
+// dedupe removes duplicate rows within the same category AND label, keeping
+// the pinned row or the most-recently-updated one per normalized value. The
+// label is part of the key because rows with different labels are distinct
+// facts even when their values match (e.g. health/allergy "peanuts" vs
+// health/medication "peanuts"); merging those silently lost data.
 func (c *Consolidator) dedupe(ctx context.Context, userName string) error {
 	memos, err := c.store.ListMemories(ctx, userName, "")
 	if err != nil {
@@ -336,10 +337,10 @@ func (c *Consolidator) dedupe(ctx context.Context, userName string) error {
 	}
 	byValue := make(map[string][]Memory, len(memos))
 	for _, m := range memos {
-		k := m.Category + "\x00" + normalizeValue(m.Value)
 		if normalizeValue(m.Value) == "" {
 			continue
 		}
+		k := m.Category + "\x00" + normalizeValue(m.Label) + "\x00" + normalizeValue(m.Value)
 		byValue[k] = append(byValue[k], m)
 	}
 	for _, group := range byValue {

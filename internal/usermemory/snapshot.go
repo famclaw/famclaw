@@ -102,8 +102,17 @@ func (s *Snapshot) RenderCore(budget int) string {
 	pinnedUsed := 0
 	var selected []Memory
 	omitted := 0
+	// The rendered block also emits a per-category header ("- Category:")
+	// and a trailing ".\n"; charge that overhead once per category so the
+	// emitted block stays within the configured budget.
+	chargedCat := make(map[string]bool, 8)
+	catOverhead := func(c string) int { return len("- "+categoryDisplayLabel(c)+":") + 2 }
 	for _, m := range all {
 		itemLen := len(renderMemoryItem(m)) + 2 // separator + newline
+		if !chargedCat[m.Category] {
+			chargedCat[m.Category] = true
+			itemLen += catOverhead(m.Category)
+		}
 		if m.Pinned {
 			if pinnedUsed+itemLen > pinnedCap {
 				omitted++

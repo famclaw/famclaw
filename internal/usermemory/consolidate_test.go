@@ -200,10 +200,10 @@ func TestConsolidator_NoChatterStillDedupes(t *testing.T) {
 	s := NewStore(db)
 	ctx := context.Background()
 
-	// Two rows with the same normalized value under the same category.
+	// Two rows with the same normalized value and label (case-variant).
 	for _, m := range []*Memory{
 		{UserName: "bob", Category: "a", Label: "x", Value: "same value"},
-		{UserName: "bob", Category: "a", Label: "y", Value: "SAME  VALUE"},
+		{UserName: "bob", Category: "a", Label: "X", Value: "SAME  VALUE"},
 	} {
 		if err := s.UpsertMemory(ctx, m); err != nil {
 			t.Fatalf("seed: %v", err)
@@ -471,8 +471,9 @@ func TestConsolidator_DedupeSameCategoryOnly(t *testing.T) {
 	if err := s.UpsertMemory(ctx, &Memory{UserName: "frank", Category: "preferences", Label: "snack", Value: "peanuts"}); err != nil {
 		t.Fatalf("seed preferences: %v", err)
 	}
-	// Same category + same normalized value → merged (unpinned older loses).
-	if err := s.UpsertMemory(ctx, &Memory{UserName: "frank", Category: "preferences", Label: "snack2", Value: "Peanuts"}); err != nil {
+	// Different label in the same category with the same value is a distinct
+	// fact (health/allergy vs health/medication) and must survive dedupe.
+	if err := s.UpsertMemory(ctx, &Memory{UserName: "frank", Category: "health", Label: "medication", Value: "Peanuts"}); err != nil {
 		t.Fatalf("seed dup: %v", err)
 	}
 
@@ -480,8 +481,8 @@ func TestConsolidator_DedupeSameCategoryOnly(t *testing.T) {
 	cons.RunOnce(ctx)
 
 	memos, _ := s.ListMemories(ctx, "frank", "")
-	if len(memos) != 2 {
-		t.Fatalf("got %d memories, want 2 (cross-category rows must survive): %+v", len(memos), memos)
+	if len(memos) != 3 {
+		t.Fatalf("got %d memories, want 3 (cross-label rows must survive): %+v", len(memos), memos)
 	}
 	var health, pref int
 	for _, m := range memos {
@@ -492,7 +493,29 @@ func TestConsolidator_DedupeSameCategoryOnly(t *testing.T) {
 			pref++
 		}
 	}
-	if health != 1 || pref != 1 {
-		t.Errorf("health=%d preferences=%d, want 1/1", health, pref)
+	if health != 2 || pref != 1 {
+		t.Errorf("health=%d preferences=%d, want 2/1", health, pref)
+	}
+}
+
+func TestRenderCore_ChargesCategoryOverhead(t *testing.T) {
+	now := time.Now()
+	// 40 categories × 1 memory each: the per-category header ("‑ Category:")
+	// and trailing ".\n" overhead must be charged against the budget, so the
+	// emitted block never exceeds it.
+	snap := &Snapshot{MemoriesByCategory: map[string][]Memory{}}
+	for i := 0; i < 40; i++ {
+		cat := fmt.Sprintf("category%02d", i)
+		snap.MemoriesByCategory[cat] = []Memory{
+			{UserName: "mia", Category: cat, Label: "fact", Value: strings.Repeat("v", 60), UpdatedAt: now.Add(-time.Duration(i) * time.Minute)},
+		}
+	}
+	const budget = 1400
+	out := snap.RenderCore(budget)
+	if len(out) > budget {
+		t.Errorf("RenderCore emitted %d bytes, budget is %d", len(out), budget)
+	}
+	if !strings.Contains(out, "Category00") {
+		t.Error("expected the newest category to fit")
 	}
 }
