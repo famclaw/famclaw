@@ -2701,7 +2701,7 @@ func (a *Agent) groundingCorpus(snaps promptSnapshots) []string {
 	if r := snaps.familyContext.RenderContext(familystate.DefaultContextBudget); r != "" {
 		parts = append(parts, r)
 	}
-	if r := snaps.userMemory.Render(); r != "" {
+	if r := snaps.userMemory.RenderCore(a.cfg.Memory.CoreBudgetChars); r != "" {
 		parts = append(parts, r)
 	}
 	return parts
@@ -3053,7 +3053,7 @@ func (a *Agent) buildMessagesWithSnapshots(ctx context.Context, history, carryov
 		if rendered := fcSnap.RenderContext(familystate.DefaultContextBudget); rendered != "" {
 			systemPrompt += "\n\n" + rendered
 		}
-		if rendered := umSnap.Render(); rendered != "" {
+		if rendered := umSnap.RenderCore(a.cfg.Memory.CoreBudgetChars); rendered != "" {
 			systemPrompt += "\n\n" + rendered
 		}
 	} else {

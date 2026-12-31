@@ -33,6 +33,7 @@ type Config struct {
 	Tools     ToolsConfig     `yaml:"tools,omitempty"`
 	FileSend  FileSendConfig  `yaml:"filesend,omitempty"`
 	Summary   SummaryConfig   `yaml:"summary,omitempty"`
+	Memory    MemoryConfig    `yaml:"memory,omitempty"`
 
 	// webFetchPolicyOwner is the one shared WebFetchPolicyOwner for this
 	// Config instance (#423 plan §B ownership model: one owner per config,
@@ -86,6 +87,7 @@ type configYAML struct {
 	Tools     ToolsConfig     `yaml:"tools,omitempty"`
 	FileSend  FileSendConfig  `yaml:"filesend,omitempty"`
 	Summary   SummaryConfig   `yaml:"summary,omitempty"`
+	Memory    MemoryConfig    `yaml:"memory,omitempty"`
 }
 
 // MarshalYAML avoids reflecting over Config's synchronization state. Callers
@@ -95,9 +97,41 @@ func (c *Config) MarshalYAML() (any, error) {
 		Server: c.Server, LLM: c.LLM, Inference: c.Inference, Users: c.Users,
 		Gateways: c.Gateways, Policies: c.Policies, Approval: c.Approval,
 		Skills: c.Skills, Storage: c.Storage, SecCheck: c.SecCheck, Tools: c.Tools,
-		FileSend: c.FileSend, Summary: c.Summary,
+		FileSend: c.FileSend, Summary: c.Summary, Memory: c.Memory,
 	}, nil
 }
+
+// MemoryConfig controls the tiered memory layer (issue #556): a bounded
+// core block is always injected into the system prompt, while the rest
+// stays reachable through the recall tool.
+type MemoryConfig struct {
+	// CoreBudgetChars caps the character budget of the always-injected
+	// user-memory core block. Pinned memories are selected first, then
+	// the most recently updated ones, until the budget is used. <=0
+	// selects usermemory.DefaultCoreBudgetChars; a negative value opts
+	// out of capping entirely (legacy always-inject-everything).
+	// Memories that do not fit stay available via the recall tool.
+	CoreBudgetChars int `yaml:"core_budget_chars,omitempty"`
+
+	// Consolidation is the opt-in "sleep-time" background pass that
+	// deduplicates and prunes user memories (and, when an LLM backend
+	// is configured, extracts durable facts from recent conversations).
+	Consolidation MemoryConsolidationConfig `yaml:"consolidation,omitempty"`
+}
+
+// MemoryConsolidationConfig gates the background consolidation job.
+// It is opt-in: Enabled defaults to false, so deployments keep the
+// pre-#556 behavior until they turn it on.
+type MemoryConsolidationConfig struct {
+	Enabled bool `yaml:"enabled,omitempty"`
+	// IntervalMinutes is the gap between consolidation passes. <=0
+	// selects the default (6 hours).
+	IntervalMinutes int `yaml:"interval_minutes,omitempty"`
+}
+
+// DefaultConsolidationInterval is the consolidation cadence used when
+// memory.consolidation.interval_minutes is not set.
+const DefaultConsolidationInterval = 6 * time.Hour
 
 // SummaryConfig controls the incremental conversation summary (issue #549):
 // a compact running digest of the messages that fall out of the recent

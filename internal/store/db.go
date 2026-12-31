@@ -391,6 +391,7 @@ func (d *DB) migrate() error {
 		value      TEXT NOT NULL,
 				created_at INTEGER NOT NULL,
 				updated_at INTEGER NOT NULL,
+				pinned     INTEGER NOT NULL DEFAULT 0,
 				UNIQUE(user_name, category, label)
 			);
 			CREATE INDEX IF NOT EXISTS idx_user_memories_user ON user_memories(user_name);
@@ -658,6 +659,17 @@ func (d *DB) migrate() error {
 			if !strings.Contains(err.Error(), "duplicate column name") {
 				return fmt.Errorf("migrate research_tasks checkpoint columns: %w", err)
 			}
+		}
+	}
+
+	// Guard for existing deployments that predate the tiered memory layer
+	// (issue #556). pinned marks memories that always ride in the bounded
+	// core prompt block; unpinned memories fall back to the recall tool
+	// once the char budget is used. Legacy rows keep 0 (unpinned), which
+	// selects them by recency like before.
+	if _, err := d.sql.ExecContext(context.Background(), `ALTER TABLE user_memories ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0`); err != nil {
+		if !strings.Contains(err.Error(), "duplicate column name") {
+			return fmt.Errorf("migrate add user_memories pinned: %w", err)
 		}
 	}
 
@@ -1507,8 +1519,8 @@ func (d *DB) PreviousConversationTail(ctx context.Context, userName, gateway, ch
 // non-allow policy_action (block / pending / request_approval / error) are
 // excluded, so a participant never retrieves another member's blocked turn
 // through the dashboard view.
-func (d *DB) RecentMessagesByUser(userName string, limit int) ([]*Message, error) {
-	rows, err := d.sql.Query(`
+func (d *DB) RecentMessagesByUser(ctx context.Context, userName string, limit int) ([]*Message, error) {
+	rows, err := d.sql.QueryContext(ctx, `
 		SELECT m.id, m.conversation_id, m.role, m.content, m.gateway,
 		       COALESCE(m.category,''), COALESCE(m.policy_action,''), m.created_at
 		FROM messages m
@@ -1516,6 +1528,36 @@ func (d *DB) RecentMessagesByUser(userName string, limit int) ([]*Message, error
 		WHERE `+conversationAccessPredicate+`
 		  AND (m.user_name = ? OR COALESCE(m.policy_action,'') IN ('', 'allow'))
 		ORDER BY m.created_at DESC LIMIT ?`, userName, userName, userName, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var msgs []*Message
+	for rows.Next() {
+		m := &Message{}
+		if err := rows.Scan(&m.ID, &m.ConversationID, &m.Role, &m.Content,
+			&m.Gateway, &m.Category, &m.PolicyAction, &m.CreatedAt); err != nil {
+			return nil, err
+		}
+		msgs = append(msgs, m)
+	}
+	return msgs, rows.Err()
+}
+
+// OwnRecentMessages returns the most recent messages the user authored
+// themselves (role = 'user'). Unlike RecentMessagesByUser it excludes other
+// members' turns in shared group threads, so consolidation extraction cannot
+// attribute a sibling's statement to the target user. Rows recorded under a
+// non-allow policy_action are excluded, matching RecentMessagesByUser.
+func (d *DB) OwnRecentMessages(ctx context.Context, userName string, limit int) ([]*Message, error) {
+	rows, err := d.sql.QueryContext(ctx, `
+		SELECT m.id, m.conversation_id, m.role, m.content, m.gateway,
+		       COALESCE(m.category,''), COALESCE(m.policy_action,''), m.created_at
+		FROM messages m
+		WHERE m.user_name = ? AND m.role = 'user'
+		  AND COALESCE(m.policy_action,'') IN ('', 'allow')
+		ORDER BY m.created_at DESC LIMIT ?`, userName, limit)
 	if err != nil {
 		return nil, err
 	}

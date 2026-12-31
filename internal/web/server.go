@@ -1692,7 +1692,7 @@ func (s *Server) handleConversations(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	msgs, err := s.db.RecentMessagesByUser(userName, limit)
+	msgs, err := s.db.RecentMessagesByUser(r.Context(), userName, limit)
 	if err != nil {
 		jsonErr(w, err, http.StatusInternalServerError)
 		return

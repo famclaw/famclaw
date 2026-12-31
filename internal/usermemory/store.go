@@ -29,6 +29,7 @@ type Memory struct {
 	Category  string
 	Label     string
 	Value     string
+	Pinned    bool
 	CreatedAt time.Time
 	UpdatedAt time.Time
 }
@@ -67,23 +68,26 @@ func (s *Store) UpsertMemory(ctx context.Context, m *Memory) error {
 		category  string
 		label     string
 		value     string
+		pinned    int
 		createdAt int64
 		updatedAt int64
 	)
 	if err := tx.QueryRowContext(ctx, `
-		SELECT id, user_name, category, label, value, created_at, updated_at
+		SELECT id, user_name, category, label, value, pinned, created_at, updated_at
 		FROM user_memories WHERE user_name = ? AND category = ? AND label = ?`,
 		m.UserName, m.Category, m.Label).Scan(
-		&id, &userName, &category, &label, &value, &createdAt, &updatedAt); err != nil {
+		&id, &userName, &category, &label, &value, &pinned, &createdAt, &updatedAt); err != nil {
 		return fmt.Errorf("upsert memory reload: %w", err)
 	}
 
-	// Enforce the per-user cap: keep the most-recently-updated rows, evict the rest.
+	// Enforce the per-user cap: keep the most-recently-updated rows, evict
+	// the rest. Pinned memories are exempt — they always ride in the core
+	// prompt block, so the cap only applies to unpinned rows.
 	if _, err := tx.ExecContext(ctx, `
 		DELETE FROM user_memories
-		WHERE user_name = ? AND id NOT IN (
+		WHERE user_name = ? AND pinned = 0 AND id NOT IN (
 			SELECT id FROM user_memories
-			WHERE user_name = ?
+			WHERE user_name = ? AND pinned = 0
 			ORDER BY updated_at DESC, id DESC
 			LIMIT ?
 		)`, m.UserName, m.UserName, MaxMemoriesPerUser); err != nil {
@@ -99,6 +103,7 @@ func (s *Store) UpsertMemory(ctx context.Context, m *Memory) error {
 	m.Category = category
 	m.Label = label
 	m.Value = value
+	m.Pinned = pinned != 0
 	m.CreatedAt = time.Unix(createdAt, 0)
 	m.UpdatedAt = time.Unix(updatedAt, 0)
 	return nil
@@ -107,7 +112,7 @@ func (s *Store) UpsertMemory(ctx context.Context, m *Memory) error {
 // ListMemories returns memories for a user, optionally filtered by category.
 // Ordered by category, label.
 func (s *Store) ListMemories(ctx context.Context, userName, category string) ([]Memory, error) {
-	q := `SELECT id, user_name, category, label, value, created_at, updated_at
+	q := `SELECT id, user_name, category, label, value, pinned, created_at, updated_at
 	      FROM user_memories WHERE user_name = ?`
 	var args []any = []any{userName}
 	if category != "" {
@@ -125,10 +130,12 @@ func (s *Store) ListMemories(ctx context.Context, userName, category string) ([]
 	var out []Memory
 	for rows.Next() {
 		var m Memory
+		var pinned int
 		var createdAt, updatedAt int64
-		if err := rows.Scan(&m.ID, &m.UserName, &m.Category, &m.Label, &m.Value, &createdAt, &updatedAt); err != nil {
+		if err := rows.Scan(&m.ID, &m.UserName, &m.Category, &m.Label, &m.Value, &pinned, &createdAt, &updatedAt); err != nil {
 			return nil, fmt.Errorf("scan memory: %w", err)
 		}
+		m.Pinned = pinned != 0
 		m.CreatedAt = time.Unix(createdAt, 0)
 		m.UpdatedAt = time.Unix(updatedAt, 0)
 		out = append(out, m)
@@ -141,7 +148,7 @@ func (s *Store) ListMemories(ctx context.Context, userName, category string) ([]
 // category. When query is empty, behaves like ListMemories.
 // Ordered by category, label.
 func (s *Store) SearchMemories(ctx context.Context, userName, category, query string) ([]Memory, error) {
-	q := `SELECT id, user_name, category, label, value, created_at, updated_at
+	q := `SELECT id, user_name, category, label, value, pinned, created_at, updated_at
 	      FROM user_memories WHERE user_name = ?`
 	var args []any = []any{userName}
 	if category != "" {
@@ -206,6 +213,29 @@ func (s *Store) DeleteMemory(ctx context.Context, userName string, id int64) (bo
 	return n > 0, nil
 }
 
+// SetMemoryPinned flips the pinned flag of one memory row, scoped to
+// userName so a caller can never touch another user's row. Pinned memories
+// always ride in the core prompt block and are exempt from the per-user
+// eviction cap. Returns whether a row was updated (false when the id didn't
+// exist or belonged to another user).
+func (s *Store) SetMemoryPinned(ctx context.Context, userName string, id int64, pinned bool) (bool, error) {
+	pinnedInt := 0
+	if pinned {
+		pinnedInt = 1
+	}
+	res, err := s.db.SQL().ExecContext(ctx,
+		`UPDATE user_memories SET pinned = ?, updated_at = ? WHERE id = ? AND user_name = ?`,
+		pinnedInt, time.Now().Unix(), id, userName)
+	if err != nil {
+		return false, fmt.Errorf("set memory pinned: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("set memory pinned rows affected: %w", err)
+	}
+	return n > 0, nil
+}
+
 // UpdateMemoryValue replaces the value of one memory row, scoped to userName
 // so a caller can never update another user's row. Returns whether a row was
 // updated (false when the id didn't exist or belonged to another user).
@@ -227,17 +257,19 @@ func (s *Store) UpdateMemoryValue(ctx context.Context, userName string, id int64
 // sql.ErrNoRows when the id doesn't exist or belongs to another user.
 func (s *Store) GetMemoryByID(ctx context.Context, userName string, id int64) (*Memory, error) {
 	var m Memory
+	var pinned int
 	var createdAt, updatedAt int64
 	err := s.db.SQL().QueryRowContext(ctx, `
-		SELECT id, user_name, category, label, value, created_at, updated_at
+		SELECT id, user_name, category, label, value, pinned, created_at, updated_at
 		FROM user_memories WHERE id = ? AND user_name = ?`, id, userName).Scan(
-		&m.ID, &m.UserName, &m.Category, &m.Label, &m.Value, &createdAt, &updatedAt)
+		&m.ID, &m.UserName, &m.Category, &m.Label, &m.Value, &pinned, &createdAt, &updatedAt)
 	if err == sql.ErrNoRows {
 		return nil, sql.ErrNoRows
 	}
 	if err != nil {
 		return nil, fmt.Errorf("get memory by id: %w", err)
 	}
+	m.Pinned = pinned != 0
 	m.CreatedAt = time.Unix(createdAt, 0)
 	m.UpdatedAt = time.Unix(updatedAt, 0)
 	return &m, nil
@@ -266,21 +298,45 @@ func (s *Store) DeleteMemoryByKey(ctx context.Context, userName, category, label
 // Returns sql.ErrNoRows if not found.
 func (s *Store) GetMemoryByKey(ctx context.Context, userName, category, label string) (*Memory, error) {
 	var m Memory
+	var pinned int
 	var createdAt, updatedAt int64
 	err := s.db.SQL().QueryRowContext(ctx, `
-		SELECT id, user_name, category, label, value, created_at, updated_at
+		SELECT id, user_name, category, label, value, pinned, created_at, updated_at
 		FROM user_memories WHERE user_name = ? AND category = ? AND label = ?`,
 		userName, category, label).Scan(
-		&m.ID, &m.UserName, &m.Category, &m.Label, &m.Value, &createdAt, &updatedAt)
+		&m.ID, &m.UserName, &m.Category, &m.Label, &m.Value, &pinned, &createdAt, &updatedAt)
 	if err == sql.ErrNoRows {
 		return nil, sql.ErrNoRows
 	}
 	if err != nil {
 		return nil, fmt.Errorf("get memory by key: %w", err)
 	}
+	m.Pinned = pinned != 0
 	m.CreatedAt = time.Unix(createdAt, 0)
 	m.UpdatedAt = time.Unix(updatedAt, 0)
 	return &m, nil
+}
+
+// memoryUserNames returns the distinct user names that have at least one
+// memory row. Used by the consolidation pass to enumerate targets.
+func (s *Store) memoryUserNames(ctx context.Context) ([]string, error) {
+	rows, err := s.db.SQL().QueryContext(ctx,
+		`SELECT DISTINCT user_name FROM user_memories ORDER BY user_name`)
+	if err != nil {
+		return nil, fmt.Errorf("list memory users: %w", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, fmt.Errorf("scan memory user: %w", err)
+		}
+		if name != "" {
+			out = append(out, name)
+		}
+	}
+	return out, rows.Err()
 }
 
 // MemoryCategories returns distinct categories used by a user.
@@ -306,10 +362,12 @@ func (s *Store) MemoryCategories(ctx context.Context, userName string) ([]string
 // scanMemory is a helper for scanning a memory row.
 func scanMemory(rows *sql.Rows) (Memory, error) {
 	var m Memory
+	var pinned int
 	var createdAt, updatedAt int64
-	if err := rows.Scan(&m.ID, &m.UserName, &m.Category, &m.Label, &m.Value, &createdAt, &updatedAt); err != nil {
+	if err := rows.Scan(&m.ID, &m.UserName, &m.Category, &m.Label, &m.Value, &pinned, &createdAt, &updatedAt); err != nil {
 		return Memory{}, err
 	}
+	m.Pinned = pinned != 0
 	m.CreatedAt = time.Unix(createdAt, 0)
 	m.UpdatedAt = time.Unix(updatedAt, 0)
 	return m, nil
