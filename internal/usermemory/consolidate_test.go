@@ -35,6 +35,50 @@ func (f *fakeChatter) ChatSync(ctx context.Context, messages []llm.Message, temp
 	return f.reply, f.err
 }
 
+// deadlineChatter fails the call if the extraction context carries no
+// deadline (or is already expired), proving extractTTL is actually wired.
+type deadlineChatter struct{ reply string }
+
+func (d *deadlineChatter) Chat(ctx context.Context, messages []llm.Message, temp float64, maxTokens int, onToken func(string)) (string, error) {
+	return d.ChatSync(ctx, messages, temp, maxTokens)
+}
+func (d *deadlineChatter) ChatMessage(ctx context.Context, messages []llm.Message, temp float64, maxTokens int) (*llm.Message, error) {
+	return &llm.Message{Role: "assistant", Content: d.reply}, nil
+}
+func (d *deadlineChatter) ChatWithTools(ctx context.Context, messages []llm.Message, temp float64, maxTokens int, tools []llm.ToolDef) (*llm.Message, error) {
+	return &llm.Message{Role: "assistant", Content: d.reply}, nil
+}
+func (d *deadlineChatter) ChatSync(ctx context.Context, messages []llm.Message, temp float64, maxTokens int) (string, error) {
+	if dl, ok := ctx.Deadline(); !ok || time.Now().After(dl) {
+		return "", fmt.Errorf("extraction context has no live deadline (ok=%v)", ok)
+	}
+	return d.reply, nil
+}
+
+func TestConsolidator_ExtractHasLiveDeadline(t *testing.T) {
+	db := newTestStore(t)
+	s := NewStore(db)
+	ctx := context.Background()
+	if err := db.SaveMessage("conv-dl", "dl", "", "user", "I prefer window seats", "", "allow", "telegram"); err != nil {
+		t.Fatalf("seed message: %v", err)
+	}
+	if err := s.UpsertMemory(ctx, &Memory{UserName: "dl", Category: "preferences", Label: "drink", Value: "tea"}); err != nil {
+		t.Fatalf("seed memory: %v", err)
+	}
+	cons := NewConsolidator(db, time.Hour,
+		WithChatterFor(func(string) (llm.Chatter, error) {
+			return &deadlineChatter{reply: `{"memories":[{"category":"preferences","label":"seat","value":"window"}]}`}, nil
+		}))
+	cons.RunOnce(ctx)
+	got, err := s.SearchMemories(ctx, "dl", "", "seat")
+	if err != nil {
+		t.Fatalf("search: %v", err)
+	}
+	if len(got) == 0 || got[0].Value != "window" {
+		t.Fatalf("extraction did not persist: %+v", got)
+	}
+}
+
 func newTestStore(t *testing.T) *store.DB {
 	t.Helper()
 	dbPath := "/tmp/consolidate_test_" + time.Now().Format("20060102150405.000000000") + ".db"
@@ -44,6 +88,13 @@ func newTestStore(t *testing.T) *store.DB {
 	}
 	t.Cleanup(func() { db.Close(); os.Remove(dbPath) })
 	return db
+}
+
+func TestConsolidator_StartZeroIntervalDoesNotPanic(t *testing.T) {
+	db := newTestStore(t)
+	cons := NewConsolidator(db, 0)
+	cons.Start(context.Background())
+	cons.Stop() // must not panic on time.NewTicker(0)
 }
 
 func TestParseExtractedMemories(t *testing.T) {

@@ -222,6 +222,11 @@ func (s *Server) userMemoryUpdateValue(w http.ResponseWriter, r *http.Request, u
 		http.Error(w, "value must be non-empty, ≤ 2048 chars, and free of control characters", http.StatusBadRequest)
 		return
 	}
+	// Validate before any write so a rejected request is a true no-op.
+	if req.Value != nil && !usermemory.ValidMemoryValue(*req.Value) {
+		http.Error(w, "value must be non-empty, ≤ 2048 chars, and free of control characters", http.StatusBadRequest)
+		return
+	}
 	if req.Pinned != nil {
 		updated, err := s.userMemory.SetMemoryPinned(r.Context(), user, id, *req.Pinned)
 		if err != nil {
@@ -236,10 +241,6 @@ func (s *Server) userMemoryUpdateValue(w http.ResponseWriter, r *http.Request, u
 			map[string]any{"id": id, "pinned": *req.Pinned})
 	}
 	if req.Value != nil {
-		if !usermemory.ValidMemoryValue(*req.Value) {
-			http.Error(w, "value must be non-empty, ≤ 2048 chars, and free of control characters", http.StatusBadRequest)
-			return
-		}
 		updated, err := s.userMemory.UpdateMemoryValue(r.Context(), user, id, *req.Value)
 		if err != nil {
 			jsonErr(w, err, http.StatusInternalServerError)

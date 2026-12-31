@@ -22,6 +22,10 @@ const DefaultExtractWindow = 60
 // hung backend cannot stall the whole pass.
 const defaultExtractTimeout = 120 * time.Second
 
+// defaultInterval is the fallback tick gap when Start is called without a
+// positive interval (time.NewTicker panics on non-positive durations).
+const defaultInterval = 6 * time.Hour
+
 // Consolidator is the opt-in "sleep-time" background pass for user memories
 // (issue #556). Each pass, per user:
 //
@@ -80,12 +84,22 @@ func WithExtractWindow(n int) ConsolidatorOption {
 	}
 }
 
+// WithExtractTimeout overrides the per-user LLM extraction deadline. <=0 is ignored.
+func WithExtractTimeout(d time.Duration) ConsolidatorOption {
+	return func(c *Consolidator) {
+		if d > 0 {
+			c.extractTTL = d
+		}
+	}
+}
+
 // NewConsolidator builds a Consolidator over the shared *store.DB.
 func NewConsolidator(db *store.DB, interval time.Duration, opts ...ConsolidatorOption) *Consolidator {
 	c := &Consolidator{
-		store:    NewStore(db),
-		interval: interval,
-		window:   DefaultExtractWindow,
+		store:      NewStore(db),
+		interval:   interval,
+		window:     DefaultExtractWindow,
+		extractTTL: defaultExtractTimeout,
 	}
 	for _, opt := range opts {
 		opt(c)
@@ -106,9 +120,14 @@ func (c *Consolidator) Start(ctx context.Context) {
 	c.cancel = cancel
 	c.mu.Unlock()
 
+	interval := c.interval
+	if interval <= 0 {
+		interval = defaultInterval
+	}
+
 	go func() {
 		c.RunOnce(runCtx)
-		t := time.NewTicker(c.interval)
+		t := time.NewTicker(interval)
 		defer t.Stop()
 		for {
 			select {

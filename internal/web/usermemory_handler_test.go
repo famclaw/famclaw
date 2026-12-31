@@ -249,6 +249,29 @@ func TestUserMemories_Put_PinToggle(t *testing.T) {
 	}
 }
 
+func TestUserMemories_Put_InvalidValueIsNoOp(t *testing.T) {
+	srv, cleanup := newFamilyStateTestServer(t)
+	defer cleanup()
+	id := seedMemory(t, srv, "alice", "preferences", "coffee", "black")
+
+	// A rejected value must not mutate the pinned flag either.
+	path := "/api/user-memories/" + itoa(id)
+	rec := doAs(t, srv, "alice", http.MethodPut, path, []byte(`{"pinned":true,"value":""}`), srv.handleUserMemoryItem)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d (body: %s)", rec.Code, http.StatusBadRequest, rec.Body.String())
+	}
+	got, err := srv.userMemory.GetMemoryByID(context.Background(), "alice", id)
+	if err != nil {
+		t.Fatalf("get after rejected put: %v", err)
+	}
+	if got.Pinned {
+		t.Error("pinned = true after rejected request; want unchanged false")
+	}
+	if got.Value != "black" {
+		t.Errorf("value = %q, want %q", got.Value, "black")
+	}
+}
+
 func TestUserMemories_Delete(t *testing.T) {
 	srv, cleanup := newFamilyStateTestServer(t)
 	defer cleanup()
