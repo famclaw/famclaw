@@ -14,7 +14,8 @@ const toolNameMCPList = "builtin__mcp_list"
 // and its transport type (stdio/http/sse).
 func MCPListDefinition() agentcore.Tool {
 	return agentcore.Tool{
-		Name: toolNameMCPList,
+		Name:     toolNameMCPList,
+		ReadOnly: true, // read-only tool: failures must not warn about state changes
 		Description: "List all configured MCP servers (parent-only). " +
 			"Returns the name and transport of each MCP server that has been " +
 			"added via mcp_add or the dashboard. Use this to check which " +

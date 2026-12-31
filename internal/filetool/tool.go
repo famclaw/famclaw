@@ -14,6 +14,7 @@ func FileReadTool() agentcore.Tool {
 		Name:        "builtin__file_read",
 		Source:      "builtin",
 		Description: "Read the contents of a file. The file must be within the configured sandbox root.",
+		ReadOnly:    true, // reads never mutate sandbox state; failures must not warn about changes
 		Roles:       []string{"parent", "child"},
 		InputSchema: map[string]any{
 			"type": "object",
@@ -63,6 +64,7 @@ func FileStatTool() agentcore.Tool {
 		Name:        "builtin__file_stat",
 		Source:      "builtin",
 		Description: "Retrieve file information (size, mode, modification time) for a file within the sandbox root.",
+		ReadOnly:    true, // stat never mutates sandbox state; failures must not warn about changes
 		Roles:       []string{"parent", "child"},
 		InputSchema: map[string]any{
 			"type": "object",
@@ -84,6 +86,7 @@ func FileListTool() agentcore.Tool {
 		Name:        "builtin__file_list",
 		Source:      "builtin",
 		Description: "List files and directories in a given path within the sandbox root.",
+		ReadOnly:    true, // listing never mutates sandbox state; failures must not warn about changes
 		Roles:       []string{"parent", "child"},
 		InputSchema: map[string]any{
 			"type": "object",

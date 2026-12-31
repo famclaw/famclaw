@@ -16,6 +16,7 @@ const toolNameListUnknownAccounts = "builtin__list_unknown_accounts"
 func ListUnknownAccountsDefinition() agentcore.Tool {
 	return agentcore.Tool{
 		Name:        toolNameListUnknownAccounts,
+		ReadOnly:    true, // read-only tool: failures must not warn about state changes
 		Description: "List all unlinked (unknown) gateway accounts that have contacted the bot but are not yet associated with a family member.",
 		InputSchema: map[string]any{
 			"type":       "object",

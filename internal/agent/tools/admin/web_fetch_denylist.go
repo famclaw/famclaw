@@ -27,7 +27,8 @@ const (
 // the web_fetch URL denylist plus the size of the bundled kid-safe baseline.
 func DenylistListDefinition() agentcore.Tool {
 	return agentcore.Tool{
-		Name: toolNameDenylistList,
+		Name:     toolNameDenylistList,
+		ReadOnly: true, // read-only tool: failures must not warn about state changes
 		Description: "List all hosts in the web_fetch URL denylist (parent-only). " +
 			"Shows every host the family has explicitly denied in denylist mode, plus the bundled baseline size.",
 		InputSchema: map[string]any{

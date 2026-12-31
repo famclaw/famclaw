@@ -41,6 +41,7 @@ func RememberDefinition() agentcore.Tool {
 func RecallDefinition() agentcore.Tool {
 	return agentcore.Tool{
 		Name:        toolNameRecall,
+		ReadOnly:    true, // read-only tool: failures must not warn about state changes
 		Description: "Recall memories for the current user. Optionally filter by category, or search by substring across label, value and category. Returns all memories if both are omitted.",
 		InputSchema: map[string]any{
 			"type": "object",

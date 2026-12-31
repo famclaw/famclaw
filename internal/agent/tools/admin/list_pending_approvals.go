@@ -16,6 +16,7 @@ const toolNameListPendingApprovals = "builtin__list_pending_approvals"
 func ListPendingApprovalsDefinition() agentcore.Tool {
 	return agentcore.Tool{
 		Name:        toolNameListPendingApprovals,
+		ReadOnly:    true, // read-only tool: failures must not warn about state changes
 		Description: "List all pending approval requests from family members. Returns request ID, user name, topic category, the original query, and when it was requested.",
 		InputSchema: map[string]any{
 			"type":       "object",

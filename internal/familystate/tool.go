@@ -43,8 +43,9 @@ func ProposeTool() agentcore.Tool {
 // the *Store. Read tool — open to every role.
 func GetTool() agentcore.Tool {
 	return agentcore.Tool{
-		Name:   "builtin__get_family_state",
-		Source: "builtin",
+		Name:     "builtin__get_family_state",
+		ReadOnly: true, // read-only tool: failures must not warn about state changes
+		Source:   "builtin",
 		Description: strings.Join([]string{
 			"Read the family's stored facts: pets, important_dates, allergies, dietary_restrictions, and any custom categories the parents have added.",
 			"",

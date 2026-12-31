@@ -14,6 +14,7 @@ func TestToolDefinitions(t *testing.T) {
 		tool         agentcore.Tool
 		wantName     string
 		wantSource   string
+		wantReadOnly bool
 		wantRoles    []string
 		wantProps    []string
 		wantRequired []string
@@ -23,6 +24,7 @@ func TestToolDefinitions(t *testing.T) {
 			tool:         FileReadTool(),
 			wantName:     "builtin__file_read",
 			wantSource:   "builtin",
+			wantReadOnly: true,
 			wantRoles:    []string{"parent", "child"},
 			wantProps:    []string{"path"},
 			wantRequired: []string{"path"},
@@ -32,6 +34,7 @@ func TestToolDefinitions(t *testing.T) {
 			tool:         FileWriteTool(),
 			wantName:     "builtin__file_write",
 			wantSource:   "builtin",
+			wantReadOnly: false,
 			wantRoles:    []string{"parent", "child"},
 			wantProps:    []string{"path", "content"},
 			wantRequired: []string{"path", "content"},
@@ -41,6 +44,7 @@ func TestToolDefinitions(t *testing.T) {
 			tool:         FileStatTool(),
 			wantName:     "builtin__file_stat",
 			wantSource:   "builtin",
+			wantReadOnly: true,
 			wantRoles:    []string{"parent", "child"},
 			wantProps:    []string{"path"},
 			wantRequired: []string{"path"},
@@ -50,6 +54,7 @@ func TestToolDefinitions(t *testing.T) {
 			tool:         FileListTool(),
 			wantName:     "builtin__file_list",
 			wantSource:   "builtin",
+			wantReadOnly: true,
 			wantRoles:    []string{"parent", "child"},
 			wantProps:    []string{"path"},
 			wantRequired: []string{"path"},
@@ -63,6 +68,9 @@ func TestToolDefinitions(t *testing.T) {
 			}
 			if tt.tool.Source != tt.wantSource {
 				t.Errorf("Source = %q, want %q", tt.tool.Source, tt.wantSource)
+			}
+			if tt.tool.ReadOnly != tt.wantReadOnly {
+				t.Errorf("ReadOnly = %v, want %v", tt.tool.ReadOnly, tt.wantReadOnly)
 			}
 			if !reflect.DeepEqual(tt.tool.Roles, tt.wantRoles) {
 				t.Errorf("Roles = %v, want %v", tt.tool.Roles, tt.wantRoles)

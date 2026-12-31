@@ -16,6 +16,7 @@ const toolNameListUsers = "builtin__list_users"
 func ListUsersDefinition() agentcore.Tool {
 	return agentcore.Tool{
 		Name:        toolNameListUsers,
+		ReadOnly:    true, // read-only tool: failures must not warn about state changes
 		Description: "List all configured family members with their linked gateway accounts and any active role overrides.",
 		InputSchema: map[string]any{
 			"type":       "object",
