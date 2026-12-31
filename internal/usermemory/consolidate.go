@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/famclaw/famclaw/internal/config"
 	"github.com/famclaw/famclaw/internal/llm"
 	"github.com/famclaw/famclaw/internal/store"
 )
@@ -28,17 +29,13 @@ const defaultExtractTimeout = 120 * time.Second
 // (and token bill) on every consolidation tick.
 const maxExistingMemoriesChars = 8000
 
-// defaultInterval is the fallback tick gap when Start is called without a
-// positive interval (time.NewTicker panics on non-positive durations).
-const defaultInterval = 6 * time.Hour
-
 // Consolidator is the opt-in "sleep-time" background pass for user memories
 // (issue #556). Each pass, per user:
 //
 //  1. (optional) extracts durable facts from the recent conversation window
 //     via one bounded LLM call and upserts them,
-//  2. deduplicates rows that carry the same normalized value (pinned or
-//     most-recently-updated wins),
+//  2. deduplicates case/whitespace-variant rows within the same
+//     (category, label) slot (pinned or most-recently-updated wins),
 //  3. prunes unpinned rows beyond MaxMemoriesPerUser, newest first.
 //
 // It only ever touches the user_memories table — family-state facts,
@@ -128,7 +125,7 @@ func (c *Consolidator) Start(ctx context.Context) {
 
 	interval := c.interval
 	if interval <= 0 {
-		interval = defaultInterval
+		interval = config.DefaultConsolidationInterval
 	}
 
 	go func() {
@@ -325,11 +322,12 @@ func normalizeValue(v string) string {
 	return strings.Join(strings.Fields(strings.ToLower(strings.TrimSpace(v))), " ")
 }
 
-// dedupe removes duplicate rows within the same category AND label, keeping
-// the pinned row or the most-recently-updated one per normalized value. The
-// label is part of the key because rows with different labels are distinct
-// facts even when their values match (e.g. health/allergy "peanuts" vs
-// health/medication "peanuts"); merging those silently lost data.
+// dedupe collapses case/whitespace-variant duplicates within one
+// (category, label) slot, keeping the pinned row or the most-recently-
+// updated one. Because user_memories is UNIQUE(user_name, category, label),
+// rows sharing the dedupe key can only differ by label case/whitespace or
+// value formatting; rows with genuinely different labels or categories are
+// distinct facts and are never merged (that silently lost data before).
 func (c *Consolidator) dedupe(ctx context.Context, userName string) error {
 	memos, err := c.store.ListMemories(ctx, userName, "")
 	if err != nil {
