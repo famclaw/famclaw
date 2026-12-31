@@ -95,11 +95,26 @@ func (s *Snapshot) RenderCore(budget int) string {
 	const wrapperLen = len("<user_memory>\n</user_memory>") +
 		len("Older background memories — the current and recent conversation takes precedence over these.\n")
 	used := wrapperLen + len(coreOverflowNote) + 1
+	// Pinned memories get priority headroom (up to 4× budget) so the most
+	// important facts always fit, but they are still bounded — an unbounded
+	// pinned set could blow the context window on small local models.
+	pinnedCap := 4 * budget
+	pinnedUsed := 0
 	var selected []Memory
 	omitted := 0
 	for _, m := range all {
 		itemLen := len(renderMemoryItem(m)) + 2 // separator + newline
-		if m.Pinned || used+itemLen <= budget {
+		if m.Pinned {
+			if pinnedUsed+itemLen > pinnedCap {
+				omitted++
+				continue
+			}
+			selected = append(selected, m)
+			used += itemLen
+			pinnedUsed += itemLen
+			continue
+		}
+		if used+itemLen <= budget {
 			selected = append(selected, m)
 			used += itemLen
 			continue

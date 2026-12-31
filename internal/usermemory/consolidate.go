@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/famclaw/famclaw/internal/llm"
 	"github.com/famclaw/famclaw/internal/store"
@@ -288,11 +289,16 @@ func buildExtractionPrompt(userName string, msgs []*store.Message, existing []Me
 	return []llm.Message{{Role: "user", Content: b.String()}}
 }
 
+// truncate cuts s to at most n bytes without splitting a multi-byte rune.
 func truncate(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	return s[:n] + "…"
+	cut := n
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "…"
 }
 
 // normalizeValue produces the dedup key: lowercased, trimmed, whitespace-
@@ -301,8 +307,10 @@ func normalizeValue(v string) string {
 	return strings.Join(strings.Fields(strings.ToLower(strings.TrimSpace(v))), " ")
 }
 
-// dedupe removes duplicate-value rows, keeping the pinned row or the
-// most-recently-updated one per normalized value.
+// dedupe removes duplicate-value rows *within the same category*, keeping the
+// pinned row or the most-recently-updated one per normalized value. Rows in
+// different categories with the same value are distinct facts (e.g. a health
+// "peanuts" allergy vs a preferences "peanuts") and are never merged.
 func (c *Consolidator) dedupe(ctx context.Context, userName string) error {
 	memos, err := c.store.ListMemories(ctx, userName, "")
 	if err != nil {
@@ -310,8 +318,8 @@ func (c *Consolidator) dedupe(ctx context.Context, userName string) error {
 	}
 	byValue := make(map[string][]Memory, len(memos))
 	for _, m := range memos {
-		k := normalizeValue(m.Value)
-		if k == "" {
+		k := m.Category + "\x00" + normalizeValue(m.Value)
+		if normalizeValue(m.Value) == "" {
 			continue
 		}
 		byValue[k] = append(byValue[k], m)
@@ -330,7 +338,8 @@ func (c *Consolidator) dedupe(ctx context.Context, userName string) error {
 			if _, err := c.store.DeleteMemory(ctx, userName, loser.ID); err != nil {
 				return fmt.Errorf("delete duplicate memory %d: %w", loser.ID, err)
 			}
-			slog.Info("memory consolidation: deduplicated", "user", userName, "id", loser.ID)
+			slog.Info("memory consolidation: deduplicated", "user", userName, "id", loser.ID,
+				"category", loser.Category, "label", loser.Label, "value", loser.Value)
 		}
 	}
 	return nil

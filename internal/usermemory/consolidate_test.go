@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/famclaw/famclaw/internal/llm"
 	"github.com/famclaw/famclaw/internal/store"
@@ -199,10 +200,10 @@ func TestConsolidator_NoChatterStillDedupes(t *testing.T) {
 	s := NewStore(db)
 	ctx := context.Background()
 
-	// Two rows with the same normalized value under different keys.
+	// Two rows with the same normalized value under the same category.
 	for _, m := range []*Memory{
 		{UserName: "bob", Category: "a", Label: "x", Value: "same value"},
-		{UserName: "bob", Category: "b", Label: "y", Value: "SAME  VALUE"},
+		{UserName: "bob", Category: "a", Label: "y", Value: "SAME  VALUE"},
 	} {
 		if err := s.UpsertMemory(ctx, m); err != nil {
 			t.Fatalf("seed: %v", err)
@@ -338,18 +339,100 @@ func TestRenderCore_Budget(t *testing.T) {
 		t.Error("expected oldest memory (snack) to be dropped under tight budget")
 	}
 
-	// Pinned memories always ride in the core block, even past budget.
+	// Pinned memories ride in the core block with priority headroom (up to
+	// 4× budget), even past the plain budget.
 	pinnedSnap := &Snapshot{MemoriesByCategory: map[string][]Memory{
 		"health": {{Label: "allergy", Value: "peanuts", Pinned: true, UpdatedAt: now.Add(-72 * time.Hour)}},
 	}}
 	core := pinnedSnap.RenderCore(10)
 	if !strings.Contains(core, "peanuts") {
-		t.Errorf("pinned memory must always be included, got: %s", core)
+		t.Errorf("pinned memory must be included, got: %s", core)
+	}
+
+	// Pinned beyond the 4× headroom cap are omitted with the recall note,
+	// so a large pinned set cannot blow the context window.
+	var manyPinned []Memory
+	for i := 0; i < 20; i++ {
+		manyPinned = append(manyPinned, Memory{
+			Label: fmt.Sprintf("pinned%d", i), Value: strings.Repeat("x", 200),
+			Pinned: true, UpdatedAt: now,
+		})
+	}
+	cappedSnap := &Snapshot{MemoriesByCategory: map[string][]Memory{"health": manyPinned}}
+	capped := cappedSnap.RenderCore(500) // cap = 2000 chars ≈ 9 items
+	if strings.Count(capped, "pinned") > 10 {
+		t.Errorf("pinned contribution exceeded the cap: %d mentions", strings.Count(capped, "pinned"))
+	}
+	if !strings.Contains(capped, "recall_user_memory") {
+		t.Error("expected overflow note when pinned exceed the cap")
 	}
 
 	// Nil/empty snapshots render "".
 	var nilSnap *Snapshot
 	if nilSnap.RenderCore(100) != "" {
 		t.Error("nil snapshot should render empty")
+	}
+}
+
+func TestTruncate_RuneBoundary(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		n    int
+		want string
+	}{
+		{"short passthrough", "hello", 10, "hello"},
+		{"ascii cut", "abcdefgh", 3, "abc…"},
+		{"multi-byte not split", "héllo wörld", 4, "hél…"},
+		{"emoji not split", "a😀b😀c", 3, "a…"},
+		{"cut before split rune", "aa😀bb", 3, "aa…"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := truncate(tc.in, tc.n)
+			if got != tc.want {
+				t.Fatalf("truncate(%q, %d) = %q, want %q", tc.in, tc.n, got, tc.want)
+			}
+			if !utf8.ValidString(got) {
+				t.Errorf("result is invalid UTF-8: %q", got)
+			}
+		})
+	}
+}
+
+func TestConsolidator_DedupeSameCategoryOnly(t *testing.T) {
+	db := newTestStore(t)
+	s := NewStore(db)
+	ctx := context.Background()
+
+	if err := s.UpsertMemory(ctx, &Memory{UserName: "frank", Category: "health", Label: "allergy", Value: "peanuts"}); err != nil {
+		t.Fatalf("seed health: %v", err)
+	}
+	if err := s.UpsertMemory(ctx, &Memory{UserName: "frank", Category: "preferences", Label: "snack", Value: "peanuts"}); err != nil {
+		t.Fatalf("seed preferences: %v", err)
+	}
+	// Same category + same normalized value → merged (unpinned older loses).
+	if err := s.UpsertMemory(ctx, &Memory{UserName: "frank", Category: "preferences", Label: "snack2", Value: "Peanuts"}); err != nil {
+		t.Fatalf("seed dup: %v", err)
+	}
+
+	cons := NewConsolidator(db, time.Hour)
+	cons.RunOnce(ctx)
+
+	memos, _ := s.ListMemories(ctx, "frank", "")
+	if len(memos) != 2 {
+		t.Fatalf("got %d memories, want 2 (cross-category rows must survive): %+v", len(memos), memos)
+	}
+	var health, pref int
+	for _, m := range memos {
+		if m.Category == "health" {
+			health++
+		}
+		if m.Category == "preferences" {
+			pref++
+		}
+	}
+	if health != 1 || pref != 1 {
+		t.Errorf("health=%d preferences=%d, want 1/1", health, pref)
 	}
 }
