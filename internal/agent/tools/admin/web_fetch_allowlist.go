@@ -22,7 +22,8 @@ const (
 // in the web_fetch URL allowlist.
 func AllowlistListDefinition() agentcore.Tool {
 	return agentcore.Tool{
-		Name: toolNameAllowlistList,
+		Name:     toolNameAllowlistList,
+		ReadOnly: true, // read-only tool: failures must not warn about state changes
 		Description: "List all hosts in the web_fetch URL allowlist (parent-only). " +
 			"Shows every host the assistant is permitted to fetch via web_fetch.",
 		InputSchema: map[string]any{

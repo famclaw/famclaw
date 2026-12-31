@@ -99,7 +99,8 @@ func diagName(s string) string {
 // redaction cannot guarantee safety for unrecognized secret shapes.
 func DiagReportDefinition() agentcore.Tool {
 	return agentcore.Tool{
-		Name: toolNameDiagReport,
+		Name:     toolNameDiagReport,
+		ReadOnly: true, // read-only tool: failures must not warn about state changes
 		Description: "Show self-diagnostics: MCP tool health per server (status, call success/failure counts) " +
 			"and recent MCP call traces. Failures come with a plain-language explanation. Use this when " +
 			"something seems broken or a tool keeps failing or you are asked to check whether an " +

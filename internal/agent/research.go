@@ -26,7 +26,8 @@ const researchStatusToolName = "builtin__research_status"
 // requesting user only. Parents get allow-all via policy regardless.
 func ResearchStatusTool() agentcore.Tool {
 	return agentcore.Tool{
-		Name: researchStatusToolName,
+		Name:     researchStatusToolName,
+		ReadOnly: true, // read-only tool: failures must not warn about state changes
 		Description: "Check the status of a previously-spawned research task. If agent_id is " +
 			"omitted, lists your recent research tasks (running, completed, failed, " +
 			"timed_out, interrupted) with their results — even when the result could not " +

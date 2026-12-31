@@ -20,7 +20,8 @@ const toolNameSearchConversations = "builtin__search_conversations"
 // SearchDefinition returns the tool definition for search_conversations.
 func SearchDefinition() agentcore.Tool {
 	return agentcore.Tool{
-		Name: toolNameSearchConversations,
+		Name:     toolNameSearchConversations,
+		ReadOnly: true, // read-only tool: failures must not warn about state changes
 		Description: "Search your own past conversations with the assistant for keywords or " +
 			"phrases. Optionally limit to a date range. Returns matching messages with the " +
 			"conversation id, role, date, and a snippet of the match. Use this to recall what " +

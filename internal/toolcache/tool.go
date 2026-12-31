@@ -13,8 +13,9 @@ import "github.com/famclaw/famclaw/internal/agentcore"
 // so a permissive role gate here can't bypass per-user ownership.
 func Tool(allowedRoles []string) agentcore.Tool {
 	return agentcore.Tool{
-		Name:   "builtin__tool_result_more",
-		Source: "builtin",
+		Name:     "builtin__tool_result_more",
+		ReadOnly: true, // read-only tool: failures must not warn about state changes
+		Source:   "builtin",
 		Description: "Read more bytes from a previously-spilled tool result. " +
 			"Use when a prior tool reply (typically web_fetch) was truncated " +
 			"and you need additional content. Provide the cache id from the " +
