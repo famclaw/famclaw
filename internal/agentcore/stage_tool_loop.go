@@ -938,7 +938,7 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 		// Final tool-less synthesis on cap/break exit (issue #575): when the
 		// loop ends on the iteration cap or the breaker with no
 		// model-authored answer, the last LLM response is almost always a
-		// bare tool-call message. Issuing exactly one bounded no-tools call
+		// bare tool-call message. Issuing exactly one extra no-tools call
 		// lets the model summarize what already succeeded instead of
 		// discarding the multi-step session behind a dead-end canned string.
 		// The canned notes remain the fallback when synthesis itself fails
@@ -948,6 +948,15 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 			if text, ok := synthesizeTurnSummary(ctx, client, llmMsgs, deps.Temperature, deps.MaxTokens); ok {
 				turn.Output = text
 				synthesized = true
+				// Downstream stages and audit logs only see turn.Output;
+				// record that this answer was synthesized after a cut-short
+				// exit so it stays distinguishable from a normal stopped turn.
+				turn.SetMeta("final_synthesized", true)
+				exit := "tool-loop cap"
+				if breaker.brokeOut {
+					exit = "tool-loop break"
+				}
+				log.Printf("[agentcore][%s] final answer synthesized after %s", turn.User.Name, exit)
 			}
 		}
 
@@ -1045,7 +1054,7 @@ const (
 )
 
 // synthesisDirective is the concise system directive appended to the single
-// bounded tool-less final LLM call issued when the tool loop exits on the
+// tool-less final LLM call issued when the tool loop exits on the
 // iteration cap or the loop breaker with no model-authored answer (issue
 // #575). It confines the summary to verified tool results so the synthesis
 // can never invent unverified claims.
@@ -1054,13 +1063,15 @@ const synthesisDirective = "The tool budget for this turn is exhausted; no furth
 	"what succeeded (including any files or artifacts created) and what remains to be done if the user " +
 	"wants you to continue. Never claim anything not backed by a tool result above."
 
-// synthesizeTurnSummary issues the one bounded final LLM call with zero tools
-// offered (tools=nil) and the synthesis directive appended, asking the model
-// to summarize verified progress from the tool results already in msgs. It
-// reports ok=false when the call errors or returns empty text, so the caller
-// falls back to the canned cap/break note. The trailing assistant message
-// carrying the unexecuted tool calls (legacy append path) is dropped: those
-// call IDs have no tool responses, and a tool-less request must not dangle them.
+// synthesizeTurnSummary issues the single final tool-less LLM call asking the
+// model to summarize verified progress from the tool results already in msgs.
+// It reports ok=false when the call errors, returns no message, or comes back
+// with empty text, so the caller falls back to the canned cap/break note. The
+// trailing assistant message carrying the unexecuted tool calls (legacy append
+// path) is dropped: those call IDs have no tool responses, and a tool-less
+// request must not dangle them. Per-call deadlines are owned by the Chatter
+// implementation (the production client applies its configured WithTimeout to
+// every call, and the inherited ctx cancels on shutdown).
 func synthesizeTurnSummary(ctx context.Context, client llm.Chatter, msgs []llm.Message, temp float64, maxTokens int) (string, bool) {
 	synthMsgs := make([]llm.Message, len(msgs), len(msgs)+1)
 	copy(synthMsgs, msgs)
@@ -1071,6 +1082,10 @@ func synthesizeTurnSummary(ctx context.Context, client llm.Chatter, msgs []llm.M
 	msg, err := client.ChatWithTools(ctx, synthMsgs, temp, maxTokens, nil)
 	if err != nil {
 		log.Printf("[agentcore] tool-loop synthesis call failed: %v", err)
+		return "", false
+	}
+	if msg == nil {
+		log.Printf("[agentcore] tool-loop synthesis returned no message")
 		return "", false
 	}
 	text := strings.TrimSpace(msg.Content)

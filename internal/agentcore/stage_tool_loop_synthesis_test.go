@@ -17,6 +17,29 @@ func synthesisCall(id, name string) llm.ToolCall {
 	return llm.ToolCall{ID: id, Function: llm.ToolCallFunction{Name: name, Arguments: map[string]any{}}}
 }
 
+// nilMsgChatter is a llm.Chatter stub whose tool-less call returns (nil, nil),
+// the shape a transport that swallows an empty body can produce; synthesis
+// must fall back to the canned note instead of panicking. Its loop-facing
+// call (tools offered) still returns the dead-end tool-call message.
+type nilMsgChatter struct{ calls int }
+
+func (m *nilMsgChatter) Chat(context.Context, []llm.Message, float64, int, func(string)) (string, error) {
+	return "", errors.New("unexpected Chat")
+}
+func (m *nilMsgChatter) ChatSync(context.Context, []llm.Message, float64, int) (string, error) {
+	return "", errors.New("unexpected ChatSync")
+}
+func (m *nilMsgChatter) ChatMessage(context.Context, []llm.Message, float64, int) (*llm.Message, error) {
+	return nil, errors.New("unexpected ChatMessage")
+}
+func (m *nilMsgChatter) ChatWithTools(_ context.Context, _ []llm.Message, _ float64, _ int, toolDefs []llm.ToolDef) (*llm.Message, error) {
+	m.calls++
+	if len(toolDefs) == 0 {
+		return nil, nil
+	}
+	return &llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{synthesisCall("call2", "builtin__next_step")}}, nil
+}
+
 // TestStageToolLoop_CapSynthesis pins issue #575: hitting maxToolIterations
 // with an empty final answer triggers exactly one tool-less synthesis call
 // and replies with the model's progress summary instead of the bare
@@ -27,12 +50,14 @@ func TestStageToolLoop_CapSynthesis(t *testing.T) {
 		synthResponse *llm.Message // nil = synthesis call errors (no responses left)
 		wantOutput    string
 		forbidOutput  string
+		wantMeta      bool // synthesized answer must be flagged on the turn meta
 	}{
 		{
 			name:          "cap with empty answer synthesizes a progress summary",
 			synthResponse: &llm.Message{Content: "Summary: the search found 3 results and the file was saved."},
 			wantOutput:    "Summary: the search found 3 results and the file was saved.",
 			forbidOutput:  userCapNote,
+			wantMeta:      true,
 		},
 		{
 			name:          "synthesis error falls back to the cap note",
@@ -91,7 +116,39 @@ func TestStageToolLoop_CapSynthesis(t *testing.T) {
 			if tc.forbidOutput != "" && strings.Contains(turn.Output, tc.forbidOutput) {
 				t.Errorf("output %q must not contain %q", turn.Output, tc.forbidOutput)
 			}
+			if v, ok := turn.GetMeta("final_synthesized"); ok != tc.wantMeta || (tc.wantMeta && v != true) {
+				t.Errorf("final_synthesized meta = %v (present=%v), want %v", v, ok, tc.wantMeta)
+			}
 		})
+	}
+}
+
+// TestStageToolLoop_SynthesisNilMessage pins the nil guard: a Chatter that
+// answers the tool-less synthesis call with (nil, nil) must fall back to the
+// canned cap note instead of panicking inside the request path.
+func TestStageToolLoop_SynthesisNilMessage(t *testing.T) {
+	chatter := &nilMsgChatter{}
+	turn := &Turn{
+		User:  &config.UserConfig{Name: "tester", Role: "child"},
+		Tools: []Tool{{Name: "builtin__search_step", ReadOnly: true}},
+	}
+	turn.SetMeta("pending_tool_calls", []llm.ToolCall{synthesisCall("call1", "builtin__search_step")})
+	turn.SetMeta("llm_messages", []llm.Message{{Role: "user", Content: "go"}})
+	deps := ToolLoopDeps{
+		MaxIterations: 1,
+		ClientFactory: func(*Turn) llm.Chatter { return chatter },
+		BuiltinHandler: func(context.Context, string, map[string]any) (string, error) {
+			return "found 3 results", nil
+		},
+	}
+	if err := NewStageToolLoop(deps)(context.Background(), turn); err != nil {
+		t.Fatal(err)
+	}
+	if turn.Output != userCapNote {
+		t.Errorf("output = %q, want fallback %q", turn.Output, userCapNote)
+	}
+	if v, ok := turn.GetMeta("final_synthesized"); ok {
+		t.Errorf("final_synthesized meta must be absent on fallback, got %v", v)
 	}
 }
 
