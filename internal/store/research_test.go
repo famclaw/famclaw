@@ -84,7 +84,8 @@ func TestResearchStatus_AttemptsCountersRestarts(t *testing.T) {
 
 	start := &ResearchStatus{
 		UserName: "dep", AgentID: "agent-1", Prompt: "p",
-		Status: ResearchStatusRunning, Gateway: "telegram", ChatID: "chat-1",
+		Status: ResearchStatusRunning, Preset: "research", Tools: `["web_fetch"]`,
+		Gateway: "telegram", ChatID: "chat-1",
 		CreatedAt: now, StartedAt: now,
 	}
 	if err := db.UpsertResearchStatus(start); err != nil {
@@ -94,6 +95,8 @@ func TestResearchStatus_AttemptsCountersRestarts(t *testing.T) {
 	terminal := *start
 	terminal.Status = ResearchStatusCompleted
 	terminal.Result = "done"
+	terminal.HandoffPayload = `{"agent_id":"agent-1","status":"completed"}`
+	terminal.ArtifactRefs = `["/sandbox/report.md"]`
 	terminal.EndedAt = &now
 	if err := db.UpsertResearchStatus(&terminal); err != nil {
 		t.Fatalf("terminal: %v", err)
@@ -125,6 +128,18 @@ func TestResearchStatus_AttemptsCountersRestarts(t *testing.T) {
 	}
 	if !got.CreatedAt.Equal(restart.CreatedAt) {
 		t.Errorf("CreatedAt = %v, want %v refreshed on restart", got.CreatedAt, restart.CreatedAt)
+	}
+	// A restart is a brand-new generation: the previous task's checkpoint
+	// columns must be cleared, not inherited (stale artifacts/handoff would
+	// be reported against the new running task). preset/tools are refreshed
+	// from the new spawn's values.
+	if got.HandoffPayload != "" || got.ArtifactRefs != "" {
+		t.Errorf("checkpoint columns after restart = handoff=%q artifacts=%q, want cleared",
+			got.HandoffPayload, got.ArtifactRefs)
+	}
+	if got.Preset != restart.Preset || got.Tools != restart.Tools {
+		t.Errorf("preset/tools after restart = %q/%q, want the new spawn's %q/%q",
+			got.Preset, got.Tools, restart.Preset, restart.Tools)
 	}
 
 	// A second terminal update must not inflate attempts again.
@@ -257,6 +272,11 @@ func TestReconcileInterruptedResearch(t *testing.T) {
 	if orphan != nil {
 		if orphan.Result == "" || orphan.Deliverable == "" {
 			t.Errorf("interrupted row must carry an honest result/deliverable, got %+v", orphan)
+		}
+		// The user-facing deliverable must match the agent path's formatting
+		// for interrupted tasks, not the raw internal text.
+		if orphan.Deliverable != "⚠️ "+orphan.Result {
+			t.Errorf("Deliverable = %q, want the agent-path formatted %q", orphan.Deliverable, "⚠️ "+orphan.Result)
 		}
 		if orphan.EndedAt == nil {
 			t.Error("interrupted row must have EndedAt set")

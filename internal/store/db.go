@@ -2767,10 +2767,21 @@ func (d *DB) UpsertResearchStatus(r *ResearchStatus) error {
 			delivered       = excluded.delivered,
 			delivery_err    = excluded.delivery_err,
 			ended_at        = excluded.ended_at,
-			preset          = COALESCE(NULLIF(excluded.preset, ''), research_tasks.preset),
-			tools           = COALESCE(NULLIF(excluded.tools, ''), research_tasks.tools),
-			handoff_payload = COALESCE(NULLIF(excluded.handoff_payload, ''), research_tasks.handoff_payload),
-			artifact_refs   = COALESCE(NULLIF(excluded.artifact_refs, ''), research_tasks.artifact_refs),
+			-- Checkpoint columns are only preserved on the running→terminal
+			-- transition (the finalize upsert carries no preset/tools/handoff/
+			-- artifacts and must not wipe what persistResearchStart recorded).
+			-- A row transitioning back to "running" (id reuse after restart)
+			-- is a brand-new generation: inherit the previous task's checkpoint
+			-- data would report stale artifacts/completed handoff against the
+			-- new task, so those columns are cleared instead.
+			preset          = CASE WHEN excluded.status = 'running' THEN excluded.preset
+			                      ELSE COALESCE(NULLIF(excluded.preset, ''), research_tasks.preset) END,
+			tools           = CASE WHEN excluded.status = 'running' THEN excluded.tools
+			                      ELSE COALESCE(NULLIF(excluded.tools, ''), research_tasks.tools) END,
+			handoff_payload = CASE WHEN excluded.status = 'running' THEN excluded.handoff_payload
+			                      ELSE COALESCE(NULLIF(excluded.handoff_payload, ''), research_tasks.handoff_payload) END,
+			artifact_refs   = CASE WHEN excluded.status = 'running' THEN excluded.artifact_refs
+			                      ELSE COALESCE(NULLIF(excluded.artifact_refs, ''), research_tasks.artifact_refs) END,
 			-- A row transitioning back to "running" (id reuse after restart)
 			-- must refresh its timestamps, or the startup reconciliation
 			-- processStart guard would see the previous generation's
@@ -2929,7 +2940,10 @@ func (d *DB) ReconcileInterruptedResearch(ctx context.Context, now, processStart
 			    deliverable = ?,
 			    ended_at = ?
 			WHERE user_name = ? AND agent_id = ? AND status = 'running'`,
-			interruptedResearchResult, interruptedResearchResult, now.Unix(), p.userName, p.agentID)
+			// The deliverable carries the same user-facing formatting the
+			// agent path renders for interrupted tasks, so the startup
+			// reconciliation notice matches every other research notification.
+			interruptedResearchResult, "⚠️ "+interruptedResearchResult, now.Unix(), p.userName, p.agentID)
 		if err != nil {
 			// Keep going: rows already flipped must still be returned so the
 			// caller notifies them. Aborting here would strand the flipped
