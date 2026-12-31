@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/famclaw/famclaw/internal/agentcore"
 	"github.com/famclaw/famclaw/internal/llm"
@@ -89,6 +90,15 @@ func TestOutputDuplicatesAssistantHistory(t *testing.T) {
 		{name: "short boilerplate 'Sure — done.' repeat", history: []*store.Message{{Role: "assistant", Content: "Sure — done."}}, output: "Sure — done.", want: false},
 		{name: "exactly at floor counts", history: []*store.Message{{Role: "assistant", Content: strings.Repeat("a", minRepeatGuardDuplicateRunes)}}, output: strings.Repeat("a", minRepeatGuardDuplicateRunes), want: true},
 		{name: "one below floor does not count", history: []*store.Message{{Role: "assistant", Content: strings.Repeat("a", minRepeatGuardDuplicateRunes)}}, output: strings.Repeat("a", minRepeatGuardDuplicateRunes-1), want: false},
+		// Issue #570: the guard's own stuck messages are excluded from the
+		// comparison corpus — a prior fallback must never anchor a duplicate
+		// match on the next turn (the self-reinforcing spam cascade).
+		{name: "prior stuck message never anchors a duplicate", history: []*store.Message{{Role: "assistant", Content: repeatStuckMessage}}, output: repeatStuckMessage, want: false},
+		{name: "prior stuck message behind provenance note never anchors", history: []*store.Message{{Role: "assistant", Content: receipt.UnverifiedResultNote + "\n\n" + repeatStuckMessage}}, output: repeatStuckMessage, want: false},
+		{name: "prior tool-succeeded stuck message never anchors", history: []*store.Message{{Role: "assistant", Content: repeatToolSucceededStuckMessage}}, output: repeatToolSucceededStuckMessage, want: false},
+		{name: "prior tool-blocked stuck message never anchors", history: []*store.Message{{Role: "assistant", Content: repeatToolBlockedStuckMessage}}, output: repeatToolBlockedStuckMessage, want: false},
+		{name: "prior follow-up variant never anchors", history: []*store.Message{{Role: "assistant", Content: repeatStuckFollowUpMessage}}, output: repeatStuckFollowUpMessage, want: false},
+		{name: "stale duplicate still caught alongside a stuck message in history", history: []*store.Message{{Role: "assistant", Content: repeatStuckMessage}, {Role: "assistant", Content: stale}}, output: stale, want: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -151,9 +161,10 @@ func TestTurnHasRecordedToolAttempt(t *testing.T) {
 
 func TestRepeatGuardStuckMessageFor(t *testing.T) {
 	cases := []struct {
-		name string
-		turn *agentcore.Turn
-		want string
+		name    string
+		history []*store.Message
+		turn    *agentcore.Turn
+		want    string
 	}{
 		{name: "nil turn", turn: nil, want: repeatStuckMessage},
 		{name: "no tool calls", turn: &agentcore.Turn{}, want: repeatStuckMessage},
@@ -167,11 +178,63 @@ func TestRepeatGuardStuckMessageFor(t *testing.T) {
 		{name: "one success among failures acknowledges the tool ran", turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "a", Disposition: agentcore.DispositionAttempted, Outcome: agentcore.OutcomeFailure}, {ToolName: "b", Disposition: agentcore.DispositionAttempted, Outcome: agentcore.OutcomeSuccess}}}, want: repeatToolSucceededStuckMessage},
 		{name: "success outranks a blocked call in the same turn", turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "a", Disposition: agentcore.DispositionAttempted, Outcome: agentcore.OutcomeSuccess}, {ToolName: "b", Disposition: agentcore.DispositionPending}}}, want: repeatToolSucceededStuckMessage},
 		{name: "blocked plus failed attempt still names the block", turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "a", Disposition: agentcore.DispositionDenied}, {ToolName: "b", Disposition: agentcore.DispositionAttempted, Outcome: agentcore.OutcomeFailure}}}, want: repeatToolBlockedStuckMessage},
+		// Issue #570: consecutive identical emissions are suppressed — when
+		// the most recent assistant message already carries the same stuck
+		// string, a reason-preserving follow-up variant is delivered instead.
+		{name: "prior identical stuck message suppressed to follow-up", history: []*store.Message{{Role: "assistant", Content: repeatStuckMessage}}, turn: &agentcore.Turn{}, want: repeatStuckFollowUpMessage},
+		{name: "prior stuck message behind provenance note still suppressed", history: []*store.Message{{Role: "assistant", Content: receipt.UnverifiedResultNote + "\n\n" + repeatStuckMessage}}, turn: &agentcore.Turn{}, want: repeatStuckFollowUpMessage},
+		// Review feedback (PR #574): the suppression must never hide the real
+		// reason — the follow-up variant keeps the base message's qualifier.
+		{name: "prior tool-blocked stuck message suppressed to block-aware follow-up", history: []*store.Message{{Role: "assistant", Content: repeatToolBlockedStuckMessage}}, turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "t", Disposition: agentcore.DispositionDenied}}}, want: repeatToolBlockedFollowUpMessage},
+		{name: "prior tool-blocked stuck message suppressed to block-aware follow-up (pending)", history: []*store.Message{{Role: "assistant", Content: repeatToolBlockedStuckMessage}}, turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "t", Disposition: agentcore.DispositionPending}}}, want: repeatToolBlockedFollowUpMessage},
+		{name: "prior tool-succeeded stuck message suppressed to success-aware follow-up", history: []*store.Message{{Role: "assistant", Content: repeatToolSucceededStuckMessage}}, turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "t", Disposition: agentcore.DispositionAttempted, Outcome: agentcore.OutcomeSuccess, Evidence: "   "}}}, want: repeatToolSucceededFollowUpMessage},
+		{name: "success outranks a blocked call in the follow-up too", history: []*store.Message{{Role: "assistant", Content: repeatToolSucceededStuckMessage}}, turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "a", Disposition: agentcore.DispositionAttempted, Outcome: agentcore.OutcomeSuccess}, {ToolName: "b", Disposition: agentcore.DispositionPending}}}, want: repeatToolSucceededFollowUpMessage},
+		{name: "blocked base against generic prior delivers the blocked base, not a follow-up", history: []*store.Message{{Role: "assistant", Content: repeatStuckMessage}}, turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "t", Disposition: agentcore.DispositionDenied}}}, want: repeatToolBlockedStuckMessage},
+		// PR #574 review (residual alternation): comparing only the most
+		// recent assistant message can oscillate base → follow-up → base ...
+		// forever. When the two most recent assistant messages are both
+		// guard variants, the terminal hand-off terminates the carousel.
+		{name: "base then follow-up prior escalates to terminal hand-off", history: []*store.Message{{Role: "assistant", Content: repeatStuckMessage}, {Role: "assistant", Content: repeatStuckFollowUpMessage}}, turn: &agentcore.Turn{}, want: repeatStuckTerminalMessage},
+		{name: "tool-succeeded pair escalates to terminal hand-off", history: []*store.Message{{Role: "assistant", Content: repeatToolSucceededStuckMessage}, {Role: "assistant", Content: repeatToolSucceededFollowUpMessage}}, turn: &agentcore.Turn{ToolCalls: []agentcore.ToolResult{{ToolName: "t", Disposition: agentcore.DispositionAttempted, Outcome: agentcore.OutcomeSuccess, Evidence: "   "}}}, want: repeatStuckTerminalMessage},
+		{name: "terminal hand-off is absorbing while the guard keeps firing", history: []*store.Message{{Role: "assistant", Content: repeatStuckMessage}, {Role: "assistant", Content: repeatStuckTerminalMessage}}, turn: &agentcore.Turn{}, want: repeatStuckTerminalMessage},
+		{name: "follow-up after unrelated prior is not an escalation", history: []*store.Message{{Role: "assistant", Content: "An unrelated earlier answer."}, {Role: "assistant", Content: repeatStuckFollowUpMessage}}, turn: &agentcore.Turn{}, want: repeatStuckMessage},
+		{name: "different prior assistant message does not suppress", history: []*store.Message{{Role: "assistant", Content: "An unrelated earlier answer."}}, turn: &agentcore.Turn{}, want: repeatStuckMessage},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := repeatGuardStuckMessageFor(tc.turn); got != tc.want {
+			if got := repeatGuardStuckMessageFor(tc.history, tc.turn); got != tc.want {
 				t.Errorf("repeatGuardStuckMessageFor = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestRepeatGuardFollowUpVariantsStayBelowFloor pins the invariant asserted in
+// the repeatStuckFollowUpMessage comment (review feedback, PR #574): every
+// follow-up variant must stay below minRepeatGuardDuplicateRunes so it can
+// never itself anchor a duplicate match, and every follow-up variant must be
+// registered in IsRepeatGuardStuckMessage so it is excluded from the
+// comparison corpus. The table fails if the floor constant is ever lowered
+// below a follow-up's normalized length, or a new follow-up is added without
+// registering it.
+func TestRepeatGuardFollowUpVariantsStayBelowFloor(t *testing.T) {
+	cases := []struct {
+		name string
+		msg  string
+	}{
+		{name: "generic follow-up", msg: repeatStuckFollowUpMessage},
+		{name: "tool-succeeded follow-up", msg: repeatToolSucceededFollowUpMessage},
+		{name: "tool-blocked follow-up", msg: repeatToolBlockedFollowUpMessage},
+		{name: "terminal hand-off", msg: repeatStuckTerminalMessage},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			n := utf8.RuneCountInString(normalizeForRepeatCompare(tc.msg))
+			if n >= minRepeatGuardDuplicateRunes {
+				t.Errorf("follow-up is %d normalized runes, want < %d (minRepeatGuardDuplicateRunes) so it can never anchor a duplicate match", n, minRepeatGuardDuplicateRunes)
+			}
+			if !IsRepeatGuardStuckMessage(tc.msg) {
+				t.Errorf("follow-up variant is not registered in IsRepeatGuardStuckMessage — it could anchor a duplicate match in the comparison corpus")
 			}
 		})
 	}
@@ -565,6 +628,78 @@ func TestRepeatGuard_RealChat(t *testing.T) {
 				}
 				if lastAssistant != stuck {
 					t.Errorf("stored assistant message = %q, want the stuck message %q", lastAssistant, stuck)
+				}
+			}
+		})
+	}
+}
+
+// TestRepeatGuard_PriorStuckMessageNoCascade is the issue #570 regression:
+// once repeatStuckMessage is persisted as an assistant message, subsequent
+// turns must not cascade. Three shapes are pinned:
+//   - the model ECHOES the prior stuck message: the guard must not fire at
+//     all (stuck messages are excluded from the comparison corpus), so the
+//     echo is delivered with a single model call and no directive;
+//   - the model re-duplicates a stale answer after a stuck-message turn:
+//     the guard fires, but the consecutive-identical emission is suppressed
+//     into the concise follow-up variant — the exact same canned string is
+//     never delivered back-to-back;
+//   - the model keeps duplicating after a base THEN follow-up turn: the
+//     carousel must terminate into the terminal hand-off instead of
+//     oscillating base → follow-up → base forever (PR #574 review —
+//     residual alternation).
+func TestRepeatGuard_PriorStuckMessageNoCascade(t *testing.T) {
+	stale := repeatGuardStaleText
+	cases := []struct {
+		name     string
+		seed     [][2]string
+		userMsg  string
+		script   []*llm.Message
+		want     string
+		wantCall int
+	}{
+		{
+			name:     "echo_of_prior_stuck_message_does_not_cascade",
+			seed:     [][2]string{{"user", "I don't see the event on my calendar"}, {"assistant", stale}, {"user", "You are lying. There are no events."}, {"assistant", repeatStuckMessage}},
+			userMsg:  "is it working now?",
+			script:   []*llm.Message{{Role: "assistant", Content: repeatStuckMessage}},
+			want:     repeatStuckMessage,
+			wantCall: 1,
+		},
+		{
+			name:     "second_consecutive_duplicate_delivers_follow_up_variant",
+			seed:     [][2]string{{"assistant", stale}, {"user", "what about now?"}, {"assistant", repeatStuckMessage}},
+			userMsg:  "and now?",
+			script:   []*llm.Message{{Role: "assistant", Content: stale}, {Role: "assistant", Content: stale}},
+			want:     repeatStuckFollowUpMessage,
+			wantCall: 2,
+		},
+		{
+			name:     "third_consecutive_guard_emission_terminates_into_hand_off",
+			seed:     [][2]string{{"assistant", stale}, {"user", "what about now?"}, {"assistant", repeatStuckMessage}, {"user", "still stuck?"}, {"assistant", repeatStuckFollowUpMessage}},
+			userMsg:  "and now?",
+			script:   []*llm.Message{{Role: "assistant", Content: stale}, {Role: "assistant", Content: stale}},
+			want:     repeatStuckTerminalMessage,
+			wantCall: 2,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := &staleSearchChatter{script: tc.script}
+			a, _ := setupRepeatGuardChat(t, mock, tc.seed, "")
+			got, err := a.Chat(context.Background(), tc.userMsg, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Content != tc.want {
+				t.Fatalf("delivered = %q, want %q", got.Content, tc.want)
+			}
+			if mock.calls != tc.wantCall {
+				t.Fatalf("model calls = %d, want %d", mock.calls, tc.wantCall)
+			}
+			for i, msgs := range mock.recorded {
+				if n := countRepeatGuardDirectives(msgs); tc.wantCall == 1 && n != 0 {
+					t.Errorf("recorded input %d carries the repeat-guard directive: %d occurrences (echo must not cascade)", i, n)
 				}
 			}
 		})
