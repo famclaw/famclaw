@@ -197,7 +197,7 @@ func (a *Agent) finalizeResearch(ctx context.Context, agentID string, state stor
 
 	// Deliver any artifacts the subagent produced before the summary message,
 	// so the user sees the files first and the summary last.
-	deliveredArtifacts := a.deliverResearchArtifacts(ctx, agentID, msgCtx, artifacts)
+	deliveredArtifacts := a.deliverResearchArtifacts(agentID, msgCtx, artifacts)
 	artifactRefs := marshalJSONOrNull(deliveredArtifacts)
 
 	// Attempt delivery of the summary first so the terminal status can record
@@ -357,10 +357,13 @@ func (t *artifactTracker) collected() []string {
 // absolute paths that were successfully delivered, for checkpointing.
 // maxArtifactDeliveries bounds how many artifact files a single research task
 // pushes into the originating conversation, so a subagent that writes one note
-// per source cannot flood the family chat at finalize time.
+// per source cannot flood the family chat at finalize time. Each send gets
+// its own bounded budget (the same deliverySendTimeout the summary send uses)
+// instead of sharing the finalizer's single deadline, so several large files
+// cannot exhaust each other's budget.
 const maxArtifactDeliveries = 5
 
-func (a *Agent) deliverResearchArtifacts(ctx context.Context, agentID string, msgCtx gateway.MsgContext, artifacts []string) []string {
+func (a *Agent) deliverResearchArtifacts(agentID string, msgCtx gateway.MsgContext, artifacts []string) []string {
 	if len(artifacts) == 0 {
 		return nil
 	}
@@ -381,7 +384,10 @@ func (a *Agent) deliverResearchArtifacts(ctx context.Context, agentID string, ms
 			continue
 		}
 		seen[absPath] = true
-		if _, err := filesend.DeliverResolved(ctx, auditDB, fileSenders, a.user.Name, a.gatewayForSave(), gatewayOrUnknown(msgCtx.Gateway), dest, absPath, absPath, ""); err != nil {
+		sendCtx, sendCancel := context.WithTimeout(context.Background(), deliverySendTimeout)
+		_, err := filesend.DeliverResolved(sendCtx, auditDB, fileSenders, a.user.Name, a.gatewayForSave(), gatewayOrUnknown(msgCtx.Gateway), dest, absPath, absPath, "")
+		sendCancel()
+		if err != nil {
 			log.Printf("[agent][%s] research %s artifact delivery failed for %q: %v", a.user.Name, agentID, absPath, err)
 			continue
 		}

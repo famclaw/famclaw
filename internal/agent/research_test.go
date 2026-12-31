@@ -806,7 +806,7 @@ func TestDeliverResearchArtifacts_Cap(t *testing.T) {
 		paths = append(paths, p)
 	}
 
-	delivered := a.deliverResearchArtifacts(context.Background(), "agent-1", a.msgContext, paths)
+	delivered := a.deliverResearchArtifacts("agent-1", a.msgContext, paths)
 	if len(delivered) != maxArtifactDeliveries {
 		t.Errorf("delivered %d artifacts, want cap of %d", len(delivered), maxArtifactDeliveries)
 	}
