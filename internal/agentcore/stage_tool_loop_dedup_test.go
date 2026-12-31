@@ -274,6 +274,70 @@ func TestStageToolLoop_SameTurnMutationIdempotency(t *testing.T) {
 	}
 }
 
+// TestStageToolLoop_ReadOnlyRepeatNotBlocked verifies the read-only exemption
+// of the same-turn mutation idempotency guard (issue #578 review): repeating
+// an identical READ is legitimate — re-extracting page text, re-snapshotting —
+// so both dispatches run and no skip is recorded.
+func TestStageToolLoop_ReadOnlyRepeatNotBlocked(t *testing.T) {
+	const toolName = "builtin__browser_extract"
+	args := map[string]any{"mode": "text"}
+	chatter := &dedupChatter{
+		responses: []llm.Message{
+			// 2nd LLM call: model repeats the identical (successful) read
+			{
+				Role:    "assistant",
+				Content: "read again",
+				ToolCalls: []llm.ToolCall{{
+					ID:       "call2",
+					Function: llm.ToolCallFunction{Name: toolName, Arguments: args},
+				}},
+			},
+			// 3rd LLM call: final answer
+			{Role: "assistant", Content: "done now"},
+		},
+	}
+
+	var handlerCalls int
+	deps := ToolLoopDeps{
+		MaxIterations: 10,
+		BuiltinHandler: func(_ context.Context, name string, _ map[string]any) (string, error) {
+			handlerCalls++
+			if name != toolName {
+				return "", errors.New("unexpected tool: " + name)
+			}
+			return "page text", nil
+		},
+		ClientFactory: func(*Turn) llm.Chatter { return chatter },
+	}
+
+	turn := &Turn{
+		User:  &config.UserConfig{Name: "tester", Role: "parent"},
+		Tools: []Tool{{Name: toolName, ReadOnly: true}},
+	}
+	turn.SetMeta("pending_tool_calls", []llm.ToolCall{{
+		ID:       "call1",
+		Function: llm.ToolCallFunction{Name: toolName, Arguments: args},
+	}})
+	turn.SetMeta("llm_messages", []llm.Message{{Role: "user", Content: "read the page"}})
+
+	stage := NewStageToolLoop(deps)
+	if err := stage(context.Background(), turn); err != nil {
+		t.Fatalf("stage error: %v", err)
+	}
+
+	if handlerCalls != 2 {
+		t.Errorf("handler calls = %d, want 2 (read-only repeats are legitimate)", handlerCalls)
+	}
+	for _, tr := range turn.ToolCalls {
+		if errors.Is(tr.Error, ErrMutationAlreadyRun) {
+			t.Errorf("read-only repeat should not be short-circuited: %+v", tr)
+		}
+		if tr.Error != nil {
+			t.Errorf("read-only repeat recorded an error: %+v", tr)
+		}
+	}
+}
+
 // TestStageToolLoop_DedupReasonByDisposition verifies that when the model
 // re-emits a call that never executed earlier in the turn, the dedup reason
 // is worded by the prior result's Disposition: a policy-blocked call must

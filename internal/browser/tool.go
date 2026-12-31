@@ -43,7 +43,7 @@ func Tools(allowedRoles []string) []agentcore.Tool {
 		}
 	}
 
-	return []agentcore.Tool{
+	tools := []agentcore.Tool{
 		mk("navigate",
 			"Open a URL in your browser tab. Use this FIRST when researching anything that needs interaction. Returns a snapshot of interactive elements on the page with ref ids you can pass to other browser_* tools.",
 			map[string]any{
@@ -140,6 +140,24 @@ func Tools(allowedRoles []string) []agentcore.Tool {
 			[]string{"summary"},
 		),
 	}
+	for i := range tools {
+		tools[i].ReadOnly = observationOnly[tools[i].Name]
+	}
+	return tools
+}
+
+// observationOnly names the browser tools that perform no page mutation.
+// Marking them ReadOnly (issue #578 review) exempts legitimate same-turn
+// repeats — re-extracting page text, re-snapshotting, waiting on a ref —
+// from the tool loop's same-turn mutation idempotency guard, keeps them out
+// of mutation receipts, and ensures their failures never warn about state
+// changes. Page-mutating actions (navigate, click, fill, select, press_key,
+// fill_form) and the terminal done signal stay conservatively mutating.
+var observationOnly = map[string]bool{
+	"builtin__browser_snapshot":   true,
+	"builtin__browser_wait_for":   true,
+	"builtin__browser_extract":    true,
+	"builtin__browser_screenshot": true,
 }
 
 // normRequired ensures the "required" JSON-schema field is always an array,
