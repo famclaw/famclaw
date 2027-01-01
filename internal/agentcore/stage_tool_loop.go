@@ -1020,7 +1020,15 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 			// failures naturally instead of the reply being prefixed with canned
 			// mutation/skip banners. Fail-closed safety is preserved for the
 			// empty-answer case: the warning still leads.
-			if warning != "" && !modelAnswered {
+			//
+			// One narrow exception (PR #579 review disposition): a mutating
+			// call that executed with an uncertain outcome — a transport or
+			// timeout error whose effect may have taken hold — stays disclosed
+			// even on an answered turn, because it is the only outcome class
+			// where an undisclosed side effect is possible. Definitive
+			// successes and failures, recovered skips, and read-only calls
+			// stay banner-free.
+			if warning != "" && (!modelAnswered || uncertainMutationReported(turn.ToolCalls, readOnlyIdx)) {
 				if turn.Output == "" {
 					turn.Output = warning
 				} else {
@@ -1266,6 +1274,24 @@ func classifyOutcomeNotes(calls []ToolResult, readOnly map[string]bool) (userNot
 		internalNotes = append(internalNotes, "A tool call was skipped and was not run.")
 	}
 	return strings.Join(userNotes, " "), strings.Join(internalNotes, " ")
+}
+
+// uncertainMutationReported reports whether any mutating tool call in the
+// turn executed with an uncertain outcome — a transport or timeout error
+// whose effect may have taken hold. Only attempted calls count: denied,
+// pending, skipped, and undispatched calls never executed, so they cannot
+// carry an undisclosed side effect (OutcomeUnknown is the zero value and
+// must not be read alone), and read-only calls have no effect to disclose.
+// This is the one outcome class that stays user-facing even when the model
+// already answered (PR #579 review disposition on issue #578).
+func uncertainMutationReported(calls []ToolResult, readOnly map[string]bool) bool {
+	for _, call := range calls {
+		if call.Disposition == DispositionAttempted && call.Outcome == OutcomeUnknown &&
+			!turnReadOnlyLookup(readOnly, call.ToolName) {
+			return true
+		}
+	}
+	return false
 }
 
 // recoveredByLaterSuccess reports whether the skipped call at index i was
