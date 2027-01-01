@@ -11,6 +11,7 @@ import (
 	"image/color"
 	"image/jpeg"
 	"io"
+	"io/fs"
 	"math/rand"
 	"net/http"
 	"net/http/httptest"
@@ -527,6 +528,226 @@ func TestProcessImageGIFPassthrough(t *testing.T) {
 	decoded, err := base64.StdEncoding.DecodeString(attachments[0].Data)
 	require.NoError(t, err)
 	assert.Equal(t, gifData, decoded, "GIF must pass through byte-identical")
+}
+
+// TestProcessImageAttachmentSandboxSave pins the inbound image persistence
+// contract: a validated image must ALSO land in the same per-conversation
+// partition the agent's file_* tools are confined to — so image-editing and
+// video tools can receive it via the "Saved attachment: X" path — while the
+// base64 vision attachment keeps being forwarded unchanged. A sandbox
+// failure must never drop the vision attachment.
+func TestProcessImageAttachmentSandboxSave(t *testing.T) {
+	imgData := imagetest.GradientPNG(640, 480)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		w.Write(imgData)
+	}))
+	defer ts.Close()
+
+	pngAtt := func(filename string) *discordgo.MessageAttachment {
+		return &discordgo.MessageAttachment{
+			ContentType: "image/png",
+			URL:         ts.URL,
+			Filename:    filename,
+			Size:        len(imgData),
+		}
+	}
+
+	var dmPath = filepath.Join("conversations", "discord", "123456789012345678")
+	var groupPath = filepath.Join("conversations", "discord", "987654321098765432")
+
+	tests := []struct {
+		name    string
+		sandbox string // "conversation" | "global" | "none" | "blocked"
+		scope   string
+		msgCtx  gateway.MsgContext
+		atts    []*discordgo.MessageAttachment
+		// wantSaved lists paths relative to the bot's sandbox base root;
+		// nil means nothing may be saved.
+		wantSaved []string
+		wantNotes []string
+	}{
+		{
+			name:      "DM image is saved to the conversation partition and noted",
+			sandbox:   "conversation",
+			scope:     "conversation",
+			msgCtx:    testDMCtx,
+			atts:      []*discordgo.MessageAttachment{pngAtt("photo.png")},
+			wantSaved: []string{filepath.Join(dmPath, "photo.png")},
+			wantNotes: []string{"Saved attachment: photo.png"},
+		},
+		{
+			name:      "empty scope defaults to the conversation partition",
+			sandbox:   "conversation",
+			scope:     "",
+			msgCtx:    testDMCtx,
+			atts:      []*discordgo.MessageAttachment{pngAtt("photo.png")},
+			wantSaved: []string{filepath.Join(dmPath, "photo.png")},
+			wantNotes: []string{"Saved attachment: photo.png"},
+		},
+		{
+			name:      "global scope saves at the sandbox base root",
+			sandbox:   "conversation",
+			scope:     "global",
+			msgCtx:    testDMCtx,
+			atts:      []*discordgo.MessageAttachment{pngAtt("photo.png")},
+			wantSaved: []string{"photo.png"},
+			wantNotes: []string{"Saved attachment: photo.png"},
+		},
+		{
+			name:      "group message partitions by channel not sender",
+			sandbox:   "conversation",
+			scope:     "conversation",
+			msgCtx:    gateway.MsgContext{Gateway: "discord", ExternalID: "123456789012345678", GroupID: "987654321098765432", IsGroup: true},
+			atts:      []*discordgo.MessageAttachment{pngAtt("photo.png")},
+			wantSaved: []string{filepath.Join(groupPath, "photo.png")},
+			wantNotes: []string{"Saved attachment: photo.png"},
+		},
+		{
+			name:      "duplicate filenames are collision-safe",
+			sandbox:   "conversation",
+			scope:     "conversation",
+			msgCtx:    testDMCtx,
+			atts:      []*discordgo.MessageAttachment{pngAtt("photo.png"), pngAtt("photo.png")},
+			wantSaved: []string{filepath.Join(dmPath, "photo.png"), filepath.Join(dmPath, "photo-1.png")},
+			wantNotes: []string{"Saved attachment: photo.png", "Saved attachment: photo-1.png"},
+		},
+		{
+			name:      "empty filename derives the extension from the final MIME type",
+			sandbox:   "conversation",
+			scope:     "conversation",
+			msgCtx:    testDMCtx,
+			atts:      []*discordgo.MessageAttachment{pngAtt("")},
+			wantSaved: []string{filepath.Join(dmPath, "image.png")},
+			wantNotes: []string{"Saved attachment: image.png"},
+		},
+		{
+			name:    "no sandbox configured: vision attachment still forwarded, nothing saved",
+			sandbox: "none",
+			scope:   "conversation",
+			msgCtx:  testDMCtx,
+			atts:    []*discordgo.MessageAttachment{pngAtt("photo.png")},
+		},
+		{
+			name:    "sandbox write failure still forwards the vision attachment",
+			sandbox: "blocked",
+			scope:   "conversation",
+			msgCtx:  testDMCtx,
+			atts:    []*discordgo.MessageAttachment{pngAtt("photo.png")},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			base := t.TempDir()
+			var bot *Bot
+			switch tt.sandbox {
+			case "none":
+				bot = NewWithSandbox("fake-token", "", tt.scope)
+			case "blocked":
+				// A regular file where the sandbox tree would be created
+				// makes every directory creation inside WriteAttachment
+				// fail, simulating an unwritable sandbox. It lives outside
+				// the walked base so the "nothing saved" check stays clean.
+				other := t.TempDir()
+				blocker := filepath.Join(other, "blocked")
+				require.NoError(t, os.WriteFile(blocker, []byte("x"), 0o600))
+				bot = NewWithSandbox("fake-token", blocker, tt.scope)
+			default:
+				bot = NewWithSandbox("fake-token", base, tt.scope)
+			}
+
+			attachments, notes := bot.processAttachments(context.Background(), tt.msgCtx, tt.atts)
+
+			// Vision forwarding must not depend on the sandbox write: every
+			// validated image still produces an image attachment.
+			require.Len(t, attachments, len(tt.atts))
+			for _, att := range attachments {
+				assert.Equal(t, "image", att.Type)
+				assert.Equal(t, "image/png", att.MIMEType)
+			}
+
+			assert.Equal(t, tt.wantNotes, notes)
+
+			if tt.wantSaved == nil {
+				var saved []string
+				err := filepath.WalkDir(base, func(path string, d fs.DirEntry, err error) error {
+					if err == nil && !d.IsDir() {
+						saved = append(saved, path)
+					}
+					return err
+				})
+				require.NoError(t, err)
+				assert.Empty(t, saved, "no file should be written when the sandbox save is skipped")
+				return
+			}
+
+			for i, rel := range tt.wantSaved {
+				got, err := os.ReadFile(filepath.Join(base, rel))
+				require.NoError(t, err, "saved image must land at %s — the root the agent's file_* tools are confined to", rel)
+				decoded, err := base64.StdEncoding.DecodeString(attachments[i].Data)
+				require.NoError(t, err)
+				assert.Equal(t, decoded, got, "the saved file must be exactly the forwarded vision bytes")
+			}
+		})
+	}
+}
+
+// TestProcessImageMismatchedExtensionNeverWritten is a regression test for the
+// review finding that a renamed upload (payload.html, payload.sh, payload.exe)
+// could be persisted into the sandbox with an extension that lies about its
+// image content — which the agent's file_* tools and downstream consumers trust
+// by extension. The saved name must derive from the validated MIME type, so the
+// dangerous extension is never written even though the vision attachment is
+// still forwarded unchanged.
+func TestProcessImageMismatchedExtensionNeverWritten(t *testing.T) {
+	imgData := imagetest.GradientPNG(640, 480)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		w.Write(imgData)
+	}))
+	defer ts.Close()
+
+	dmPath := filepath.Join("conversations", "discord", "123456789012345678")
+
+	for _, ext := range []string{".html", ".htm", ".sh", ".exe", ".bat", ".js"} {
+		t.Run(ext, func(t *testing.T) {
+			base := t.TempDir()
+			bot := NewWithSandbox("fake-token", base, "conversation")
+			att := &discordgo.MessageAttachment{
+				ContentType: "image/png",
+				URL:         ts.URL,
+				Filename:    "payload" + ext,
+				Size:        len(imgData),
+			}
+
+			attachments, notes := bot.processAttachments(context.Background(), testDMCtx, []*discordgo.MessageAttachment{att})
+
+			// Vision forwarding is unaffected by the naming guard.
+			require.Len(t, attachments, 1)
+			assert.Equal(t, "image", attachments[0].Type)
+
+			// The safe, MIME-derived name is written with the vision bytes ...
+			assert.Equal(t, []string{"Saved attachment: image.png"}, notes)
+			saved, err := os.ReadFile(filepath.Join(base, dmPath, "image.png"))
+			require.NoError(t, err, "safe derived name must be written")
+			decoded, err := base64.StdEncoding.DecodeString(attachments[0].Data)
+			require.NoError(t, err)
+			assert.Equal(t, decoded, saved)
+
+			// ... and the dangerous extension never appears in the sandbox.
+			var written []string
+			require.NoError(t, filepath.WalkDir(base, func(path string, d fs.DirEntry, err error) error {
+				if err == nil && !d.IsDir() {
+					written = append(written, d.Name())
+				}
+				return err
+			}))
+			for _, name := range written {
+				assert.NotEqual(t, ext, filepath.Ext(name), "dangerous extension %q must never be written", ext)
+			}
+		})
+	}
 }
 
 // TestProcessAudioAttachmentDownloadFailure verifies that when the audio

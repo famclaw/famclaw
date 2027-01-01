@@ -164,7 +164,7 @@ func (b *Bot) ensureIdentity(ctx context.Context, s *discordgo.Session) string {
 
 // NewWithSandbox creates a Discord bot with the given token, sandbox base
 // root, and sandbox scope ("global" or "conversation"; "" defaults to
-// "conversation"). Inbound file attachments are written into the
+// "conversation"). Inbound file and image attachments are written into the
 // per-conversation partition so the agent's file_* tools can resolve them.
 func NewWithSandbox(token string, sandboxRoot string, sandboxScope string) *Bot {
 	return &Bot{token: token, sandboxRoot: sandboxRoot, sandboxScope: sandboxScope}
@@ -356,10 +356,11 @@ func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg
 }
 
 // processAttachments extracts gateway attachments and file notes from Discord
-// message attachments. Images become image attachments, audio becomes audio
-// attachments (transcribed by the agent), and other files are written into
-// the sandbox root resolved from msgCtx (see internal/sandboxpath) if
-// configured.
+// message attachments. Images become image attachments and — when a sandbox
+// root is configured — are also written into the sandbox root resolved from
+// msgCtx (see internal/sandboxpath) so image-editing tools can receive them
+// via a local file path. Audio becomes audio attachments (transcribed by the
+// agent), and other files are written into the sandbox root if configured.
 func (b *Bot) processAttachments(ctx context.Context, msgCtx gateway.MsgContext, discordAttachments []*discordgo.MessageAttachment) ([]gateway.Attachment, []string) {
 	var attachments []gateway.Attachment
 	var fileAttachmentNotes []string
@@ -413,6 +414,20 @@ func (b *Bot) processAttachments(ctx context.Context, msgCtx gateway.MsgContext,
 					// Passed through unchanged (e.g. GIF/WebP): keep the
 					// attachment's declared content type.
 					mime = attachment.ContentType
+				}
+
+				// Persist the validated image into the conversation sandbox so
+				// image-editing and video tools can receive it via a local file
+				// path (same WriteAttachment confinement as document files).
+				// The vision attachment below is forwarded independently: a
+				// sandbox failure is logged and never drops the image.
+				if b.sandboxRoot != "" {
+					relPath, err := b.saveInboundImage(msgCtx, attachment.Filename, mime, resizedData)
+					if err != nil {
+						log.Printf("[discord] failed to save image attachment to sandbox: %v", err)
+					} else {
+						fileAttachmentNotes = append(fileAttachmentNotes, fmt.Sprintf("Saved attachment: %s", relPath))
+					}
 				}
 
 				// Base64 encode and add to attachments
@@ -486,6 +501,57 @@ func (b *Bot) processAttachments(ctx context.Context, msgCtx gateway.MsgContext,
 		}
 	}
 	return attachments, fileAttachmentNotes
+}
+
+// saveInboundImage writes validated inbound image bytes into the sandbox
+// partition resolved from msgCtx and returns the root-relative path the
+// agent's file_* tools see. The saved name is the attachment's own filename
+// only when its extension is verified against the final (post-resize) MIME
+// type; otherwise a name derived from that MIME type is used, so a renamed
+// upload can never plant a content/extension-mismatched file.
+func (b *Bot) saveInboundImage(msgCtx gateway.MsgContext, fileName string, mime string, data []byte) (string, error) {
+	fileName = safeImageName(fileName, mime)
+	root, err := sandboxpath.EffectiveRoot(b.sandboxRoot, b.sandboxScope, msgCtx)
+	if err != nil {
+		return "", fmt.Errorf("resolving sandbox root: %w", err)
+	}
+	relPath, err := sandboxpath.WriteAttachment(root, fileName, data)
+	if err != nil {
+		return "", fmt.Errorf("writing image to sandbox: %w", err)
+	}
+	return relPath, nil
+}
+
+// safeImageName picks the filename to persist an image under. The
+// sender-provided name is trusted only when its extension matches an
+// allowed extension for the final MIME type; otherwise a name derived from
+// that MIME type is returned. This stops a renamed upload (photo.html,
+// photo.sh, photo.exe) from planting a file whose extension lies about its
+// image content, which the agent's file_* tools and downstream consumers
+// would otherwise trust. An empty name always derives.
+func safeImageName(fileName, mime string) string {
+	if fileName != "" {
+		if exts, known := mimeToExtensions[mime]; known {
+			ext := strings.ToLower(filepath.Ext(fileName))
+			for _, allowed := range exts {
+				if ext == allowed {
+					return fileName
+				}
+			}
+		}
+	}
+	return "image" + imageExtensionForMIME(mime)
+}
+
+// imageExtensionForMIME maps a final image MIME type to the filename
+// extension used for derived sandbox names, reusing the attachment
+// validation table so derived names stay consistent with accepted types.
+// Unknown image types fall back to .jpg.
+func imageExtensionForMIME(mime string) string {
+	if exts, ok := mimeToExtensions[mime]; ok && len(exts) > 0 {
+		return exts[0]
+	}
+	return ".jpg"
 }
 
 // Send delivers a message to a Discord user proactively. The channelID passed

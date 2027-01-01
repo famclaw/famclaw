@@ -46,9 +46,9 @@ type Bot struct {
 	endpoint string // Bot API base URL (defaults to https://api.telegram.org)
 	client   *http.Client
 	// sandboxRoot is the configured base sandbox root. When non-empty,
-	// inbound document attachments are written into the per-conversation
-	// (or global, per sandboxScope) partition so the agent's file_* tools
-	// can resolve them (see internal/sandboxpath).
+	// inbound document and photo attachments are written into the
+	// per-conversation (or global, per sandboxScope) partition so the
+	// agent's file_* tools can resolve them (see internal/sandboxpath).
 	sandboxRoot string
 	// sandboxScope selects the partitioning for inbound file attachments:
 	// "global" writes into sandboxRoot directly, "" and "conversation"
@@ -77,9 +77,9 @@ func New(token string) *Bot {
 
 // NewWithSandbox creates a Telegram bot with the given token, sandbox base
 // root, and sandbox scope ("global" or "conversation"; "" defaults to
-// "conversation"). Inbound document attachments are written into the
-// partition resolved by internal/sandboxpath so the agent's file_* tools
-// can resolve them.
+// "conversation"). Inbound document and photo attachments are written into
+// the partition resolved by internal/sandboxpath so the agent's file_*
+// tools can resolve them.
 func NewWithSandbox(token string, sandboxRoot string, sandboxScope string) *Bot {
 	return &Bot{
 		token:        token,
@@ -280,6 +280,7 @@ func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg
 			// Check if this is a photo message
 			var photoData []byte
 			var mimeType string
+			var photoName string
 			if u.Message.Photo != nil && len(u.Message.Photo) > 0 {
 				// Get the largest photo (last one in the array)
 				photoSize := u.Message.Photo[len(u.Message.Photo)-1]
@@ -289,6 +290,13 @@ func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg
 				if err != nil {
 					log.Printf("[telegram] failed to get file info: %v", notify.RedactWebhookURLInError(err))
 				} else if fileInfo != nil {
+					// Suggested sandbox filename: Telegram photo file paths
+					// carry the stored name and extension (e.g.
+					// "photos/file_123.jpg"); WriteAttachment reduces it to
+					// its base component anyway.
+					if fileInfo.FilePath != "" {
+						photoName = filepath.Base(fileInfo.FilePath)
+					}
 					// Download the actual file data
 					origData, err := b.downloadFile(ctx, fileInfo.FilePath, 0)
 					if err != nil {
@@ -436,6 +444,9 @@ func (b *Bot) Start(ctx context.Context, handleMsg func(ctx context.Context, msg
 				u.Message.ReplyToMessage.From.ID == b.botID
 			if content != "" {
 				parts = append(parts, content)
+			}
+			if note := b.ingestPhoto(msgCtx, photoData, mimeType, photoName); note != "" {
+				parts = append(parts, note)
 			}
 			if note := b.ingestDocument(ctx, msgCtx, u.Message.Document); note != "" {
 				parts = append(parts, note)
@@ -647,6 +658,58 @@ func (b *Bot) ingestDocument(ctx context.Context, msgCtx gateway.MsgContext, doc
 		return "Received a document, but it could not be saved to the sandbox."
 	}
 	return "Saved attachment: " + relPath
+}
+
+// ingestPhoto persists a validated inbound Telegram photo — the same bytes
+// forwarded as the base64 vision attachment — into the sandbox partition
+// resolved from msgCtx (see internal/sandboxpath), returning a
+// "Saved attachment: X" note so image-editing and video tools can receive
+// the image via a local file path. Vision forwarding is independent of this
+// persistence: sandbox failures are logged and yield "" so the photo still
+// reaches the agent as a vision attachment. "" is also returned when no
+// photo was forwarded or no sandbox root is configured.
+func (b *Bot) ingestPhoto(msgCtx gateway.MsgContext, data []byte, mime string, name string) string {
+	if len(data) == 0 || b.sandboxRoot == "" {
+		return ""
+	}
+	name = safePhotoName(name, mime)
+	root, err := sandboxpath.EffectiveRoot(b.sandboxRoot, b.sandboxScope, msgCtx)
+	if err != nil {
+		log.Printf("[telegram] cannot resolve sandbox root for photo: %v", err)
+		return ""
+	}
+	relPath, err := sandboxpath.WriteAttachment(root, name, data)
+	if err != nil {
+		log.Printf("[telegram] failed to write photo to sandbox: %v", err)
+		return ""
+	}
+	return "Saved attachment: " + relPath
+}
+
+// safePhotoName picks the filename to persist a photo under. The Telegram
+// file path's base name is trusted only when its extension matches the
+// validated MIME type's extension; otherwise a name derived from that MIME
+// type is returned. This keeps the saved file's extension truthful about its
+// image content even if a file path ever carried a mismatched or missing
+// extension, mirroring the Discord gateway's image naming.
+func safePhotoName(name, mime string) string {
+	if name != "" {
+		if ext := tgMimeExtensions[mime]; ext != "" && strings.EqualFold(filepath.Ext(name), ext) {
+			return name
+		}
+	}
+	return "image" + photoExtensionForMIME(mime)
+}
+
+// photoExtensionForMIME maps a photo MIME type to the filename extension
+// used for derived sandbox names, reusing the document MIME table so derived
+// names stay consistent. Telegram photos resolve to jpeg or png; unknown
+// types fall back to .jpg.
+func photoExtensionForMIME(mime string) string {
+	if ext := tgMimeExtensions[mime]; ext != "" {
+		return ext
+	}
+	return ".jpg"
 }
 
 // tgVoice represents a Telegram voice note (OGG/Opus). Voice notes are
