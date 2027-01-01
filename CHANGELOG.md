@@ -4,6 +4,16 @@ All notable changes to FamClaw are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/).
 ## Unreleased
 
+## v0.21.1 - 2027-01-01
+
+### Fixed
+- **Tool loop simplification (`#579`):** Simplified `internal/agentcore/stage_tool_loop.go` (net-negative LOC): removed redundant user-facing failure banners on recovered/completed turns while preserving mutation-uncertainty disclosure on `OutcomeUnknown`, scoped `ReceiptStore` mutation deduplication to the current turn so explicit user retries succeed, and unified `tool_loop_breaker` + `loop_detector`.
+- **Synthesis turn on iteration cap (`#576`):** Run one tool-less synthesis turn when the tool loop reaches `maxToolIterations` or breaks, summarizing completed work instead of discarding the turn.
+- **Read-only file tools (`#577`):** Marked `file_read`, `file_stat`, and `file_list` as `ReadOnly: true` so read-only failures no longer trigger mutation warnings.
+
+### Added
+- **Inbound image sandbox persistence (`#580`):** Discord and Telegram gateways now save validated inbound image attachments to the conversation sandbox (with MIME/extension consistency checks) and include the saved path in attachment notes alongside vision forwarding, enabling downstream image-editing and image-to-video MCP tools to use attached photos directly.
+
 ## v0.21.0 — 2026-12-30
 
 ### Added
