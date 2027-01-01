@@ -693,6 +693,63 @@ func TestProcessImageAttachmentSandboxSave(t *testing.T) {
 	}
 }
 
+// TestProcessImageMismatchedExtensionNeverWritten is a regression test for the
+// review finding that a renamed upload (payload.html, payload.sh, payload.exe)
+// could be persisted into the sandbox with an extension that lies about its
+// image content — which the agent's file_* tools and downstream consumers trust
+// by extension. The saved name must derive from the validated MIME type, so the
+// dangerous extension is never written even though the vision attachment is
+// still forwarded unchanged.
+func TestProcessImageMismatchedExtensionNeverWritten(t *testing.T) {
+	imgData := imagetest.GradientPNG(640, 480)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		w.Write(imgData)
+	}))
+	defer ts.Close()
+
+	dmPath := filepath.Join("conversations", "discord", "123456789012345678")
+
+	for _, ext := range []string{".html", ".htm", ".sh", ".exe", ".bat", ".js"} {
+		t.Run(ext, func(t *testing.T) {
+			base := t.TempDir()
+			bot := NewWithSandbox("fake-token", base, "conversation")
+			att := &discordgo.MessageAttachment{
+				ContentType: "image/png",
+				URL:         ts.URL,
+				Filename:    "payload" + ext,
+				Size:        len(imgData),
+			}
+
+			attachments, notes := bot.processAttachments(context.Background(), testDMCtx, []*discordgo.MessageAttachment{att})
+
+			// Vision forwarding is unaffected by the naming guard.
+			require.Len(t, attachments, 1)
+			assert.Equal(t, "image", attachments[0].Type)
+
+			// The safe, MIME-derived name is written with the vision bytes ...
+			assert.Equal(t, []string{"Saved attachment: image.png"}, notes)
+			saved, err := os.ReadFile(filepath.Join(base, dmPath, "image.png"))
+			require.NoError(t, err, "safe derived name must be written")
+			decoded, err := base64.StdEncoding.DecodeString(attachments[0].Data)
+			require.NoError(t, err)
+			assert.Equal(t, decoded, saved)
+
+			// ... and the dangerous extension never appears in the sandbox.
+			var written []string
+			require.NoError(t, filepath.WalkDir(base, func(path string, d fs.DirEntry, err error) error {
+				if err == nil && !d.IsDir() {
+					written = append(written, d.Name())
+				}
+				return err
+			}))
+			for _, name := range written {
+				assert.NotEqual(t, ext, filepath.Ext(name), "dangerous extension %q must never be written", ext)
+			}
+		})
+	}
+}
+
 // TestProcessAudioAttachmentDownloadFailure verifies that when the audio
 // file cannot be downloaded, the error is surfaced via log (not silently
 // dropped) and no audio attachment is produced.

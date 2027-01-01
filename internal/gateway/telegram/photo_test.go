@@ -126,12 +126,20 @@ func TestTelegramPhotoAttachment(t *testing.T) {
 			wantNoteHave: "Saved attachment: file_9.jpg",
 		},
 		{
-			name:         "file path without extension still saves",
+			name:         "file path without extension derives a safe MIME-based name",
 			chatType:     "private",
 			filePath:     "photos/file_9",
 			sandboxScope: "conversation",
-			wantSaved:    filepath.Join("conversations", "telegram", "42", "file_9"),
-			wantNoteHave: "Saved attachment: file_9",
+			wantSaved:    filepath.Join("conversations", "telegram", "42", "image.jpg"),
+			wantNoteHave: "Saved attachment: image.jpg",
+		},
+		{
+			name:         "mismatched extension never lands as-is: .html derives a safe name",
+			chatType:     "private",
+			filePath:     "photos/payload.html",
+			sandboxScope: "conversation",
+			wantSaved:    filepath.Join("conversations", "telegram", "42", "image.jpg"),
+			wantNoteHave: "Saved attachment: image.jpg",
 		},
 		{
 			name:         "no sandbox configured: photo is forwarded as vision only",
@@ -304,6 +312,54 @@ func TestPhotoExtensionForMIME(t *testing.T) {
 		t.Run(tt.mime, func(t *testing.T) {
 			if got := photoExtensionForMIME(tt.mime); got != tt.want {
 				t.Errorf("photoExtensionForMIME(%q) = %q, want %q", tt.mime, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestIngestPhotoMismatchedExtensionNeverWritten is a regression test for the
+// review finding that a file path carrying a dangerous extension (payload.html,
+// payload.sh, payload.exe) could be persisted into the sandbox with an
+// extension that lies about its image content — which the agent's file_* tools
+// and downstream consumers trust by extension. The saved name must derive from
+// the validated MIME type instead, so the dangerous extension is never written
+// even though the photo bytes are still persisted under a safe name.
+func TestIngestPhotoMismatchedExtensionNeverWritten(t *testing.T) {
+	msgCtx := gateway.MsgContext{Gateway: "telegram", ExternalID: "42"}
+	data := []byte("jpeg-bytes")
+	dmPath := filepath.Join("conversations", "telegram", "42")
+
+	for _, ext := range []string{".html", ".htm", ".sh", ".exe", ".bat", ".js"} {
+		t.Run(ext, func(t *testing.T) {
+			base := t.TempDir()
+			bot := NewWithSandbox("test-token", base, "conversation")
+
+			note := bot.ingestPhoto(msgCtx, data, "image/jpeg", "payload"+ext)
+			if note != "Saved attachment: image.jpg" {
+				t.Fatalf("note = %q, want %q (safe derived name)", note, "Saved attachment: image.jpg")
+			}
+			saved, err := os.ReadFile(filepath.Join(base, dmPath, "image.jpg"))
+			if err != nil {
+				t.Fatalf("safe derived name must be written: %v", err)
+			}
+			if string(saved) != string(data) {
+				t.Errorf("saved photo = %q, want %q", saved, data)
+			}
+
+			var written []string
+			err = filepath.WalkDir(base, func(path string, d fs.DirEntry, err error) error {
+				if err == nil && !d.IsDir() {
+					written = append(written, d.Name())
+				}
+				return err
+			})
+			if err != nil {
+				t.Fatalf("walking sandbox: %v", err)
+			}
+			for _, name := range written {
+				if got := filepath.Ext(name); got == ext {
+					t.Errorf("dangerous extension %q must never be written (found %q)", ext, name)
+				}
 			}
 		})
 	}

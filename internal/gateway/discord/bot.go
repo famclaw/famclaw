@@ -506,12 +506,11 @@ func (b *Bot) processAttachments(ctx context.Context, msgCtx gateway.MsgContext,
 // saveInboundImage writes validated inbound image bytes into the sandbox
 // partition resolved from msgCtx and returns the root-relative path the
 // agent's file_* tools see. The saved name is the attachment's own filename
-// when present, otherwise a name derived from the final (post-resize) MIME
-// type so image-editing tools always receive a usable file.
+// only when its extension is verified against the final (post-resize) MIME
+// type; otherwise a name derived from that MIME type is used, so a renamed
+// upload can never plant a content/extension-mismatched file.
 func (b *Bot) saveInboundImage(msgCtx gateway.MsgContext, fileName string, mime string, data []byte) (string, error) {
-	if fileName == "" {
-		fileName = "image" + imageExtensionForMIME(mime)
-	}
+	fileName = safeImageName(fileName, mime)
 	root, err := sandboxpath.EffectiveRoot(b.sandboxRoot, b.sandboxScope, msgCtx)
 	if err != nil {
 		return "", fmt.Errorf("resolving sandbox root: %w", err)
@@ -521,6 +520,27 @@ func (b *Bot) saveInboundImage(msgCtx gateway.MsgContext, fileName string, mime 
 		return "", fmt.Errorf("writing image to sandbox: %w", err)
 	}
 	return relPath, nil
+}
+
+// safeImageName picks the filename to persist an image under. The
+// sender-provided name is trusted only when its extension matches an
+// allowed extension for the final MIME type; otherwise a name derived from
+// that MIME type is returned. This stops a renamed upload (photo.html,
+// photo.sh, photo.exe) from planting a file whose extension lies about its
+// image content, which the agent's file_* tools and downstream consumers
+// would otherwise trust. An empty name always derives.
+func safeImageName(fileName, mime string) string {
+	if fileName != "" {
+		if exts, known := mimeToExtensions[mime]; known {
+			ext := strings.ToLower(filepath.Ext(fileName))
+			for _, allowed := range exts {
+				if ext == allowed {
+					return fileName
+				}
+			}
+		}
+	}
+	return "image" + imageExtensionForMIME(mime)
 }
 
 // imageExtensionForMIME maps a final image MIME type to the filename

@@ -672,9 +672,7 @@ func (b *Bot) ingestPhoto(msgCtx gateway.MsgContext, data []byte, mime string, n
 	if len(data) == 0 || b.sandboxRoot == "" {
 		return ""
 	}
-	if name == "" {
-		name = "image" + photoExtensionForMIME(mime)
-	}
+	name = safePhotoName(name, mime)
 	root, err := sandboxpath.EffectiveRoot(b.sandboxRoot, b.sandboxScope, msgCtx)
 	if err != nil {
 		log.Printf("[telegram] cannot resolve sandbox root for photo: %v", err)
@@ -686,6 +684,21 @@ func (b *Bot) ingestPhoto(msgCtx gateway.MsgContext, data []byte, mime string, n
 		return ""
 	}
 	return "Saved attachment: " + relPath
+}
+
+// safePhotoName picks the filename to persist a photo under. The Telegram
+// file path's base name is trusted only when its extension matches the
+// validated MIME type's extension; otherwise a name derived from that MIME
+// type is returned. This keeps the saved file's extension truthful about its
+// image content even if a file path ever carried a mismatched or missing
+// extension, mirroring the Discord gateway's image naming.
+func safePhotoName(name, mime string) string {
+	if name != "" {
+		if ext := tgMimeExtensions[mime]; ext != "" && strings.EqualFold(filepath.Ext(name), ext) {
+			return name
+		}
+	}
+	return "image" + photoExtensionForMIME(mime)
 }
 
 // photoExtensionForMIME maps a photo MIME type to the filename extension
