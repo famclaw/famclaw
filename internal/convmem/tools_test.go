@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/famclaw/famclaw/internal/store"
 )
@@ -66,7 +67,22 @@ func TestHandleSearch_ScopingAndFormatting(t *testing.T) {
 	if err != nil {
 		t.Fatalf("HandleSearch: %v", err)
 	}
-	for _, want := range []string{"1 matches", "lunch", "conv conv-alice", "user", "2026"} {
+	// The seeded row carries the DB's own timestamp, so assert the date the
+	// search actually rendered for it instead of a hardcoded year.
+	hist, err := db.GetConversationHistory("conv-alice", 10)
+	if err != nil {
+		t.Fatalf("history: %v", err)
+	}
+	var seededDate string
+	for _, m := range hist {
+		if m.Content == "planning lunch at the ramen place" {
+			seededDate = m.CreatedAt.Format(time.DateOnly)
+		}
+	}
+	if seededDate == "" {
+		t.Fatalf("seeded message not found in history (%+v)", hist)
+	}
+	for _, want := range []string{"1 matches", "lunch", "conv conv-alice", "user", seededDate} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output missing %q:\n%s", want, out)
 		}
