@@ -117,16 +117,18 @@ type ToolLoopDeps struct {
 	// active element). Without this guard, queued actions execute against the
 	// stale ref table from before the change. Default false.
 	AbortQueueOnPageChange bool
-	// EnableLoopDetector enables the per-turn ActionLoopDetector. The detector
-	// surfaces escalating prose nudges via the rebuilt user_message when the
-	// agent repeats the same action 5/8/12 times in a 20-action window. Has no
-	// effect unless RebuildHistory is also true (the nudge is injected into the
-	// rebuilt user message). Default false.
+	// EnableLoopDetector enables the breaker's repetition tracking: escalating
+	// prose nudges via the rebuilt user_message when the agent repeats the same
+	// action 5/8/12 times in a 20-action window. Has no effect unless
+	// RebuildHistory is also true (the nudge is injected into the rebuilt user
+	// message). Default false.
 	EnableLoopDetector bool
-	// ReceiptStore persists and queries cross-turn mutation receipts. When
-	// non-nil, the tool loop records a receipt after each attempted mutation
-	// and suppresses cross-turn replays of an already-recorded mutation.
-	// Provider-neutral: the receipt stores the tool name and args opaquely.
+	// ReceiptStore persists mutation receipts for outcome feedback and audit.
+	// When non-nil, the tool loop records a receipt after each attempted
+	// mutation. Same-turn idempotency — not dispatching an identical mutation
+	// twice in one loop — is enforced in-loop from the recorded ToolResults;
+	// receipts never block a later turn's explicit retry. Provider-neutral:
+	// the receipt stores the tool name and args opaquely.
 	ReceiptStore receipt.Store
 	// ActivateDeferred, when set, gives a direct call to a deferred tool
 	// (progressive tool disclosure, issue #540) a chance to implicitly
@@ -167,13 +169,6 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 		client := deps.ClientFactory(turn)
 		if client == nil {
 			return nil
-		}
-
-		// Per-turn loop detector — tracks action hashes in a rolling window
-		// and surfaces prose nudges when the same action repeats.
-		var detector *ActionLoopDetector
-		if deps.EnableLoopDetector {
-			detector = NewActionLoopDetector(0)
 		}
 
 		// prevURL tracks the most recent URL seen in any mutating tool result.
@@ -219,7 +214,7 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 		// allows after firing, so the model can close out with the refusal
 		// feedback instead of being cut off mid-thought.
 		correctiveDone := false
-		var readOnlyCache readOnlyIndexCache
+		var flagCache toolFlagIndexCache
 		var searchExcerpts []SearchExcerpt
 
 		// Execute tool calls
@@ -239,8 +234,9 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 				turnAllowed[t.Name] = true
 			}
 
-			// Resolve read-only status without conflating tools with the same bare name.
-			turnReadOnly := readOnlyCache.get(turn.Tools)
+			// Resolve per-tool declarations without conflating tools with the
+			// same bare name.
+			turnReadOnly, turnRepeatable := flagCache.get(turn.Tools)
 
 			// pageChanged is reset per-batch: set when a mutating tool call
 			// produces a different URL than the last known one.
@@ -400,37 +396,18 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 					continue
 				}
 
-				// Cross-turn receipt: suppress a mutation that was already
-				// recorded in a prior turn for this (user, conversation, tool,
-				// args). Only applies to mutating tools (not ReadOnly).
-				// receiptPrior mirrors recordMutationReceipt's preconditions
-				// (store, user, conversation, non-read-only), so the lookup
-				// can never dereference a nil turn.User.
-				//
-				// Fail closed: if the replay state cannot be read, the guard
-				// cannot rule out that this mutation already ran — dispatch
-				// would risk a duplicate mutation. Block instead.
-				prior, priorErr := receiptPrior(ctx, deps.ReceiptStore, turn, turnReadOnly, tc.Function.Name, tc.Function.Arguments)
-				if priorErr != nil {
-					log.Printf("[stage_tool_loop] receipt lookup failed for %s: %v (failing closed)", tc.Function.Name, priorErr)
-					injectToolError(&llmMsgs, turn, tc, ErrReceiptUnavailable, receiptLookupFailureReason(priorErr), start)
-					continue
-				}
-				if prior != nil {
-					msg := crossTurnReceiptMessage(prior)
-					llmMsgs = append(llmMsgs, llm.Message{
-						Role:       "tool",
-						Content:    msg,
-						ToolCallID: tc.ID,
-					})
-					turn.ToolCalls = append(turn.ToolCalls, ToolResult{
-						ToolName:    tc.Function.Name,
-						Args:        tc.Function.Arguments,
-						Output:      msg,
-						Error:       ErrReceiptSuppressed,
-						Disposition: DispositionSkipped,
-						Duration:    time.Since(start),
-					})
+				// Same-turn mutation idempotency (issue #578): an identical
+				// mutating call whose exact (tool, args) already succeeded
+				// earlier in THIS turn is not dispatched again — a second
+				// dispatch would risk performing the mutation twice. Read-only
+				// repeats are legitimate and pass through, and so do calls the
+				// owning package declares Repeatable (pressing ArrowDown five
+				// times to scroll is one intent, not five accidental
+				// dispatches). Prior turns' receipts are never consulted here,
+				// so a later turn's explicit retry is never blocked.
+				if !turnRepeatable[tc.Function.Name] && priorSuccessfulMutation(turn.ToolCalls, turnReadOnly, tc.Function.Name, tc.Function.Arguments) {
+					injectToolError(&llmMsgs, turn, tc, ErrMutationAlreadyRun,
+						"this exact mutation already succeeded earlier in this turn; do not repeat it — repeating it could perform the action twice.", start)
 					continue
 				}
 
@@ -639,8 +616,8 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 							}
 						}
 					}
-					if detector != nil {
-						detector.Push(tc.Function.Name, invocationArgs)
+					if deps.EnableLoopDetector {
+						breaker.observeAction(tc.Function.Name, invocationArgs)
 					}
 					continue
 				}
@@ -785,8 +762,8 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 					Content:    toolText,
 					ToolCallID: tc.ID,
 				})
-				if detector != nil {
-					detector.Push(tc.Function.Name, invocationArgs)
+				if deps.EnableLoopDetector {
+					breaker.observeAction(tc.Function.Name, invocationArgs)
 				}
 				if err == nil && deps.AbortQueueOnPageChange && isMutatingBrowserAction(tc.Function.Name) {
 					if u := extractFirstURL(toolText); u != "" {
@@ -860,8 +837,8 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 				// had one — forcing an empty system message changes the
 				// prompt shape and can alter model behavior.
 				stepInfo := ""
-				if detector != nil {
-					if nudge := detector.Nudge(); nudge != "" {
+				if deps.EnableLoopDetector {
+					if nudge := breaker.repetitionNudge(); nudge != "" {
 						stepInfo = nudge
 					}
 				}
@@ -921,7 +898,12 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 				llmMsgs = append(llmMsgs, *msg)
 			}
 		}
-		if strings.TrimSpace(turn.Output) == "" {
+		// Whether the model authored answer text this turn, captured BEFORE the
+		// search-excerpt fallback can fill an empty reply with snippets.
+		// Snippets are not a model answer: the outcome warning still leads a
+		// reply that is nothing but excerpts (issue #578).
+		modelAnswered := strings.TrimSpace(turn.Output) != ""
+		if !modelAnswered {
 			turn.Output = renderSearchExcerpts(searchExcerpts)
 		}
 
@@ -930,7 +912,7 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 		// The user-facing warning is plain English and covers only outcomes
 		// the user must know about; the detailed state-machine diagnostics
 		// are logged for audit instead of being dumped on the chat reply.
-		readOnlyIdx := readOnlyCache.get(turn.Tools)
+		readOnlyIdx, _ := flagCache.get(turn.Tools)
 		warning, internalNotes := classifyOutcomeNotes(turn.ToolCalls, readOnlyIdx)
 		if internalNotes != "" {
 			log.Printf("[agentcore][%s] tool_outcome_internal: %s", turn.User.Name, internalNotes)
@@ -1031,7 +1013,22 @@ func NewStageToolLoop(deps ToolLoopDeps) Stage {
 					turn.Output = note + "\n\n" + turn.Output
 				}
 			}
-			if warning != "" {
+			// Issue #578: the outcome warning leads ONLY when the model authored
+			// no answer text this turn. When the model already answered, the
+			// detailed outcomes stay in internalNotes, the audit log, and the
+			// tool-role messages fed back to the model — the model reports real
+			// failures naturally instead of the reply being prefixed with canned
+			// mutation/skip banners. Fail-closed safety is preserved for the
+			// empty-answer case: the warning still leads.
+			//
+			// One narrow exception (PR #579 review disposition): a mutating
+			// call that executed with an uncertain outcome — a transport or
+			// timeout error whose effect may have taken hold — stays disclosed
+			// even on an answered turn, because it is the only outcome class
+			// where an undisclosed side effect is possible. Definitive
+			// successes and failures, recovered skips, and read-only calls
+			// stay banner-free.
+			if warning != "" && (!modelAnswered || uncertainMutationReported(turn.ToolCalls, readOnlyIdx)) {
 				if turn.Output == "" {
 					turn.Output = warning
 				} else {
@@ -1094,47 +1091,50 @@ func synthesizeTurnSummary(ctx context.Context, client llm.Chatter, msgs []llm.M
 	return text, true
 }
 
-type readOnlyIndexEntry struct {
-	name     string
-	readOnly bool
+type toolFlagEntry struct {
+	name       string
+	readOnly   bool
+	repeatable bool
 }
 
-type readOnlyIndexCache struct {
-	metadata []readOnlyIndexEntry
-	index    map[string]bool
+type toolFlagIndexCache struct {
+	metadata   []toolFlagEntry
+	readOnly   map[string]bool
+	repeatable map[string]bool
 }
 
-// get reuses the index only while each ordered name and read-only flag matches.
-func (c *readOnlyIndexCache) get(tools []Tool) map[string]bool {
-	if c.index != nil && len(c.metadata) == len(tools) {
+// get reuses the indices only while each ordered name and flag matches.
+func (c *toolFlagIndexCache) get(tools []Tool) (map[string]bool, map[string]bool) {
+	if c.readOnly != nil && c.repeatable != nil && len(c.metadata) == len(tools) {
 		same := true
 		for i, tool := range tools {
-			if c.metadata[i].name != tool.Name || c.metadata[i].readOnly != tool.ReadOnly {
+			if c.metadata[i].name != tool.Name || c.metadata[i].readOnly != tool.ReadOnly || c.metadata[i].repeatable != tool.Repeatable {
 				same = false
 				break
 			}
 		}
 		if same {
-			return c.index
+			return c.readOnly, c.repeatable
 		}
 	}
-	c.metadata = make([]readOnlyIndexEntry, len(tools))
+	c.metadata = make([]toolFlagEntry, len(tools))
 	for i, tool := range tools {
-		c.metadata[i] = readOnlyIndexEntry{name: tool.Name, readOnly: tool.ReadOnly}
+		c.metadata[i] = toolFlagEntry{name: tool.Name, readOnly: tool.ReadOnly, repeatable: tool.Repeatable}
 	}
-	c.index = buildReadOnlyIndex(tools)
-	return c.index
+	c.readOnly = buildReadOnlyIndex(tools)
+	c.repeatable = buildRepeatableIndex(tools)
+	return c.readOnly, c.repeatable
 }
 
-// buildReadOnlyIndex gives exact names priority and only adds unambiguous bare aliases.
-// Duplicate exact names are read-only only when every declaration says so.
-func buildReadOnlyIndex(tools []Tool) map[string]bool {
+// buildToolFlagIndex gives exact names priority and only adds unambiguous bare aliases.
+// Duplicate exact names carry the flag only when every declaration says so.
+func buildToolFlagIndex(tools []Tool, flag func(Tool) bool) map[string]bool {
 	exact := make(map[string]bool, len(tools))
 	for _, tool := range tools {
 		if prior, ok := exact[tool.Name]; ok {
-			exact[tool.Name] = prior && tool.ReadOnly
+			exact[tool.Name] = prior && flag(tool)
 		} else {
-			exact[tool.Name] = tool.ReadOnly
+			exact[tool.Name] = flag(tool)
 		}
 	}
 	aliases := make(map[string][]string, len(exact))
@@ -1150,6 +1150,16 @@ func buildReadOnlyIndex(tools []Tool) map[string]bool {
 		}
 	}
 	return exact
+}
+
+// buildReadOnlyIndex indexes the read-only declarations of tools.
+func buildReadOnlyIndex(tools []Tool) map[string]bool {
+	return buildToolFlagIndex(tools, func(t Tool) bool { return t.ReadOnly })
+}
+
+// buildRepeatableIndex indexes the repeatable-mutation declarations of tools.
+func buildRepeatableIndex(tools []Tool) map[string]bool {
+	return buildToolFlagIndex(tools, func(t Tool) bool { return t.Repeatable })
 }
 
 // turnReadOnlyLookup defaults unknown and ambiguous identities to mutating.
@@ -1207,7 +1217,11 @@ func classifyOutcomeNotes(calls []ToolResult, readOnly map[string]bool) (userNot
 			pending = true
 		case DispositionSkipped:
 			skipped = true
-			if !recoveredByLaterSuccess(calls, i) {
+			// A same-turn idempotency skip (ErrMutationAlreadyRun) is not a
+			// user-facing "couldn't be run" outcome: the mutation already ran
+			// successfully this turn (issue #578). The internal note still
+			// records that a skip occurred.
+			if !recoveredByLaterSuccess(calls, i) && !errors.Is(call.Error, ErrMutationAlreadyRun) {
 				userSkipped = true
 			}
 		}
@@ -1260,6 +1274,24 @@ func classifyOutcomeNotes(calls []ToolResult, readOnly map[string]bool) (userNot
 		internalNotes = append(internalNotes, "A tool call was skipped and was not run.")
 	}
 	return strings.Join(userNotes, " "), strings.Join(internalNotes, " ")
+}
+
+// uncertainMutationReported reports whether any mutating tool call in the
+// turn executed with an uncertain outcome — a transport or timeout error
+// whose effect may have taken hold. Only attempted calls count: denied,
+// pending, skipped, and undispatched calls never executed, so they cannot
+// carry an undisclosed side effect (OutcomeUnknown is the zero value and
+// must not be read alone), and read-only calls have no effect to disclose.
+// This is the one outcome class that stays user-facing even when the model
+// already answered (PR #579 review disposition on issue #578).
+func uncertainMutationReported(calls []ToolResult, readOnly map[string]bool) bool {
+	for _, call := range calls {
+		if call.Disposition == DispositionAttempted && call.Outcome == OutcomeUnknown &&
+			!turnReadOnlyLookup(readOnly, call.ToolName) {
+			return true
+		}
+	}
+	return false
 }
 
 // recoveredByLaterSuccess reports whether the skipped call at index i was
@@ -1333,7 +1365,7 @@ func formatToolNames(names []string) string {
 // pattern used across the policy gate and tool-dispatch paths.
 func injectToolError(llmMsgs *[]llm.Message, turn *Turn, tc llm.ToolCall, err error, reason string, start time.Time) {
 	disposition := DispositionDenied
-	if errors.Is(err, ErrToolAlreadyFailed) {
+	if errors.Is(err, ErrToolAlreadyFailed) || errors.Is(err, ErrMutationAlreadyRun) {
 		disposition = DispositionSkipped
 	}
 	*llmMsgs = append(*llmMsgs, llm.Message{
@@ -1362,46 +1394,31 @@ var ErrToolAlreadyFailed = fmt.Errorf("tool call already failed this turn")
 // ErrUnknownTool identifies a call that could not be dispatched to a registered tool.
 var ErrUnknownTool = errors.New("unknown tool")
 
-// ErrReceiptSuppressed is set on a ToolResult when the cross-turn receipt
-// guard suppresses a mutation that was already recorded in a prior turn.
-// The tool is not re-executed.
-var ErrReceiptSuppressed = errors.New("mutation already recorded in a prior turn")
+// ErrMutationAlreadyRun is set on a ToolResult when the same-turn mutation
+// idempotency guard short-circuits a mutating call whose exact (tool, args)
+// already succeeded earlier in this turn. The call is not re-executed: a
+// second dispatch would risk performing the mutation twice.
+var ErrMutationAlreadyRun = errors.New("mutation already succeeded this turn")
 
-// ErrReceiptUnavailable is set on a ToolResult when the cross-turn receipt
-// guard cannot read the replay state (e.g. a transient database read
-// failure). The mutation is NOT dispatched: failing open here would let a
-// previously recorded mutation execute again.
-var ErrReceiptUnavailable = errors.New("mutation replay state unavailable")
-
-// receiptLookupFailureReason classifies a receipt lookup failure for the
-// model-facing message. A cancelled or expired turn context is reported as
-// what it is, not as an unreadable replay state — the same
-// misclassification pitfall resolveSubagentOutcome avoids for shutdown vs
-// timeout. Both cases still fail closed; only the wording differs.
-func receiptLookupFailureReason(err error) string {
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return "turn ended before the mutation replay check completed"
+// priorSuccessfulMutation reports whether an identical mutating call already
+// succeeded earlier in this turn: same tool name, deep-equal arguments, and a
+// recorded successful attempt. Read-only tools are exempt — repeating a read
+// is legitimate — and the caller additionally exempts tools declared
+// Repeatable, whose identical repeats are the intended semantics. Map
+// comparison is order independent, matching priorUnsuccessfulCall. Successful
+// calls from earlier turns are not part of turn.ToolCalls, so a later turn's
+// explicit retry is never blocked.
+func priorSuccessfulMutation(results []ToolResult, readOnly map[string]bool, name string, args map[string]any) bool {
+	if readOnly[name] {
+		return false
 	}
-	return "mutation replay state unavailable"
-}
-
-// receiptPrior returns the cross-turn receipt that already records this
-// mutation for the current (user, conversation) scope, so the tool loop can
-// suppress the re-execution. It returns (nil, nil) when no prior receipt
-// exists or when the lookup preconditions are not met.
-//
-// A non-nil error means the replay state could not be read; the caller MUST
-// fail closed (block dispatch) rather than treat it as "no receipt", which
-// would allow a previously recorded mutation to execute again.
-//
-// The preconditions mirror recordMutationReceipt exactly (non-nil store,
-// non-nil user, non-empty conversation, non-read-only tool) so the two
-// receipt paths stay consistent and neither can dereference a nil turn.User.
-func receiptPrior(ctx context.Context, store receipt.Store, turn *Turn, readOnly map[string]bool, toolName string, args map[string]any) (*receipt.Receipt, error) {
-	if store == nil || turn.User == nil || turn.ConvID == "" || readOnly[toolName] {
-		return nil, nil
+	for _, r := range results {
+		if r.Disposition == DispositionAttempted && r.Outcome == OutcomeSuccess &&
+			r.ToolName == name && reflect.DeepEqual(r.Args, args) {
+			return true
+		}
 	}
-	return receipt.HasReceipt(ctx, store, turn.User.Name, turn.ConvID, toolName, args)
+	return false
 }
 
 // recordMutationReceipt persists a receipt for an attempted mutation tool
@@ -1437,20 +1454,6 @@ func recordMutationReceipt(ctx context.Context, store receipt.Store, turn *Turn,
 	}
 	if err := store.RecordReceipt(ctx, r); err != nil && !errors.Is(err, receipt.ErrExists) {
 		log.Printf("[agentcore] receipt record error for %s: %v", tr.ToolName, err)
-	}
-}
-
-// crossTurnReceiptMessage builds the model-facing suppression message based
-// on the prior receipt's outcome. The message is provider-neutral: it names
-// the recorded outcome without interpreting the tool's domain semantics.
-func crossTurnReceiptMessage(prior *receipt.Receipt) string {
-	switch prior.Outcome {
-	case receipt.OutcomeConfirmed:
-		return "This mutation was already completed in a prior turn. Recorded outcome: confirmed. No further action needed."
-	case receipt.OutcomeFailed:
-		return "This mutation was already attempted in a prior turn and failed. Recorded outcome: failed. Try a different approach or verify the current state before retrying."
-	default: // OutcomeUnknown
-		return "The outcome of this mutation in a prior turn is uncertain. Recorded outcome: unknown. Verify the current state before attempting it again."
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 	"github.com/famclaw/famclaw/internal/config"
 	"github.com/famclaw/famclaw/internal/llm"
 	"github.com/famclaw/famclaw/internal/mcp"
+	"github.com/famclaw/famclaw/internal/receipt"
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
 	mcpgoserver "github.com/mark3labs/mcp-go/server"
 	"log"
@@ -234,7 +235,10 @@ func TestOutcomeUncertainCompletion(t *testing.T) {
 				if turn.ToolCalls[0].Error == nil {
 					t.Error("canceled call recorded as success")
 				}
-				if !strings.Contains(strings.ToLower(turn.Output), "uncertain") {
+				// Issue #578: no success grounds the turn, so the fail-closed
+				// provenance note leads the model's answer instead of a
+				// prefixed uncertain-outcome banner.
+				if !strings.Contains(turn.Output, receipt.UnverifiedResultNote) {
 					t.Error("uncertain outcome claimed as failure or completion")
 				}
 			} else if turn.ToolCalls[0].Error != nil || turn.Output != "Everything completed." {

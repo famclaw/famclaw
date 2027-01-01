@@ -8,6 +8,7 @@ import (
 	"github.com/famclaw/famclaw/internal/llm"
 	"github.com/famclaw/famclaw/internal/mcp"
 	"github.com/famclaw/famclaw/internal/policy"
+	"github.com/famclaw/famclaw/internal/receipt"
 	"github.com/famclaw/famclaw/internal/store"
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
 	mcpgoserver "github.com/mark3labs/mcp-go/server"
@@ -100,8 +101,11 @@ func TestStageToolLoopMutationIdentityCollision(t *testing.T) {
 				if perCall != ToolErrorDisplayChangesMayHaveOccurred {
 					t.Errorf("per-call display = %q, want conservative warning", perCall)
 				}
-				if !strings.Contains(turn.Output, "changes may still have occurred") || strings.Contains(turn.Output, "No changes were made") {
-					t.Errorf("final warning = %q, want conservative mutation warning", turn.Output)
+				// Issue #578: the mutation banner no longer prefixes the reply;
+				// with no success to ground the turn, the fail-closed provenance
+				// note leads instead and the blanket no-changes claim stays out.
+				if !strings.Contains(turn.Output, receipt.UnverifiedResultNote) || strings.Contains(turn.Output, "No changes were made") {
+					t.Errorf("final output = %q, want the unverified stance without a blanket no-changes claim", turn.Output)
 				}
 			})
 		}

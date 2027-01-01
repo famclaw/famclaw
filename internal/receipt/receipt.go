@@ -21,7 +21,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"sort"
 	"strings"
 	"time"
@@ -113,27 +112,6 @@ func CanonicalArgsJSON(args map[string]any) string {
 		return "null"
 	}
 	return string(b)
-}
-
-// HasReceipt checks whether a receipt already exists for the given
-// (user, conversation, tool, args) tuple. Returns (nil, nil) when no
-// receipt exists and (receipt, nil) when one is found. A nil store
-// short-circuits to (nil, nil): receipt tracking is not configured.
-//
-// A lookup error is returned as a non-nil error — callers MUST fail closed
-// (suppress dispatch) rather than treat an unreadable receipt store as
-// "no receipt", which would let a previously recorded mutation execute
-// again after a transient database read failure.
-func HasReceipt(ctx context.Context, store Store, userName, convID, toolName string, args map[string]any) (*Receipt, error) {
-	if store == nil {
-		return nil, nil
-	}
-	id := Fingerprint(userName, convID, toolName, args)
-	r, err := store.LookupReceipt(ctx, id)
-	if err != nil {
-		return nil, fmt.Errorf("looking up receipt: %w", err)
-	}
-	return r, nil
 }
 
 // UnverifiedResultNote is the language-neutral provenance disclosure used by

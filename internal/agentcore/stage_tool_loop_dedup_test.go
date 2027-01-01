@@ -188,10 +188,12 @@ func TestStageToolLoop_DedupFailedCall(t *testing.T) {
 	}
 }
 
-// TestStageToolLoop_DedupDoesNotBlockSuccessfulCall verifies that a call
-// which SUCCEEDED earlier in the turn is NOT short-circuited when the model
-// re-emits it: only FAILED calls are deduped.
-func TestStageToolLoop_DedupDoesNotBlockSuccessfulCall(t *testing.T) {
+// TestStageToolLoop_SameTurnMutationIdempotency verifies the issue #578
+// same-turn idempotency guard: a mutating tool call that already SUCCEEDED
+// with identical arguments is not re-executed when the model re-emits it.
+// The repeat is skipped with a dedicated reason fed back to the model, and
+// the handler runs exactly once.
+func TestStageToolLoop_SameTurnMutationIdempotency(t *testing.T) {
 	const toolName = "builtin__echo"
 	chatter := &dedupChatter{
 		responses: []llm.Message{
@@ -234,14 +236,169 @@ func TestStageToolLoop_DedupDoesNotBlockSuccessfulCall(t *testing.T) {
 		t.Fatalf("stage error: %v", err)
 	}
 
-	// Both calls executed (no short-circuit) because the first SUCCEEDED.
-	if handlerCalls != 2 {
-		t.Errorf("handler calls = %d, want 2 (successful calls are not deduped)", handlerCalls)
+	// The re-emitted identical mutation is skipped; the handler ran once.
+	if handlerCalls != 1 {
+		t.Errorf("handler calls = %d, want 1 (identical same-turn mutation must not re-run)", handlerCalls)
 	}
-	// No ErrToolAlreadyFailed result should be present.
+	if len(turn.ToolCalls) != 2 {
+		t.Fatalf("tool results = %d, want 2", len(turn.ToolCalls))
+	}
+	first, second := turn.ToolCalls[0], turn.ToolCalls[1]
+	if first.Disposition != DispositionAttempted || first.Outcome != OutcomeSuccess || first.Error != nil {
+		t.Errorf("first call not recorded as a success: %+v", first)
+	}
+	if second.Disposition != DispositionSkipped || second.Outcome != OutcomeUnknown {
+		t.Errorf("repeat call not recorded as skipped/unknown: %+v", second)
+	}
+	if !errors.Is(second.Error, ErrMutationAlreadyRun) {
+		t.Errorf("repeat call error = %v, want ErrMutationAlreadyRun", second.Error)
+	}
+	// The skip reason reaches the model so it can see the repeat was treated
+	// as idempotent, not as a failure.
+	found := false
+	for _, batch := range chatter.captured {
+		for _, msg := range batch {
+			if msg.Role == "tool" && msg.ToolCallID == "call2" && strings.Contains(msg.Content, "already succeeded") {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Errorf("model never saw the idempotency skip reason; captured batches: %+v", chatter.captured)
+	}
+	// A successful prior call is never reported with the already-failed wording.
 	for _, tr := range turn.ToolCalls {
 		if errors.Is(tr.Error, ErrToolAlreadyFailed) {
-			t.Errorf("successful call should not be short-circuited: %+v", tr)
+			t.Errorf("successful prior call reported as already failed: %+v", tr)
+		}
+	}
+}
+
+// TestStageToolLoop_ReadOnlyRepeatNotBlocked verifies the read-only exemption
+// of the same-turn mutation idempotency guard (issue #578 review): repeating
+// an identical READ is legitimate — re-extracting page text, re-snapshotting —
+// so both dispatches run and no skip is recorded.
+func TestStageToolLoop_ReadOnlyRepeatNotBlocked(t *testing.T) {
+	const toolName = "builtin__browser_extract"
+	args := map[string]any{"mode": "text"}
+	chatter := &dedupChatter{
+		responses: []llm.Message{
+			// 2nd LLM call: model repeats the identical (successful) read
+			{
+				Role:    "assistant",
+				Content: "read again",
+				ToolCalls: []llm.ToolCall{{
+					ID:       "call2",
+					Function: llm.ToolCallFunction{Name: toolName, Arguments: args},
+				}},
+			},
+			// 3rd LLM call: final answer
+			{Role: "assistant", Content: "done now"},
+		},
+	}
+
+	var handlerCalls int
+	deps := ToolLoopDeps{
+		MaxIterations: 10,
+		BuiltinHandler: func(_ context.Context, name string, _ map[string]any) (string, error) {
+			handlerCalls++
+			if name != toolName {
+				return "", errors.New("unexpected tool: " + name)
+			}
+			return "page text", nil
+		},
+		ClientFactory: func(*Turn) llm.Chatter { return chatter },
+	}
+
+	turn := &Turn{
+		User:  &config.UserConfig{Name: "tester", Role: "parent"},
+		Tools: []Tool{{Name: toolName, ReadOnly: true}},
+	}
+	turn.SetMeta("pending_tool_calls", []llm.ToolCall{{
+		ID:       "call1",
+		Function: llm.ToolCallFunction{Name: toolName, Arguments: args},
+	}})
+	turn.SetMeta("llm_messages", []llm.Message{{Role: "user", Content: "read the page"}})
+
+	stage := NewStageToolLoop(deps)
+	if err := stage(context.Background(), turn); err != nil {
+		t.Fatalf("stage error: %v", err)
+	}
+
+	if handlerCalls != 2 {
+		t.Errorf("handler calls = %d, want 2 (read-only repeats are legitimate)", handlerCalls)
+	}
+	for _, tr := range turn.ToolCalls {
+		if errors.Is(tr.Error, ErrMutationAlreadyRun) {
+			t.Errorf("read-only repeat should not be short-circuited: %+v", tr)
+		}
+		if tr.Error != nil {
+			t.Errorf("read-only repeat recorded an error: %+v", tr)
+		}
+	}
+}
+
+// TestStageToolLoop_RepeatableMutationNotBlocked verifies the repeatable
+// exemption of the same-turn mutation idempotency guard (issue #578 review):
+// a mutating tool the owning package declares Repeatable — browser press_key,
+// where five identical ArrowDown presses are one scroll, not five accidental
+// dispatches — lets both dispatches run and records no skip.
+func TestStageToolLoop_RepeatableMutationNotBlocked(t *testing.T) {
+	const toolName = "builtin__browser_press_key"
+	args := map[string]any{"key": "ArrowDown"}
+	chatter := &dedupChatter{
+		responses: []llm.Message{
+			// 2nd LLM call: model repeats the identical (successful) press
+			{
+				Role:    "assistant",
+				Content: "scroll again",
+				ToolCalls: []llm.ToolCall{{
+					ID:       "call2",
+					Function: llm.ToolCallFunction{Name: toolName, Arguments: args},
+				}},
+			},
+			// 3rd LLM call: final answer
+			{Role: "assistant", Content: "done now"},
+		},
+	}
+
+	var handlerCalls int
+	deps := ToolLoopDeps{
+		MaxIterations: 10,
+		BuiltinHandler: func(_ context.Context, name string, _ map[string]any) (string, error) {
+			handlerCalls++
+			if name != toolName {
+				return "", errors.New("unexpected tool: " + name)
+			}
+			return "pressed", nil
+		},
+		ClientFactory: func(*Turn) llm.Chatter { return chatter },
+	}
+
+	turn := &Turn{
+		User:  &config.UserConfig{Name: "tester", Role: "parent"},
+		Tools: []Tool{{Name: toolName, Repeatable: true}},
+	}
+	turn.SetMeta("pending_tool_calls", []llm.ToolCall{{
+		ID:       "call1",
+		Function: llm.ToolCallFunction{Name: toolName, Arguments: args},
+	}})
+	turn.SetMeta("llm_messages", []llm.Message{{Role: "user", Content: "scroll down"}})
+
+	stage := NewStageToolLoop(deps)
+	if err := stage(context.Background(), turn); err != nil {
+		t.Fatalf("stage error: %v", err)
+	}
+
+	if handlerCalls != 2 {
+		t.Errorf("handler calls = %d, want 2 (declared-repeatable repeats are legitimate)", handlerCalls)
+	}
+	for _, tr := range turn.ToolCalls {
+		if errors.Is(tr.Error, ErrMutationAlreadyRun) {
+			t.Errorf("repeatable repeat should not be short-circuited: %+v", tr)
+		}
+		if tr.Error != nil {
+			t.Errorf("repeatable repeat recorded an error: %+v", tr)
 		}
 	}
 }

@@ -111,7 +111,9 @@ func TestOutcomeDedupUnknown(t *testing.T) {
 		{"unknown", OutcomeUnknown, errors.New("transport"), 0, "uncertain"},
 		{"unknown without diagnostic", OutcomeUnknown, nil, 0, "uncertain"},
 		{"failure", OutcomeFailure, errors.New("failure"), 0, "already failed"},
-		{"success", OutcomeSuccess, nil, 1, ""},
+		// Issue #578: a same-turn prior success for identical args is the
+		// idempotency guard — the repeat is skipped, not re-executed.
+		{"success", OutcomeSuccess, nil, 0, "already succeeded"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const name = "builtin__operation"
@@ -290,36 +292,39 @@ func TestRebuildHistorySkippedUnknownTool(t *testing.T) {
 	}
 }
 
-func TestReadOnlyIndexCacheMetadataChanges(t *testing.T) {
+func TestToolFlagIndexCacheMetadataChanges(t *testing.T) {
 	tools := []Tool{{Name: "mcp__a__lookup", ReadOnly: true}, {Name: "mcp__b__lookup", ReadOnly: false}, {Name: "builtin__echo", ReadOnly: true}}
-	var c readOnlyIndexCache
+	var c toolFlagIndexCache
 	for _, step := range []struct {
 		name   string
 		change func()
 	}{
 		{"initial collision", func() {}},
 		{"in-place flag", func() { tools[0].ReadOnly = false }},
+		{"in-place repeatable flag", func() { tools[1].Repeatable = true }},
 		{"rename", func() { tools[1].Name = "mcp__b__other" }},
-		{"append", func() { tools = append(tools, Tool{Name: "lookup", ReadOnly: true}) }},
+		{"append", func() { tools = append(tools, Tool{Name: "lookup", ReadOnly: true, Repeatable: true}) }},
 		{"remove", func() { tools = tools[:2] }},
-		{"duplicate exact", func() { tools = append(tools, Tool{Name: tools[0].Name, ReadOnly: true}) }},
+		{"duplicate exact", func() { tools = append(tools, Tool{Name: tools[0].Name, ReadOnly: true, Repeatable: true}) }},
 	} {
 		t.Run(step.name, func(t *testing.T) {
 			step.change()
-			got := c.get(tools)
-			want := buildReadOnlyIndex(tools)
-			if !reflect.DeepEqual(got, want) {
-				t.Fatalf("got %v want %v", got, want)
+			gotReadOnly, gotRepeatable := c.get(tools)
+			if want := buildReadOnlyIndex(tools); !reflect.DeepEqual(gotReadOnly, want) {
+				t.Fatalf("read-only index: got %v want %v", gotReadOnly, want)
+			}
+			if want := buildRepeatableIndex(tools); !reflect.DeepEqual(gotRepeatable, want) {
+				t.Fatalf("repeatable index: got %v want %v", gotRepeatable, want)
 			}
 		})
 	}
 }
 
-func TestReadOnlyIndexCacheWarmAllocations(t *testing.T) {
+func TestToolFlagIndexCacheWarmAllocations(t *testing.T) {
 	tools := []Tool{{Name: "mcp__one__lookup", ReadOnly: true}, {Name: "builtin__echo"}}
-	var c readOnlyIndexCache
-	_ = c.get(tools)
-	if n := testing.AllocsPerRun(100, func() { _ = turnReadOnlyLookup(c.get(tools), "lookup") }); n != 0 {
+	var c toolFlagIndexCache
+	_, _ = c.get(tools)
+	if n := testing.AllocsPerRun(100, func() { ro, _ := c.get(tools); _ = turnReadOnlyLookup(ro, "lookup") }); n != 0 {
 		t.Fatalf("warm metadata lookup allocations = %v, want 0", n)
 	}
 }
@@ -348,13 +353,14 @@ func TestToolLoopFinalWarningUsesCurrentToolMetadata(t *testing.T) {
 	}
 }
 
-func BenchmarkReadOnlyIndexCacheWarmLookup(b *testing.B) {
+func BenchmarkToolFlagIndexCacheWarmLookup(b *testing.B) {
 	tools := []Tool{{Name: "mcp__one__lookup", ReadOnly: true}, {Name: "builtin__echo"}}
-	var c readOnlyIndexCache
-	_ = c.get(tools)
+	var c toolFlagIndexCache
+	_, _ = c.get(tools)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_ = turnReadOnlyLookup(c.get(tools), "lookup")
+		ro, _ := c.get(tools)
+		_ = turnReadOnlyLookup(ro, "lookup")
 	}
 }

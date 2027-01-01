@@ -7,7 +7,11 @@ import (
 	"fmt"
 	"github.com/famclaw/famclaw/internal/config"
 	"github.com/famclaw/famclaw/internal/llm"
+	"github.com/famclaw/famclaw/internal/mcp"
 	"github.com/famclaw/famclaw/internal/policy"
+	"github.com/famclaw/famclaw/internal/receipt"
+	mcpgo "github.com/mark3labs/mcp-go/mcp"
+	mcpgoserver "github.com/mark3labs/mcp-go/server"
 	"io/fs"
 	"log"
 	"strings"
@@ -242,8 +246,14 @@ func TestOutcomeDispositionFinalAnswer(t *testing.T) {
 			if *called != tc.called {
 				t.Error("wrong execution disposition")
 			}
-			if tc.want != "" && !strings.Contains(strings.ToLower(turn.Output), tc.want) {
-				t.Errorf("final answer omitted %s status", tc.want)
+			if tc.want != "" {
+				// Issue #578: the not-run status banner no longer prefixes the
+				// reply; the fail-closed provenance note leads instead, and the
+				// per-call disposition stays in the tool-role message and the
+				// audit log.
+				if !strings.Contains(turn.Output, receipt.UnverifiedResultNote) {
+					t.Errorf("final answer omitted the unverified disclosure for a %s call", tc.want)
+				}
 			}
 			if tc.want != "" && strings.Contains(strings.ToLower(turn.Output), "tool reported a failure") {
 				t.Error("not-run call claimed as execution failure")
@@ -283,10 +293,18 @@ func TestOutcomeMixedResults(t *testing.T) {
 			if len(turn.ToolCalls) != 2 {
 				t.Fatal("expected two tool calls")
 			}
-			if tc.failed && !strings.Contains(strings.ToLower(turn.Output), "fail") {
-				t.Error("mixed execution lacks failure warning")
-			}
-			if !tc.failed && turn.Output != "Everything completed." {
+			if tc.failed {
+				// Issue #578: the verified success grounds the turn, so the
+				// model's answer flows through without a prefixed banner; the
+				// failed call's detail stays in its tool-role result and the
+				// audit log.
+				if turn.Output != "Everything completed." {
+					t.Errorf("mixed execution output = %q, want the model's answer unchanged", turn.Output)
+				}
+				if turn.ToolCalls[1].Outcome != OutcomeFailure || turn.ToolCalls[1].Error == nil {
+					t.Errorf("failed call not recorded as failed: %+v", turn.ToolCalls[1])
+				}
+			} else if turn.Output != "Everything completed." {
 				t.Error("success response changed")
 			}
 		})
@@ -744,5 +762,138 @@ func TestRecoveredUnknownToolSkipOmitsUserBanner(t *testing.T) {
 				t.Errorf("internal note %q should stay honest about the skip", internal)
 			}
 		})
+	}
+}
+
+// TestUncertainMutationReported pins the predicate behind the answered-turn
+// disclosure exception (PR #579 review disposition on issue #578): only an
+// attempted mutating call with an uncertain outcome stays user-facing when
+// the model already answered. OutcomeUnknown is the zero value, so every
+// not-executed disposition must be excluded explicitly.
+func TestUncertainMutationReported(t *testing.T) {
+	readOnly := map[string]bool{"lookup": true}
+	for _, tc := range []struct {
+		name string
+		call ToolResult
+		want bool
+	}{
+		{"attempted mutating unknown", ToolResult{ToolName: "write", Disposition: DispositionAttempted, Outcome: OutcomeUnknown}, true},
+		{"undeclared tool defaults to mutating", ToolResult{ToolName: "external__write", Disposition: DispositionAttempted, Outcome: OutcomeUnknown}, true},
+		{"attempted read-only unknown", ToolResult{ToolName: "lookup", Disposition: DispositionAttempted, Outcome: OutcomeUnknown}, false},
+		{"attempted success", ToolResult{ToolName: "write", Disposition: DispositionAttempted, Outcome: OutcomeSuccess}, false},
+		{"attempted failure", ToolResult{ToolName: "write", Disposition: DispositionAttempted, Outcome: OutcomeFailure}, false},
+		{"denied call never executed", ToolResult{ToolName: "write", Disposition: DispositionDenied}, false},
+		{"pending call never executed", ToolResult{ToolName: "write", Disposition: DispositionPending}, false},
+		{"skipped duplicate never re-executed", ToolResult{ToolName: "write", Disposition: DispositionSkipped, Error: ErrMutationAlreadyRun}, false},
+		{"undispatched call never executed", ToolResult{ToolName: "write", Disposition: DispositionUnknown}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := uncertainMutationReported([]ToolResult{tc.call}, readOnly); got != tc.want {
+				t.Errorf("uncertainMutationReported = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestOutcomeUncertainMutationDisclosure drives the real tool loop against
+// an in-process MCP pool whose handler fails at the transport level — the
+// dispatch path that records Attempted+OutcomeUnknown (the pool wraps a
+// client error as toolCallError, and the loop records it as uncertain).
+// The answered-turn disclosure exception keeps that one class user-facing;
+// read-only calls stay banner-free, and an unanswered turn still leads with
+// the warning.
+func TestOutcomeUncertainMutationDisclosure(t *testing.T) {
+	newTransportPool := func(t *testing.T, toolName string) *mcp.Pool {
+		t.Helper()
+		srv := mcpgoserver.NewMCPServer("test", "1")
+		srv.AddTool(mcpgo.NewTool(toolName), func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+			return nil, errors.New("transport boom")
+		})
+		pool := mcp.NewPool("", false, false)
+		if err := pool.RegisterInProcessServer("test", srv); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(pool.StopAll)
+		return pool
+	}
+	for _, tc := range []struct {
+		name       string
+		toolName   string
+		readOnly   bool
+		answer     string
+		wantShown  string
+		wantHidden []string
+	}{
+		{
+			name:      "answered mutating transport error still discloses",
+			toolName:  "mutate",
+			answer:    "I could not confirm that; I'm verifying before retrying.",
+			wantShown: "outcome is uncertain",
+		},
+		{
+			name:       "answered read-only transport error stays banner-free",
+			toolName:   "lookup",
+			readOnly:   true,
+			answer:     "I checked the lookup and will hold off for now.",
+			wantHidden: []string{"outcome is uncertain", "Verify before trying again"},
+		},
+		{
+			name:      "unanswered mutating transport error still leads with the warning",
+			toolName:  "mutate",
+			answer:    "",
+			wantShown: `"mutate" outcome is uncertain`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := newTransportPool(t, tc.toolName)
+			turn := &Turn{User: &config.UserConfig{Name: "tester", Role: "child"}, Tools: []Tool{{Name: tc.toolName, ReadOnly: tc.readOnly}}}
+			turn.SetMeta("pending_tool_calls", []llm.ToolCall{{ID: "one", Function: llm.ToolCallFunction{Name: tc.toolName, Arguments: map[string]any{}}}})
+			turn.SetMeta("llm_messages", []llm.Message{{Role: "user", Content: "go"}})
+			chatter := &mockChatter{responses: []llm.Message{{Content: tc.answer}}}
+			deps := ToolLoopDeps{Pool: pool, MaxIterations: 1, ClientFactory: func(*Turn) llm.Chatter { return chatter }}
+			if err := NewStageToolLoop(deps)(context.Background(), turn); err != nil {
+				t.Fatal(err)
+			}
+			if len(turn.ToolCalls) != 1 || turn.ToolCalls[0].Disposition != DispositionAttempted || turn.ToolCalls[0].Outcome != OutcomeUnknown {
+				t.Fatalf("fixture did not record an attempted uncertain call: %+v", turn.ToolCalls)
+			}
+			if tc.wantShown != "" && !strings.Contains(turn.Output, tc.wantShown) {
+				t.Errorf("output = %q, want it to contain %q", turn.Output, tc.wantShown)
+			}
+			for _, hidden := range tc.wantHidden {
+				if strings.Contains(turn.Output, hidden) {
+					t.Errorf("output = %q, want it to exclude %q", turn.Output, hidden)
+				}
+			}
+			if tc.answer != "" && !strings.Contains(turn.Output, tc.answer) {
+				t.Errorf("output = %q, want it to preserve the model answer %q", turn.Output, tc.answer)
+			}
+		})
+	}
+}
+
+// TestOutcomeAnsweredMutationFailureStaysBannerFree pins the other side of
+// the exception boundary: a definitive mutating failure on an answered turn
+// keeps the model's answer banner-free (issue #578) even though the warning
+// text is non-empty — only the uncertain class is excepted.
+func TestOutcomeAnsweredMutationFailureStaysBannerFree(t *testing.T) {
+	turn := &Turn{User: &config.UserConfig{Name: "tester", Role: "child"}, Tools: []Tool{{Name: "builtin__write"}}}
+	turn.SetMeta("pending_tool_calls", []llm.ToolCall{{ID: "one", Function: llm.ToolCallFunction{Name: "builtin__write", Arguments: map[string]any{}}}})
+	turn.SetMeta("llm_messages", []llm.Message{{Role: "user", Content: "go"}})
+	chatter := &mockChatter{responses: []llm.Message{{Content: "The write did not go through; I'll retry shortly."}}}
+	deps := ToolLoopDeps{MaxIterations: 1, ClientFactory: func(*Turn) llm.Chatter { return chatter }, BuiltinHandler: func(context.Context, string, map[string]any) (string, error) {
+		return "", errors.New("provider refused")
+	}}
+	if err := NewStageToolLoop(deps)(context.Background(), turn); err != nil {
+		t.Fatal(err)
+	}
+	if len(turn.ToolCalls) != 1 || turn.ToolCalls[0].Disposition != DispositionAttempted || turn.ToolCalls[0].Outcome != OutcomeFailure {
+		t.Fatalf("fixture did not record an attempted failure: %+v", turn.ToolCalls)
+	}
+	if strings.Contains(turn.Output, "reported a failure") || strings.Contains(turn.Output, "Verify before trying again") {
+		t.Errorf("output = %q, want the failure disclosure suppressed on an answered turn", turn.Output)
+	}
+	if !strings.Contains(turn.Output, "I'll retry shortly.") {
+		t.Errorf("output = %q, want the model answer preserved", turn.Output)
 	}
 }

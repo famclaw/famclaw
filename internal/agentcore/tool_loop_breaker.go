@@ -1,6 +1,9 @@
 package agentcore
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -24,6 +27,15 @@ const (
 	// oscillationMinRun is the minimum consecutive-failure run length (no
 	// success in between) before the breaker checks for a repeating cycle.
 	oscillationMinRun = 4
+	// repWindowCap is the rolling-window capacity of the repetition tracker:
+	// the last 20 executed actions (issue #578, merged from ActionLoopDetector).
+	repWindowCap = 20
+	// Repetition-nudge thresholds, in same-action occurrences within the
+	// rolling window: escalating prose severity. The nudge is non-blocking —
+	// the action always runs.
+	repNudgeHint    = 5
+	repReconsiderAt = 8
+	repStopAt       = 12
 )
 
 // replanGuidance maps a sanitized failure category to the short cause phrase
@@ -104,9 +116,12 @@ const toolBlockedRefusal = "Error: this tool was refused for the rest of the tur
 // alternating between tools, and escalates an identical repeat of a failed
 // call (the dedup short-circuit) straight to a break. Only execution
 // failures count: denials, pending approvals, skips, and uncertain outcomes
-// are not failures and never trip the breaker. Telemetry goes to the
-// structured logs (which the diag log ring captures); raw error text is
-// redacted before it is logged.
+// are not failures and never trip the breaker. It also carries the
+// non-blocking repetition tracker (issue #578, merged from
+// ActionLoopDetector): when the stage enables it, observeAction feeds a
+// rolling window of executed-action hashes and repetitionNudge surfaces
+// escalating prose hints. Telemetry goes to the structured logs (which the
+// diag log ring captures); raw error text is redacted before it is logged.
 type toolLoopBreaker struct {
 	userName     string
 	failures     map[string]int
@@ -114,6 +129,8 @@ type toolLoopBreaker struct {
 	blocked      map[string]bool
 	brokeOut     bool
 	breakSummary string
+	repWindow    []string // SHA-256[:12] hashes of executed actions
+	repCap       int      // rolling-window capacity; default repWindowCap
 }
 
 func newToolLoopBreaker(userName string) *toolLoopBreaker {
@@ -203,6 +220,64 @@ func (b *toolLoopBreaker) breakOscillation() {
 
 // isBlocked reports whether the breaker already blocked name this turn.
 func (b *toolLoopBreaker) isBlocked(name string) bool { return b.blocked[name] }
+
+// observeAction records one executed tool call for repetition tracking
+// (issue #578, merged from ActionLoopDetector). action is the tool name;
+// args is the invocation snapshot. The action hash goes into the rolling
+// window, evicting the oldest when full. It is intentionally NON-BLOCKING:
+// the action always runs; repetitionNudge surfaces escalating prose hints.
+func (b *toolLoopBreaker) observeAction(action string, args map[string]any) {
+	// Defensive default: a zero-value breaker (repCap == 0) used without
+	// newToolLoopBreaker would otherwise panic here — with cap 0 the
+	// eviction branch slices an empty window. Default to repWindowCap.
+	if b.repCap <= 0 {
+		b.repCap = repWindowCap
+	}
+	jsonArgs, err := json.Marshal(args)
+	if err != nil {
+		jsonArgs = []byte(fmt.Sprintf("%v", args))
+	}
+	raw := []byte(action + "\x00" + string(jsonArgs))
+	sum := sha256.Sum256(raw)
+	hash := hex.EncodeToString(sum[:])[:12]
+
+	if len(b.repWindow) >= b.repCap {
+		b.repWindow = b.repWindow[1:]
+	}
+	b.repWindow = append(b.repWindow, hash)
+}
+
+// repetitionNudge returns the prose nudge for the next rebuilt user message,
+// or "" when no repetition pattern is currently triggering. The thresholds
+// are same-action occurrences within the rolling window:
+//
+//	>= repStopAt:      "STOP. You have done this same action 12 times. ..."
+//	>= repReconsiderAt: "You're repeating the same action. Reconsider — ..."
+//	>= repNudgeHint:    "If this repetition is intentional, fine. ..."
+//
+// Returns the highest-severity matching message, or "" if no threshold met.
+func (b *toolLoopBreaker) repetitionNudge() string {
+	counts := make(map[string]int, len(b.repWindow))
+	for _, h := range b.repWindow {
+		counts[h]++
+	}
+	maxCount := 0
+	for _, c := range counts {
+		if c > maxCount {
+			maxCount = c
+		}
+	}
+	switch {
+	case maxCount >= repStopAt:
+		return "STOP. You have done this same action 12 times. Try a fundamentally different approach (different site, different element, or stop and report what you have found)."
+	case maxCount >= repReconsiderAt:
+		return "You're repeating the same action. Reconsider — call browser_extract to read the page text, or browser_snapshot for a fresh ref table."
+	case maxCount >= repNudgeHint:
+		return "If this repetition is intentional, fine. Otherwise reconsider your approach."
+	default:
+		return ""
+	}
+}
 
 // oscillationPeriod returns the length of the repeating tool cycle at the end
 // of the consecutive-failure run (period >= 2, run at least

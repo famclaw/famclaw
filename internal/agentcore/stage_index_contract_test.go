@@ -86,26 +86,23 @@ func TestToolLoopSignedZeroRetry(t *testing.T) {
 				if got := sign(turn.ToolCalls[0].Args); got != firstNegative {
 					t.Errorf("first recorded sign = %t, want %t", got, firstNegative)
 				}
-				wantCalls := 2
-				if fails {
-					wantCalls = 1
+				// Issue #578: the unsuccessful-call index matches arguments
+				// across signed zeros (0.0 and -0.0 compare equal), so the
+				// opposite-signed retry is suppressed in both variants —
+				// exactly one handler execution either way.
+				if len(signs) != 1 {
+					t.Fatalf("handler calls = %d, want 1", len(signs))
 				}
-				if len(signs) != wantCalls {
-					t.Fatalf("handler calls = %d, want %d", len(signs), wantCalls)
-				}
-				if signs[0] != firstNegative || (!fails && signs[1] == firstNegative) {
+				if signs[0] != firstNegative {
 					t.Errorf("handler signs = %v", signs)
-				}
-				if got := errors.Is(turn.ToolCalls[1].Error, ErrToolAlreadyFailed); got != fails {
-					t.Errorf("retry suppressed = %t, want %t", got, fails)
 				}
 				first, second := turn.ToolCalls[0], turn.ToolCalls[1]
 				if fails {
-					if !errors.Is(first.Error, failure) || first.Outcome != OutcomeFailure || first.Disposition != DispositionAttempted || second.Disposition != DispositionSkipped || second.Outcome != OutcomeUnknown {
+					if !errors.Is(first.Error, failure) || first.Outcome != OutcomeFailure || first.Disposition != DispositionAttempted || !errors.Is(second.Error, ErrToolAlreadyFailed) || second.Disposition != DispositionSkipped || second.Outcome != OutcomeUnknown {
 						t.Errorf("failed call and retry: %+v, %+v", first, second)
 					}
-				} else if first.Error != nil || second.Error != nil || first.Outcome != OutcomeSuccess || second.Outcome != OutcomeSuccess || first.Disposition != DispositionAttempted || second.Disposition != DispositionAttempted {
-					t.Errorf("successful calls: %+v, %+v", first, second)
+				} else if first.Error != nil || first.Outcome != OutcomeSuccess || first.Disposition != DispositionAttempted || !errors.Is(second.Error, ErrMutationAlreadyRun) || second.Disposition != DispositionSkipped || second.Outcome != OutcomeUnknown {
+					t.Errorf("successful call and idempotent retry: %+v, %+v", first, second)
 				}
 			})
 		}
@@ -461,7 +458,11 @@ func TestLoopDetectorUsesInvocationArguments(t *testing.T) {
 				args["ref"] = fmt.Sprintf("mutated-%d", calls)
 				return "ok", nil
 			}}
-			turn := &Turn{User: &config.UserConfig{Name: "tester"}, Tools: []Tool{{Name: "builtin__browser_click"}}}
+			// Repeatable keeps the issue #578 same-turn mutation idempotency
+			// guard out of this test: it pins the repetition nudge, and every
+			// click re-emits the same arguments, which the guard would
+			// otherwise short-circuit after the first success.
+			turn := &Turn{User: &config.UserConfig{Name: "tester"}, Tools: []Tool{{Name: "builtin__browser_click", Repeatable: true}}}
 			turn.SetMeta("pending_tool_calls", []llm.ToolCall{{ID: "first", Function: llm.ToolCallFunction{Name: "builtin__browser_click", Arguments: map[string]any{"ref": "e1"}}}})
 			turn.SetMeta("llm_messages", []llm.Message{{Role: "system", Content: "sys"}, {Role: "user", Content: "keep clicking"}})
 			if err := NewStageToolLoop(deps)(context.Background(), turn); err != nil {
@@ -554,24 +555,29 @@ func TestToolLoopSnapshotsLargeJSONArguments(t *testing.T) {
 				if len(turn.ToolCalls) != 2 {
 					t.Fatalf("recorded calls=%d", len(turn.ToolCalls))
 				}
-				want := 2
-				if fail {
-					want = 1
-				}
-				if calls != want {
-					t.Errorf("handler calls=%d, want %d", calls, want)
+				// Issue #578: the identical second call is suppressed in both
+				// variants — through the unsuccessful-call fallback index
+				// after a failure, or through the same-turn mutation
+				// idempotency guard after a success — so the handler runs
+				// exactly once either way.
+				if calls != 1 {
+					t.Errorf("handler calls=%d, want 1", calls)
 				}
 				if got := turn.ToolCalls[0].Args["mode"]; got != "original" {
 					t.Errorf("recorded mode=%v, want original", got)
 				}
-				if got := errors.Is(turn.ToolCalls[1].Error, ErrToolAlreadyFailed); got != fail {
-					t.Errorf("retry suppressed=%t, want %t", got, fail)
+				wantDupErr := ErrMutationAlreadyRun
+				if fail {
+					wantDupErr = ErrToolAlreadyFailed
 				}
-				if fail && (!errors.Is(turn.ToolCalls[0].Error, failure) || turn.ToolCalls[0].Outcome != OutcomeFailure || turn.ToolCalls[1].Disposition != DispositionSkipped) {
+				if got := errors.Is(turn.ToolCalls[1].Error, wantDupErr); !got {
+					t.Errorf("retry suppressed with %v, want %v", turn.ToolCalls[1].Error, wantDupErr)
+				}
+				if fail && (!errors.Is(turn.ToolCalls[0].Error, failure) || turn.ToolCalls[0].Outcome != OutcomeFailure || turn.ToolCalls[1].Disposition != DispositionSkipped || turn.ToolCalls[1].Outcome != OutcomeUnknown) {
 					t.Error("incorrect failed/retry metadata")
 				}
-				if !fail && (turn.ToolCalls[0].Outcome != OutcomeSuccess || turn.ToolCalls[1].Outcome != OutcomeSuccess) {
-					t.Error("incorrect success metadata")
+				if !fail && (turn.ToolCalls[0].Outcome != OutcomeSuccess || turn.ToolCalls[0].Error != nil || turn.ToolCalls[1].Disposition != DispositionSkipped || turn.ToolCalls[1].Outcome != OutcomeUnknown) {
+					t.Error("incorrect success/retry metadata")
 				}
 			})
 		}
