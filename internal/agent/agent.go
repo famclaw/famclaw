@@ -3181,9 +3181,14 @@ func (a *Agent) buildMessagesWithSnapshots(ctx context.Context, history, carryov
 			if m.Role == "assistant" && m.ToolSummary != "" {
 				// Persisted execution receipt: replay it ahead of the
 				// stored text (LLM context only) so the model sees that
-				// tools actually ran on that turn instead of imitating
-				// tool output as plain text.
-				content = m.ToolSummary + "\n" + content
+				// tools actually ran on this turn instead of imitating
+				// tool output as plain text. Structural delimiters are
+				// neutralized so a receipt written outside the agent's
+				// own renderer (backfill, future caller, direct DB
+				// write) cannot forge prompt structure here either —
+				// the carry-over block already neutralizes its content
+				// the same way.
+				content = familystate.Neutralize(m.ToolSummary) + "\n" + content
 			}
 			msgs = append(msgs, llm.Message{Role: m.Role, Content: content})
 			prunableIdx[len(msgs)-1] = true // index of the message we just added
