@@ -91,6 +91,7 @@ func (d *DB) migrate() error {
 		channel_key     TEXT NOT NULL DEFAULT '',  -- platform group/channel ID; '' for DMs
 		sender          TEXT NOT NULL DEFAULT '',  -- speaker display name for shared group turns; '' otherwise
 		user_name       TEXT NOT NULL DEFAULT '',  -- config name of the family member whose turn this row is; '' for legacy rows
+		tool_summary    TEXT,                      -- compact tool-execution receipt replayed into LLM context with this assistant row; NULL/'' = none
 		created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 	);
 
@@ -709,6 +710,20 @@ func (d *DB) migrate() error {
 			return fmt.Errorf("migrate add messages user_name: %w", err)
 		}
 	}
+
+	// Guard for existing deployments that predate the messages-level
+	// tool_summary column. The column persists a compact tool-execution
+	// receipt ("[Tools executed this turn: ...]") on assistant rows so
+	// history replay shows local models that tools actually ran on that
+	// turn — without it, replayed history can look like the model produced
+	// tool output as plain text and it starts imitating results instead of
+	// calling tools. Nullable: legacy rows and rows without tools keep NULL,
+	// which readers normalize to ''.
+	if _, err := d.sql.ExecContext(context.Background(), `ALTER TABLE messages ADD COLUMN tool_summary TEXT`); err != nil {
+		if !strings.Contains(err.Error(), "duplicate column name") {
+			return fmt.Errorf("migrate add messages tool_summary: %w", err)
+		}
+	}
 	// One-time data migration: rows already marked dispatched=1 on old
 	// deployments keep the legacy semantics (delivered to target, or
 	// closed-out). They must not re-enter the delivery queue, and the new
@@ -1235,6 +1250,10 @@ type Message struct {
 	Gateway        string
 	Sender         string
 	CreatedAt      time.Time
+	// ToolSummary is the compact tool-execution receipt persisted with an
+	// assistant row ("" when none). It is LLM-context evidence only: never
+	// serialized to user-facing APIs (json:"-") and never sent to a gateway.
+	ToolSummary string `json:"-"`
 }
 
 // channelKey is optional: the channel identity of the message (platform
@@ -1246,6 +1265,19 @@ type Message struct {
 // channel's lookups. The conversations row also anchors the channel of its
 // first message for reference.
 func (d *DB) SaveMessage(convID, userName, sender, role, content, category, policyAction, gateway string, channelKey ...string) error {
+	return d.saveMessage(convID, userName, sender, role, content, category, policyAction, gateway, "", channelKey...)
+}
+
+// SaveMessageWithToolSummary persists a message like SaveMessage and records
+// toolSummary — the compact tool-execution receipt for an assistant row
+// ("[Tools executed this turn: name (status), ...]"; "" when no tools ran).
+// The receipt is replayed into LLM context only: it is never serialized to
+// user-facing APIs and never sent to a gateway.
+func (d *DB) SaveMessageWithToolSummary(convID, userName, sender, role, content, category, policyAction, gateway, toolSummary string, channelKey ...string) error {
+	return d.saveMessage(convID, userName, sender, role, content, category, policyAction, gateway, toolSummary, channelKey...)
+}
+
+func (d *DB) saveMessage(convID, userName, sender, role, content, category, policyAction, gateway, toolSummary string, channelKey ...string) error {
 	chKey := ""
 	if len(channelKey) > 0 {
 		chKey = channelKey[0]
@@ -1254,9 +1286,9 @@ func (d *DB) SaveMessage(convID, userName, sender, role, content, category, poli
 	d.sql.Exec(`INSERT OR IGNORE INTO conversations (id, user_name, channel_key) VALUES (?, ?, ?)`, convID, userName, chKey) //nolint:errcheck
 
 	_, err := d.sql.Exec(`
-		INSERT INTO messages (conversation_id, role, content, category, policy_action, gateway, channel_key, sender, user_name)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		convID, role, content, category, policyAction, gateway, chKey, sender, userName)
+		INSERT INTO messages (conversation_id, role, content, category, policy_action, gateway, channel_key, sender, user_name, tool_summary)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		convID, role, content, category, policyAction, gateway, chKey, sender, userName, toolSummary)
 	return err
 }
 
@@ -1427,7 +1459,7 @@ func (d *DB) getConversationMessages(convID string, since *time.Time, limit int)
 // conversation as background context.
 func (d *DB) getFilteredConversationMessages(convID string, since *time.Time, limit int, channelKey *string, allowOnly bool) ([]*Message, error) {
 	q := `
-		SELECT id, conversation_id, role, content, gateway, COALESCE(category,''), COALESCE(policy_action,''), COALESCE(sender,''), created_at
+		SELECT id, conversation_id, role, content, gateway, COALESCE(category,''), COALESCE(policy_action,''), COALESCE(sender,''), COALESCE(tool_summary,''), created_at
 		FROM messages WHERE conversation_id=?`
 	args := []any{convID}
 	if since != nil {
@@ -1457,7 +1489,7 @@ func (d *DB) getFilteredConversationMessages(convID string, since *time.Time, li
 	for rows.Next() {
 		m := &Message{}
 		if err := rows.Scan(&m.ID, &m.ConversationID, &m.Role, &m.Content,
-			&m.Gateway, &m.Category, &m.PolicyAction, &m.Sender, &m.CreatedAt); err != nil {
+			&m.Gateway, &m.Category, &m.PolicyAction, &m.Sender, &m.ToolSummary, &m.CreatedAt); err != nil {
 			return nil, err
 		}
 		msgs = append(msgs, m)

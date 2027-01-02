@@ -928,8 +928,10 @@ func (a *Agent) Chat(ctx context.Context, userMessage string, onToken func(strin
 
 	log.Printf("[agent][%s] cat=%s action=allow", a.user.Name, turn.Category)
 
-	// Save assistant response
-	if err := a.db.SaveMessage(a.convID, a.user.Name, "", "assistant", turn.Output, string(turn.Category), "allow", a.gatewayForSave(), a.msgContext.GroupID); err != nil {
+	// Save assistant response, persisting the compact tool-execution
+	// receipt (empty when no tools ran) so history replay can show the
+	// model that tools actually executed on this turn.
+	if err := a.db.SaveMessageWithToolSummary(a.convID, a.user.Name, "", "assistant", turn.Output, string(turn.Category), "allow", a.gatewayForSave(), renderToolExecutionSummary(turn.ToolCalls), a.msgContext.GroupID); err != nil {
 		log.Printf("[agent][%s] save assistant response: %v", a.user.Name, err)
 	}
 
@@ -2774,6 +2776,11 @@ func renderCarryoverContext(carryover []*store.Message) string {
 		// block nor forge another block or an authoritative-looking
 		// section (both opening and closing forms).
 		content := m.Content
+		if m.Role == "assistant" && m.ToolSummary != "" {
+			// Same execution receipt as verbatim replay: carried-over
+			// assistant turns keep their "tools actually ran" evidence.
+			content = m.ToolSummary + "\n" + content
+		}
 		for _, tag := range carryoverNeutralizedTags {
 			content = strings.ReplaceAll(content, tag, "[carried-over tag removed]")
 		}
@@ -3170,7 +3177,20 @@ func (a *Agent) buildMessagesWithSnapshots(ctx context.Context, history, carryov
 	historyIndex := 0
 	for _, m := range history {
 		if m.PolicyAction == "allow" || m.PolicyAction == "" {
-			msgs = append(msgs, llm.Message{Role: m.Role, Content: withSpeakerPrefix(m.Sender, m.Content)})
+			content := withSpeakerPrefix(m.Sender, m.Content)
+			if m.Role == "assistant" && m.ToolSummary != "" {
+				// Persisted execution receipt: replay it ahead of the
+				// stored text (LLM context only) so the model sees that
+				// tools actually ran on this turn instead of imitating
+				// tool output as plain text. Structural delimiters are
+				// neutralized so a receipt written outside the agent's
+				// own renderer (backfill, future caller, direct DB
+				// write) cannot forge prompt structure here either —
+				// the carry-over block already neutralizes its content
+				// the same way.
+				content = familystate.Neutralize(m.ToolSummary) + "\n" + content
+			}
+			msgs = append(msgs, llm.Message{Role: m.Role, Content: content})
 			prunableIdx[len(msgs)-1] = true // index of the message we just added
 			historyIndex++
 		}

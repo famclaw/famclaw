@@ -183,6 +183,7 @@ CREATE TABLE messages (
 		channel_key     TEXT NOT NULL DEFAULT '',  -- platform group/channel ID; '' for DMs
 		sender          TEXT NOT NULL DEFAULT '',  -- speaker display name for shared group turns; '' otherwise
 		user_name       TEXT NOT NULL DEFAULT '',  -- config name of the family member whose turn this row is; '' for legacy rows
+		tool_summary    TEXT,                      -- compact tool-execution receipt replayed into LLM context with this assistant row; NULL/'' = none
 		created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 	);
 
