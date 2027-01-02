@@ -4,6 +4,11 @@ All notable changes to FamClaw are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/).
 ## Unreleased
 
+## v0.21.2 - 2027-01-02
+
+### Fixed
+- **Assistant history tool-execution receipts (`#582`):** Persist compact tool-execution receipts on assistant messages and replay them (with structural-delimiter neutralization) into LLM context so local models stop imitating caption-only turns and skipping tool calls on follow-up requests.
+
 ## v0.21.1 - 2027-01-01
 
 ### Fixed
